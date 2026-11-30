@@ -12,7 +12,7 @@
 // close that never ends fails the test, which exits rather than hangs.
 //
 // The other closes and opens through the catalog, each a case (argv[1]; none runs them all):
-// failed-open: a recover that fences (P_b > P_H) fails the pin; the group left the loop's table
+// failed-open: a recover the gate refuses (P_b > P_H) fails the pin; the group left the loop's table
 //   and went idle before its throw, so the catalog destroys it on its lane while another group
 //   writes on the loop.
 // attach: groups open on the catalog's lane while another writes on the loop; only open() joins
@@ -702,7 +702,8 @@ private:
 	std::thread t_;
 };
 
-// A recover that fences (strata's index lost under a bundle: P_b > P_H) fails the pin. The group
+// A recover that fences (strata's index lost under a bundle: P_b > P_H, refused at the recover
+// gate as the index older than the journal) fails the pin. The group
 // left the loop's table and went idle before open_blocking threw, so the lane destroys it while
 // another group on the loop writes; a second pin opens and fails the same way.
 void failed_open() {
@@ -726,7 +727,8 @@ void failed_open() {
 		std::exception_ptr e;
 		auto pin = p.pin(strata::open_intent::open, k, &e);
 		if (!check(!pin, "the open over a lost index failed")) { break; }
-		check(what(e).find("P_b > P_H") != std::string::npos, "the pin fails on the bundle past strata's head: " + what(e));
+		check(what(e).find("P_H = 0 (term 0) is below the recovered log's base (") != std::string::npos && what(e).find("the index is older than the journal") != std::string::npos,
+			"the pin fails at the recover gate, the index older than the journal: " + what(e));
 	}
 	check(p.failed_opens.load() == 2, "two pins opened the group and failed: " + std::to_string(p.failed_opens.load()));
 	check(w.stop() > 0, "the other group wrote meanwhile");

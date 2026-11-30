@@ -23,7 +23,7 @@ after the entry. Each break of that order refuses the open.
 |---|---|---|---|---|
 | **Journal older** | P_H > E | the journal put back from an earlier copy, a copy of a running data root, a plain-mode power cut on macOS that lost the log's tail | consensus's recover gate, before Start: the log does not hold H = (P_H, T_H) | every index and volume file byte-equal; the journal as an idle restart leaves it (a closed group's table entry reopens once, Q1) |
 | **Journal missing** | no group, P_H > 0 | the journal holds no group (lost, replaced, or a bounded group the journal lost) over an index with state | before `driver.create` (journal-binding.md D4) | every index, volume and journal file byte-equal; no group created |
-| **Index older** | P_b > P_H | the index's directory put back from an earlier copy, under a newer journal | in `adopt` after `resume`, before the file set's recover | the index's files as `resume` left them (it finishes or sweeps an install stage only); the file set untouched |
+| **Index older** | P_b > P_H | the index's directory put back from an earlier copy, under a newer journal | consensus's recover gate, before Start: P_H below the log's base (a lost index is P_H = 0); `adopt` keeps P_b > P_H after `resume` as an invariant | every index and volume file byte-equal; the journal as for journal older |
 
 The gate accepts H, and a complete install stage's bundle only above P_H (design check G1). Its
 refusal, `recover_refused`, carries the log's base and last; the open names the case:
@@ -42,7 +42,7 @@ The refusals throw `group_fenced`, naming both positions:
 ```
 strata::group: strata's durable head P_H = 5 (term 1) is past the recovered log's end E = 3: the journal is older than the index; base (0, term 0), last 3; put its journal back, or replace this member
 strata::group: strata's durable head P_H = 3 (term 0) predates the applied term (the index was written before strata kept it); base (3, term 1), last 3; a replacement snapshot is owed: reinstall it, or replace this member
-strata::group: the bundle is past strata's durable head (P_b > P_H)
+strata::group: strata's durable head P_H = 0 (term 0) is below the recovered log's base (4, term 1), last 4: the index is older than the journal; put its index back, or reinstall it
 ```
 
 The open's failure path then fences the group locally, closes its Driver row and leaves the

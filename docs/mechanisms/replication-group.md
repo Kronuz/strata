@@ -134,7 +134,7 @@ of every range Core delivers meanwhile:
 A failed open fences the group and closes its Driver row, so the same process opens the id
 again with a new group object.
 
-1. Open strata at P_H; fail closed if P_b > P_H. With no index there, create it deferred (D112):
+1. Open strata at P_H; fail closed if P_b > P_H (the open's recover gate refuses it before Start, group-open.md). With no index there, create it deferred (D112):
    nothing is written until the first checkpoint commits it, and a crash before that finds no
    index again and recreates it from the log.
 2. Truncate each named file to its length (missing or short fails closed), and check each sealed
