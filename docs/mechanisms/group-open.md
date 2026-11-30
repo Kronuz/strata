@@ -8,8 +8,10 @@ replica on disk is one consistent pair of journal and index:
 - **P_b**, the recovered bundle's position: the last checkpoint consensus published.
 - **P_H**, strata's durable head (`index.applied()` once opened): the last entry strata committed.
 - **E**, the recovered log's end (`Driver::state(id).last`): read on the loop right after
-  `driver.recover` (or `driver.create`) returns, so after the log's tail is recovered and before
-  the group can elect and append.
+  `driver.recover` (or `driver.create`) returns, so after the log's tail is recovered but after
+  Start: a lone voter may already have elected and appended its NoOp, which moves E by one per
+  refused open (durability re-check F2). The gate (docs/design/journal-binding.md, D3 and the
+  open's lifecycle) moves the refusal before Start.
 
 A sound pair has **P_b <= P_H <= E**. A bundle publishes only after strata committed through it,
 and consensus delivers an entry only once the durable commit index covers it, which is persisted
@@ -46,9 +48,8 @@ and strata would skip them as replay.
 | crash with a tail | the last bundle | at least P_b (a commit whose publish was lost) | at least P_H |
 | closed record (a reopen in process, or after a restart) | the close's bundle | at least P_b | the record's last |
 | checkpoint plus a tail | the checkpoint's | at least P_b | at least P_H |
-| a complete install stage that consensus persisted | the boundary B | the old index's, below B (consensus installs only above its commit index); B once activated | at least B |
+| a complete install stage that consensus persisted | the boundary B | the old index's: below B, or at or past it for a requested repair, which keeps its log suffix (core.h `asked_by`); B once activated | at least B |
 | a damaged index (quarantined, opened deferred) | any | 0 | any |
-
 | a restart after an install's activation, before the log passed B | B | B: the leader pins strata at the bundle itself (docs/design/journal-binding.md D5), and the learner's `check_stage` refuses a staged head past it | at least B |
 
 An install's activation (`activate_image`) is not checked: the image replaces the index, so the

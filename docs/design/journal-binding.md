@@ -96,6 +96,53 @@ is created, so a retry finds the same table (the created group's erosion in F2 d
 fresh or deferred index (H = (0, 0)) creates as today. A member removed and re-added over a
 directory its host kept is this case (Q2).
 
+## The open's lifecycle (third round, re-check F2)
+
+Every step of `group::open()` from the loop's table to the first append, at strata:265e046e and
+with the gate; "Writes" names what changes on disk. P_H is `index.applied()`, T_H its term (D1), E
+the recovered log's last index.
+
+| # | Step (thread) | Reads | Writes | E, P_H | Today (265e046e) | Gated |
+|---|---|---|---|---|---|---|
+| 0 | the catalog opens the index (its own chore), before the group exists | strata's manifest log | strata's recovery of a torn manifest tail; nothing past its durable head | P_H fixed here | same | same |
+| 1 | `loop.attach`, `driver.open` (loop) | none | none: a row and a Worker in memory | | | |
+| 2 | `host.status(id)` (loop) | the host's table, in memory | none | | | D4: `none` with H != (0, 0) refuses here, before `create` |
+| 3 | binding read (chore) | `index.applied()`, `applied_term()`, the stage marker `ip`, the damage marker | none | P_H, T_H read | absent | new: accept = {H} plus a complete stage's bundle boundary; a marked replica passes {} (no gate) |
+| 4 | `Store::recover` inside `driver.recover` (loop) | the journal's manifest, data or turn-log records, the checkpoint artifact | per-directory: the owner lock, a truncate of bytes past the verified frontier and its sync, a directory sync (journal.h:312-318). Turn log: the host's hold, a closed group's table entry reopened and its checkpoint record staged (journal.h:604-610) | | runs | runs; each write keeps the recovered state (D7) |
+| 5 | the restore callback (loop) | the checkpoint's application artifact (strata's bundle) | none: `decode` into memory | P_b | | |
+| 6 | `Worker::reopen(closed)` (loop) | the close's record | none: Core's state in memory | | | |
+| 7 | the gate, `refuse(accept)` (loop) | Core's base, last, terms | none; a refusal fences the Worker, whose close writes no record | E is Core's last | absent (accept {}) | refuses here: `recover_refused` carries base, last, membership |
+| 8 | typed initialization (loop, a turn) | | a bootstrap-only group's initial record appended (worker.h:538-545) | | runs | runs only after the gate passed |
+| 9 | reclaim above the headroom (loop, a turn) | | the store's reclaim pass (worker.h:502-507) | | runs | after the gate |
+| 10 | Tick, Start (loop, `admit`): the open call completes | | a lone voter's campaign: its term and vote persisted, then a NoOp appended (the first append) | | runs before strata reads E | after the gate |
+| 11 | `driver.state(id).last` (loop) | Core | | E read, after Start | the check's E (F2: step 10 already moved it) | gone; the refusal's E is step 7's `last` |
+| 12 | `recover` → `adopt` (chore) | `index.applied()`, the stage, markers | the position check first, then `resume` (activates or sweeps a stage), `release_quarantine` (unlinks), `files_.recover` (truncates each named file to its length, unlinks the rest), `mark_damaged` | P_H read | the check: P_H > E refuses | the position check goes; the rest stays |
+| 13 | stale pins' release, `begin_repair` (chore) | strata's held pins | a commit; a damaged replica's reinstall | | | |
+| 14 | ranges above P_b apply (chore) | | strata's applies and commits, the set's writes | | | |
+
+Writes before the check today: steps 4, 8, 9 and 10, and step 10 changes the state the check
+reads (a lone voter's term and NoOp): the refusal erodes by one entry per open (job
+261130-090540-263d6e). With the gate, only step 4 precedes the refusal, and it keeps base, last,
+terms and the hard state (D7). Step 0 is the index's own recovery: it never moves P_H.
+
+Sweep of the other open paths (every caller of `driver.recover` or `driver.create` in
+include/strata/group):
+
+- `group::open`, stored, closed or bounded: steps above. Bounded: `Store::recover` loses the
+  group (`host.lose`, a table write) and throws at step 4, before the gate: the journal's own
+  damage path (replication-group.md), not a refusal.
+- `group::open`, `none`: `driver.create` writes the store's bootstrap (and the turn log's create
+  record) before step 11 reads E; D4 moves the refusal before it.
+- `witness::open` (witness.hh:47): ungated by design (no index, nothing to bind); its own
+  recover writes as step 4 and 8-10.
+- A reinstall's activation (`activate_image`, group.hh:1634) adopts with no E: the image replaces
+  the index (D5).
+
+The stub (until `strata:applied-term` lands): strata::group reads the term through one helper that
+calls `index.applied_term()` when strata's core provides it (a `requires` check) and has none
+otherwise; with none the open passes accept {} and keeps step 12's check, and the A4 test reports
+itself skipped. Once applied-term lands, the helper and the check go.
+
 ## D5. An install lands the index on its bundle
 
 The leader pins the generation strata committed at the bundle itself, so G's head is (B, T_B), and

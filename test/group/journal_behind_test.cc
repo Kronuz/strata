@@ -312,11 +312,11 @@ void missing() {
 	p = std::make_unique<process>(d, app);
 	check(p->host->status(gid) == j::GroupStatus::none, "the empty journal holds no group");
 	const auto error = p->open();
-	// The create's log end: the refusal names it, below P_H.
+	// The created log holds no entry: the refusal names E = 0.
 	const auto text = what(error);
 	const auto at = text.find("E = ");
 	const cs::Index e = at == std::string::npos ? 0 : std::stoull(text.substr(at + 4));
-	check(e < ph, "the created log ends below P_H: E = " + std::to_string(e));
+	check(at != std::string::npos && e == 0, "the refusal names the created log's end, E = 0: " + text);
 	refused(*p, error, ph, e, before);
 	p->shut();
 	opens_with(d, app, std::move(newest), std::nullopt, 3);
