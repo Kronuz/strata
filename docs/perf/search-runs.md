@@ -42,17 +42,35 @@ Counts agree on every query (0 mismatches). Indexing the same corpus took 20.7 s
 
 ## Exclusive A/B
 
-Pending: strict smoke 261125-041712-dedde3, exclusive A/B with A/A 261125-041728-c7bab8 (both at
-strata `3292724f`, 550,000 documents, A, A2, B and C).
+Job 261130-082027-ed2478 (`quiet exclusive`, development Mac, strata `5f3ec344`, prospect
+`c99e6be`), 8 rounds, best of 3 per query per round; smoke 261125-064615-6fb846. Segments: A and A2
+3 (the tiers), B 58 (every flush a run, under the cap), C 16 (the cap of 16 merging adjacent runs).
+Counts agree on every query on every side (0 mismatches).
+
+| Command | Set | A p50/p99 µs | B (64) p50/p99 µs | C (16) p50/p99 µs | p99 B/A | p99 C/A | per query B/A [95%] | per query C/A | A2/A (A/A) |
+|---|---|---|---|---|---:|---:|---|---:|---|
+| TOP_10 | term | 27.9/163 | 204/355 | 66.5/190 | 2.18 | 1.17 | 6.13 [5.63, 6.66] | 2.20 | 1.002 [0.995, 1.009] |
+| TOP_10 | phrase | 351/18,867 | 721/19,832 | 433/18,571 | 1.05 | 0.98 | 2.83 [2.52, 3.20] | 1.67 | 1.023 [1.012, 1.034] |
+| TOP_10 | AND | 70.4/3,385 | 381/3,381 | 150/3,016 | 1.00 | 0.89 | 4.50 [4.02, 4.98] | 2.06 | 1.027 [1.019, 1.035] |
+| COUNT | term | 3.0/4.0 | 45.8/55.8 | 12.6/17.1 | 13.95 | 4.26 | 15.59 [15.17, 16.05] | 4.23 | 1.022 [1.019, 1.024] |
+| COUNT | phrase | 364/37,707 | 721/41,868 | 432/36,693 | 1.11 | 0.97 | 2.64 [2.34, 2.99] | 1.57 | 1.000 [0.989, 1.012] |
+| COUNT | AND | 83.4/372 | 410/677 | 168/436 | 1.82 | 1.17 | 4.73 [4.30, 5.18] | 1.99 | 1.050 [1.042, 1.058] |
+
+The A/A holds within 5% on every row, so every B and C row is past noise. Per run, from the p50s:
+a `TOP_10` term query pays 3.2 µs ((204.4 − 27.9) / 55 more segments; 3.0 µs from C), an AND
+5.7 µs, a phrase 6.7 µs, a term `COUNT` 0.78 µs. The p99 of the phrase and AND rows sits on
+queries of 3 to 40 ms whose postings work hides the runs; the term rows' p99 does not (2.2x at 64,
+1.17x at 16). Even 16 runs costs every set 1.6x to 2.2x per query: no cap above the tiers' count is
+free for postings.
 
 ## Reading
 
-The per-run cost is a fixed setup per segment and per query: from the light rows, about 6.6 µs a
-run for a `TOP_10` term query ((440 − 59) / 58 more segments) and 1.6 µs for a term `COUNT`. A
+The per-run cost is a fixed setup per segment and per query: 3.2 µs a run for a `TOP_10` term query
+and 0.78 µs for a term `COUNT` on the exclusive rows (6.6 and 1.6 µs on the shared host). A
 query whose own work is small (a rare term, a selective AND) pays it in full, so p50 moves most;
-a query dominated by postings work (a common phrase, 36 to 85 ms) hides it, so the p99 of phrases
-ties. Runs share no term range: keys order the runs, not the words, so every run holds postings
-for every common term and no per-run term bound can skip one on text. Past 10% p99 on every
-`TOP_10` row, so the cap follows the layout (lead's decision, 2026-11-25; strata `60e6cf55`):
+a query dominated by postings work (a common phrase or AND, 3 to 42 ms) hides it, so the p99 of
+the phrase and AND `TOP_10` rows ties. Runs share no term range: keys order the runs, not the words, so every run holds postings
+for every common term and no per-run term bound can skip one on text. Past 10% p99 on the term
+rows and the AND `COUNT`, and 2.8x to 6.1x per query on every `TOP_10` set, so the cap follows the layout (lead's decision, 2026-11-25; strata `60e6cf55`):
 `segment_policy<Layout>::max_runs` is 64 for `document_layout` and 0, the tiers alone, for a layout
 with postings (`docs/mechanisms/sorted-runs.md`, "Why 64").

@@ -30,9 +30,9 @@ The cap bounds what every segment costs whatever its size. Per run:
 1. Search fan-out, the binding cost. A postings query visits every segment: a dictionary walk per
    term, a scorer tree, the per-segment setup of query-gap H20. Keys order the runs, not the words,
    so on text every run holds postings for every common term and no term bound skips one. Measured
-   (`docs/perf/search-runs.md`, light probe): a sequentially keyed text index at 62 runs against
-   the tiers' 4 segments costs a `TOP_10` term query 7.5x at p50 and 2.5x at p99 (about 6.6 µs a
-   run), an AND 6.4x and 1.5x, a phrase 3.7x and 1.17x.
+   (`docs/perf/search-runs.md`, exclusive job 261130-082027-ed2478): a sequentially keyed text index
+   at 58 runs against the tiers' 3 segments costs a `TOP_10` term query 6.1x per query and 2.2x at
+   p99 (3.2 µs a run), an AND 4.5x, a phrase 2.8x; at 16 runs still 1.7x to 2.2x.
 2. Maps and vnodes. An open index holds two descriptors whatever its segments (the directory and
    its manifest, `docs/perf/fd-budget.md`), but each mapped segment holds one map and one vnode
    that `resource_budget` counts (`docs/design/limits.md`, cold-tier rows). With many indexes a
@@ -100,6 +100,23 @@ amplification, CPU and memory of `tenx1` fillseq move: 37% fewer bytes written, 
 operation, 34% less peak RSS. Random keys settle nothing; their differences are merge timing.
 After a fillseq, readall returns the same get digest on A and B (eb2a3ad93b05aafe, 1,000,000 hits).
 
+Step 2 (runs at any size, the cap, `key_ranges`), job 261125-020727-610311, A = strata `31fcb7b3`
+(step 1), B = `54b4c043`, the same set and trials:
+
+| Row | write amp A/B | CPU µs/op A/B | peak RSS MiB A/B | ops/s B/A [95% CI] |
+|---|---|---|---|---|
+| `tenx1` fillseq | 1.30/0.57 | 2.27/1.37 | 83/64 | 1.15 [1.06, 1.27] |
+| `tenx1` fillrandom | 2.10/2.10 | 3.97/3.93 | 147/145 | 1.01 [0.88, 1.10], tie |
+| `twox1` fillseq | 1.62/0.58 | 1.92/1.35 | 37/17 | 1.08 [1.04, 1.17] |
+| `twox1` fillrandom | 1.70/1.71 | 2.42/2.58 | 36/39 | 0.93 [0.90, 0.99], within the A/A |
+| `tenx1` readrandom | 2.08/2.11 | 2.51/2.57 | 171/175 | 0.97 [0.97, 1.04], tie |
+
+The A/A spreads 2.6-17.5%. A fillseq of 1,000,000 records then readall, 3 trials each: write amp
+1.30 to 0.575 (62 runs where step 1 left 8 or 9 segments), the fill at 610-655k to 790k ops/s and
+2.21-2.35 to 1.26 µs/op, readall unchanged (467-475k against 438-481k ops/s, p99 3.2-4.2 µs), and
+the same get digest on both. RocksDB wrote 0.64 of the logical bytes on `tenx1` fillseq in
+document-gate's run, another session: A1's same-session rerun decides the row.
+
 ## Limits
 
 - A scan still opens every segment whose range reaches past its start, runs included: a short scan
@@ -112,6 +129,6 @@ After a fillseq, readall returns the same get digest on A and B (eb2a3ad93b05aaf
   value), where RocksDB writes each SST once and keeps every one.
 - The cap trades search cost for bytes written: an index of text documents keyed in order holds up
   to 64 segments where the tiers alone held 4 to 16, and every postings query pays each one (above:
-  2.5x the p99 of a `TOP_10` term query at 62 runs against 4 segments), so layouts with postings
+  2.2x the p99 of a `TOP_10` term query at 58 runs against 3 segments), so layouts with postings
   keep no runs and write a sequential load as the tiers do. A per-run skip by term bounds would
   help only fields whose values follow the key; a run-aware query path is what could lift it.
