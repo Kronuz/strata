@@ -26,6 +26,12 @@ CATALOG = "include/strata/core/catalog.hh"
 FOOTPRINT = "test/group/footprint_test.cc"
 WITNESS = "include/strata/group/witness.hh"
 
+APPLIED_TERM_STUB = [(INDEX,
+    "\tverdict apply(const transaction& t, files::position at);\n",
+    "\tverdict apply(const transaction& t, files::position at);\n"
+    "\tverdict apply(const transaction& t, files::position at, std::uint64_t) { return apply(t, at); }\n"
+    "\tstd::uint64_t applied_term() const noexcept { return 1; }\n")]
+
 # name: [(file, old, new), ...]
 MUTANTS = {
     # A settle runs with an isolated node still cut off: a cut upload's isolation in a
@@ -83,6 +89,26 @@ MUTANTS = {
     "journal-behind-unchecked": [(GROUP,
         "\t\tif (log_end && ix_->applied().index > *log_end) {\n",
         "\t\tif (false && log_end && ix_->applied().index > *log_end) {\n")],
+    # Not a mutant: a stand-in for strata:applied-term (term 1 at every position, kept in no
+    # file), so the gated open builds and runs before applied-term lands. A lone voter that never
+    # changes term passes group_journal_behind_test stable and leftover-stage with it; the two
+    # mutants below carry it too. Goes once strata's core keeps the applied term.
+    "applied-term-stub": APPLIED_TERM_STUB,
+    # The open recovers ungated: a refused lone voter elects and appends, and the refusal erodes
+    # (A4, re-check F2; --target=group_journal_behind_test stable).
+    "recover-ungated": APPLIED_TERM_STUB + [(GROUP,
+        "\t\t\t\t\t\tstd::move(opening_->closed),\n\t\t\t\t\t\tb.accept);\n",
+        "\t\t\t\t\t\tstd::move(opening_->closed),\n\t\t\t\t\t\tstd::vector<cs::LogBoundary>{});\n")],
+    # A complete stage's bundle binds at any position: a stage left below P_H admits a journal
+    # older than the index (design check G1; --target=group_journal_behind_test leftover-stage).
+    "stage-always": APPLIED_TERM_STUB + [(GROUP,
+        "s && s->base.position > b.head.index) {",
+        "s) {")],
+    # The open creates a group under an index with state (D4): the created group stays in the
+    # host's table (--target=group_journal_behind_test missing).
+    "create-over-head": [(GROUP,
+        "\t\t\t} else if (b.head.index != 0 && !b.damaged) {\n",
+        "\t\t\t} else if (false) {\n")],
     # The capture skips its mark: strata's position may stay below P_b (D16 step 1).
     "no-mark": [(GROUP,
         "\t\t\tif (ix_->applied() < files::position{at, 1}) {\n",

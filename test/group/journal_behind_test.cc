@@ -7,8 +7,14 @@
 // journal the index stopped with, put back, opens and reads every write.
 // crash: the same with the journal copied from a running group and the process killed after more
 // writes and a checkpoint.
-// missing: the journal replaced by an empty one: the group is created over an index with state
-// and refuses as P_H > E.
+// missing: the journal replaced by an empty one: the open refuses before creating a group over an
+// index with state (journal-binding.md D4); the table still holds no group.
+// stable (A4, re-check F2): a lone voter's journal copied while it ran, put back under an index 1
+// and 2 entries past it, opened 10 times: each refuses at consensus's recover gate with the same
+// P_H and E, and every journal, index and volume file stays byte-equal. Skipped (77) until strata's
+// core keeps the applied term (strata:applied-term).
+// leftover-stage (design check G1): a complete stage left below P_H by a crash, its bundle inside
+// a journal put back older than the index: the stage admits nothing, every open refuses.
 // sound: a crash after a checkpoint and more acknowledged writes, journal and directory through
 // faultfs's crash: the reopen has P_H < E, replays (P_H, E] and serves every acknowledged write.
 // `group_journal_behind_test [clean-stop|crash|missing|sound]`.
@@ -311,15 +317,92 @@ void missing() {
 	const auto before = files_of(d.dir);
 	p = std::make_unique<process>(d, app);
 	check(p->host->status(gid) == j::GroupStatus::none, "the empty journal holds no group");
+	const auto journal = files_of(*d.host);
 	const auto error = p->open();
-	// The created log holds no entry: the refusal names E = 0.
 	const auto text = what(error);
-	const auto at = text.find("E = ");
-	const cs::Index e = at == std::string::npos ? 0 : std::stoull(text.substr(at + 4));
-	check(at != std::string::npos && e == 0, "the refusal names the created log's end, E = 0: " + text);
-	refused(*p, error, ph, e, before);
+	check(error && text.find("the journal holds no group under strata's durable head P_H = " + std::to_string(ph) + ":") != std::string::npos,
+		"the open refuses before create, naming P_H = " + std::to_string(ph) + ": " + text);
+	check(p->host->status(gid) == j::GroupStatus::none, "the refused open created no group");
+	check(!p->lp->find(gid) && p->lp->driver().groups() == 0, "the refused open left the loop's table and closed its row");
+	check(files_of(d.dir) == before, "every index and volume file is byte-equal");
+	check(files_of(*d.host) == journal, "the journal is byte-equal");
 	p->shut();
 	opens_with(d, app, std::move(newest), std::nullopt, 3);
+}
+
+// A lone voter's journal copied after `kept` writes, the index `gap` writes past it.
+struct older_copy {
+	cs::Index e = 0, ph = 0, term = 0;
+	fl::filesystem journal;
+};
+older_copy run_past_copy(disks& d, blob::app& app, int gap) {
+	auto p = std::make_unique<process>(d, app);
+	check(!p->open(), "the first open");
+	write_all(*p, {"a", "b"});
+	older_copy c{p->last(), 0, 0, d.host->snapshot()};
+	if (gap >= 1) { write_all(*p, {"c"}); }
+	if (gap >= 2) { write_all(*p, {"d"}); }
+	c.ph = p->checkpoint();
+	c.term = p->lp->driver().state(gid)->term;
+	p->shut();
+	return c;
+}
+// `n` opens of the journal put back: each refuses naming the same P_H and E; the index's files stay
+// byte-equal, and the journal's equal what a restart that opens nothing leaves (each host start
+// adds its own turn-log segment, as consensus's recover_gate_lone compares).
+void refuses_every_time(disks& d, blob::app& app, const older_copy& c, int n) {
+	const auto index_before = files_of(d.dir);
+	for (int attempt = 1; attempt <= n; ++attempt) {
+		disks idle;
+		idle.host = std::make_unique<fl::filesystem>(d.host->snapshot());
+		std::make_unique<process>(idle, app)->shut();
+		const auto expected = files_of(*idle.host);
+		auto p = std::make_unique<process>(d, app);
+		refused(*p, p->open(), c.ph, c.e, index_before);
+		p->shut();
+		const auto after = files_of(*d.host);
+		std::string changed;
+		for (const auto& [name, bytes] : after) {
+			if (const auto it = expected.find(name); it == expected.end() || it->second != bytes) { changed += " " + name; }
+		}
+		for (const auto& [name, bytes] : expected) {
+			if (!after.contains(name)) { changed += " -" + name; }
+		}
+		check(changed.empty(), "open " + std::to_string(attempt) + ": the journal is byte-equal to an idle restart's; changed:" + changed);
+	}
+}
+
+void stable() {
+	for (const int gap : {1, 2}) {
+		context = "stable, P_H = E + " + std::to_string(gap);
+		disks d;
+		blob::app app;
+		auto c = run_past_copy(d, app, gap);
+		check(c.ph == c.e + cs::Index(gap), "the index is " + std::to_string(gap) + " past the copy: P_H " + std::to_string(c.ph) + ", E " + std::to_string(c.e));
+		d.host = std::make_unique<fl::filesystem>(std::move(c.journal));
+		refuses_every_time(d, app, c, 10);
+	}
+}
+
+void leftover_stage() {
+	context = "leftover-stage";
+	disks d;
+	blob::app app;
+	auto c = run_past_copy(d, app, 2);
+	// A stage validated for bundle S = E, never persisted: above the copy's bundle, below P_H.
+	sg::install_pin pin;
+	pin.base.position = c.e;
+	pin.base.term = c.term;
+	{
+		fl::io io(d.dir);
+		auto f = io.create_exclusive("ip");
+		const auto bytes = sg::encode(pin);
+		for (std::size_t done = 0; done < bytes.size();) { done += f->write_at(done, std::string_view(bytes).substr(done)); }
+		f->sync();
+		io.sync_directory();
+	}
+	d.host = std::make_unique<fl::filesystem>(std::move(c.journal));
+	refuses_every_time(d, app, c, 3);
 }
 
 void sound(std::uint64_t seed) {
@@ -356,6 +439,13 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "clean-stop") { clean_stop(); }
 	if (only.empty() || only == "crash") { crash(); }
 	if (only.empty() || only == "missing") { missing(); }
+	if (only == "stable" || only == "leftover-stage") {
+		if (!sg::applied_term_known<blob::index_type>) {
+			std::printf("journal-behind %s: skipped, strata's core keeps no applied term (strata:applied-term)\n", only.c_str());
+			return 77;
+		}
+		only == "stable" ? stable() : leftover_stage();
+	}
 	if (only.empty() || only == "sound") {
 		for (std::uint64_t seed = 1; seed <= 8; ++seed) { sound(seed); }
 	}

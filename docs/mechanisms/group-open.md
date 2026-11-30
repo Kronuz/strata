@@ -22,8 +22,12 @@ after the entry. Each break of that order refuses the open.
 | Refusal | Order broken | How it arises | Checked | Leaves on disk |
 |---|---|---|---|---|
 | **Journal older** | P_H > E | the journal put back from an earlier copy, a copy of a running data root, a plain-mode power cut on macOS that lost the log's tail | first in `adopt`, before install's `resume`, the quarantine's release and the file set's recover | every index and volume file byte-equal; consensus closes the group's row in the journal |
-| **Journal missing** | P_H > E, E the created log's | the journal holds no group (lost or replaced) over an index with state: `open` creates the group, and its new log ends below P_H | the same check | the same; the created group's row is closed |
+| **Journal missing** | no group, P_H > 0 | the journal holds no group (lost, replaced, or a bounded group the journal lost) over an index with state | before `driver.create` (journal-binding.md D4) | every index, volume and journal file byte-equal; no group created |
 | **Index older** | P_b > P_H | the index's directory put back from an earlier copy, under a newer journal | in `adopt` after `resume`, before the file set's recover | the index's files as `resume` left them (it finishes or sweeps an install stage only); the file set untouched |
+
+With strata's applied term (`strata:applied-term`), journal older and index older refuse inside
+consensus's gated `driver.recover`, before Start, so a retry finds the same log; until then the
+check runs in `adopt` after Start (journal-binding.md, the open's lifecycle).
 
 A journal whose log is damaged is refused earlier still: journal's Store loses a bounded group
 inside `driver.recover`, before `adopt` (replication-group.md, A damaged turn log).

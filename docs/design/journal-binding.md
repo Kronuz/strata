@@ -107,7 +107,7 @@ the recovered log's last index.
 | 0 | the catalog opens the index (its own chore), before the group exists | strata's manifest log | strata's recovery of a torn manifest tail; nothing past its durable head | P_H fixed here | same | same |
 | 1 | `loop.attach`, `driver.open` (loop) | none | none: a row and a Worker in memory | | | |
 | 2 | `host.status(id)` (loop) | the host's table, in memory | none | | | D4: `none` with H != (0, 0) refuses here, before `create` |
-| 3 | binding read (chore) | `index.applied()`, `applied_term()`, the stage marker `ip`, the damage marker | none | P_H, T_H read | absent | new: accept = {H} plus a complete stage's bundle boundary; a marked replica passes {} (no gate) |
+| 3 | binding read (chore, before the hold that queues ranges behind recovery) | `index.applied()`, `applied_term()`, the stage marker `ip`, the damage marker | none | P_H, T_H read | absent | new: accept = {H}, plus a complete stage's bundle boundary S only when S.position > P_H (design check G1: a stage a crash left below P_H, kept because S > R, would admit a journal put back to S <= E < P_H); a marked replica passes {} (no gate) |
 | 4 | `Store::recover` inside `driver.recover` (loop) | the journal's manifest, data or turn-log records, the checkpoint artifact | per-directory: the owner lock, a truncate of bytes past the verified frontier and its sync, a directory sync (journal.h:312-318). Turn log: the host's hold, a closed group's table entry reopened and its checkpoint record staged (journal.h:604-610) | | runs | runs; each write keeps the recovered state (D7) |
 | 5 | the restore callback (loop) | the checkpoint's application artifact (strata's bundle) | none: `decode` into memory | P_b | | |
 | 6 | `Worker::reopen(closed)` (loop) | the close's record | none: Core's state in memory | | | |
@@ -120,6 +120,11 @@ the recovered log's last index.
 | 13 | stale pins' release, `begin_repair` (chore) | strata's held pins | a commit; a damaged replica's reinstall | | | |
 | 14 | ranges above P_b apply (chore) | | strata's applies and commits, the set's writes | | | |
 
+After a refusal D6 repairs in place (a learner, or an index older than its journal): the open
+closes the fenced row (a second recover on it fails at `begin`), writes the damage marker (the one
+write after a refusal, D7's exemption), and opens again from step 1 with accept {} (design check
+G2). Not built in this round: every refusal throws.
+
 Writes before the check today: steps 4, 8, 9 and 10, and step 10 changes the state the check
 reads (a lone voter's term and NoOp): the refusal erodes by one entry per open (job
 261130-090540-263d6e). With the gate, only step 4 precedes the refusal, and it keeps base, last,
@@ -130,18 +135,21 @@ include/strata/group):
 
 - `group::open`, stored, closed or bounded: steps above. Bounded: `Store::recover` loses the
   group (`host.lose`, a table write) and throws at step 4, before the gate: the journal's own
-  damage path (replication-group.md), not a refusal.
+  damage path (replication-group.md), not a refusal. The next open finds `none`, and D4 refuses
+  it while H != (0, 0), so a bounded journal over an index with state stays refused (W3).
 - `group::open`, `none`: `driver.create` writes the store's bootstrap (and the turn log's create
   record) before step 11 reads E; D4 moves the refusal before it.
 - `witness::open` (witness.hh:47): ungated by design (no index, nothing to bind); its own
-  recover writes as step 4 and 8-10.
+  recover writes as step 4 and 8-10. A witness's journal put back, like a marked replica's, can
+  still vote with lost state (D3's second reason): nothing binds it (W1).
 - A reinstall's activation (`activate_image`, group.hh:1634) adopts with no E: the image replaces
   the index (D5).
 
-The stub (until `strata:applied-term` lands): strata::group reads the term through one helper that
-calls `index.applied_term()` when strata's core provides it (a `requires` check) and has none
-otherwise; with none the open passes accept {} and keeps step 12's check, and the A4 test reports
-itself skipped. Once applied-term lands, the helper and the check go.
+The stub (until `strata:applied-term` lands): `applied_term_known<Index>` (group.hh) checks that
+strata's core provides `applied_term()` and `apply(t, at, term)`. With them the open gates and
+every write passes its entry's term (the capture's empty transaction the term at P_b, W2);
+without them the open passes accept {}, keeps step 12's check, and the A4 and G1 cases report
+themselves skipped (77). Once applied-term lands, the check and step 12's position check go.
 
 ## D5. An install lands the index on its bundle
 

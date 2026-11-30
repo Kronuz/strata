@@ -178,9 +178,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # An open over a log that ends before the index's durable head refuses (docs/mechanisms/group-open.md).
   add_executable(group_journal_behind_test test/group/journal_behind_test.cc)
   target_link_libraries(group_journal_behind_test PRIVATE strata::group)
-  foreach(case clean-stop crash missing sound)
+  foreach(case clean-stop crash missing sound stable leftover-stage)
     add_test(NAME group_journal_behind_${case} COMMAND group_journal_behind_test ${case})
-    set_tests_properties(group_journal_behind_${case} PROPERTIES TIMEOUT 300)
+    # stable and leftover-stage skip (77) until strata's core keeps the applied term.
+    set_tests_properties(group_journal_behind_${case} PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   endforeach()
 
   add_executable(group_lifetime_test test/group/lifetime_test.cc)

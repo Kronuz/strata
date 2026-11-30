@@ -56,8 +56,9 @@ struct install_file {
 	bool operator==(const install_file&) const = default;
 };
 
-// What an install moves: the leader's bundle, the strata checkpoint generation pinned at or past
-// it, the files strata reads to open that generation, and the set's files the bundle names.
+// What an install moves: the leader's bundle, the strata checkpoint generation pinned at it
+// (journal-binding.md D5), the files strata reads to open that generation, and the set's files
+// the bundle names.
 struct install_pin {
 	bundle base;
 	std::uint64_t generation = 0;
