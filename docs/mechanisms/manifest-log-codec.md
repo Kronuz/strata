@@ -11,8 +11,9 @@ and checks their bytes (D2). No record has a magic or a CRC of its own.
 
 ## State
 
-`log_state` is what a snapshot holds and an edit changes: the UUID, the generation, fourteen scalars
-(revision, last docid, next segment id, applied position as index and count, schema version,
+`log_state` is what a snapshot holds and an edit changes: the UUID, the generation, fifteen scalars
+(revision, last docid, next segment id, applied position as index and count, applied term
+(applied-term.md), schema version,
 configured structures, mask, min and max segment versions, document count, total length, live count,
 live length), pins (ascending), segments by id, metadata (keys ascending), the field table, and the
 index's attributes. A `log_segment` is `segment_ref`'s fields with its deleted set.
@@ -48,7 +49,7 @@ Every integer is LEB128 in its shortest form; the decoder refuses a longer one, 
 from exactly one encoding.
 
 ```
-snapshot: [1][generation][files version][UUID 16][14 scalars][pins: n, each]
+snapshot: [1][generation][files version][UUID 16][15 scalars][pins: n, each]
           [segments: n, entries][metadata: n, (key, value) sized][fields: n, declarations][attributes]
 edit:     [2][generation][scalar mask][the carried scalars][section mask][sections present, in bit order]
 entry:    [id][identity 16][size][footer CRC][documents][live][live length]

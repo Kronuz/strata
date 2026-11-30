@@ -75,6 +75,7 @@ void basic_index<Layout>::install(kronuz::journal::IO& source, std::uint64_t gen
 	}
 	guarded([&] {
 		segs_ = std::move(got);
+		index_ranges();
 		clear_buffer();
 		reserved_ = 0;  // the discarded buffer's reservations
 		if (permit_) { permit_.settle(); }
@@ -85,6 +86,7 @@ void basic_index<Layout>::install(kronuz::journal::IO& source, std::uint64_t gen
 		cur_.last_docid = theirs.last_docid;
 		cur_.schema_version = theirs.schema_version;
 		cur_.applied = {theirs.applied_index, theirs.applied_count};
+		cur_.applied_term = theirs.applied_term;  // the source's, with its position
 		cur_.configured = theirs.configured;
 		// The content is replaced whole: a rollover, the pins dropped, the change list moot.
 		rollover_owed_ = true;

@@ -15,6 +15,7 @@
 #include "strata/core/manifest_log.hh"
 #include "strata/core/hazard.hh"
 #include "strata/core/index_ledger.hh"
+#include "strata/core/key_ranges.hh"
 #include "strata/core/merge.hh"
 #include "strata/core/merge_policy.hh"
 #include "strata/core/owner.hh"
@@ -757,7 +758,7 @@ struct basic_index_options {
 	std::uint64_t reclaim_step = 16 << 20;
 	std::uint64_t reclaim_slice = 64 << 20;
 	std::uint64_t reclaim_cap = 64 << 20;
-	merge_policy policy;
+	merge_policy policy{.max_runs = segment_policy<Layout>::max_runs};  // the layout's run cap
 	// Reordering at merge (docs/design/reordering.md D4): `force_merge` reorders the merges
 	// force_merge() runs, as Lucene's BP reorderer does; `merges` also every merge whose
 	// output holds at least `reorder_min_docs` live documents.
@@ -908,7 +909,11 @@ public:
 	// A logged index (options::log) given no position logs an accepted transaction (standalone-turn-log
 	// D2, D3): its command joins the group's open record, or past options::command_bytes streams as
 	// chunk records (rocksdb-parity A3), and the position it takes there becomes the applied one.
-	verdict apply(const transaction& t, files::position at);
+	// `term` is the term of the log entry at `at`, recorded with it (applied_term()); 0 for a
+	// standalone or logged index, which refuses any other. At a new position, a term below the
+	// applied one, or another term at the applied log index, throws std::invalid_argument before
+	// anything changes: a log's terms never decrease, and one entry has one term.
+	verdict apply(const transaction& t, files::position at, std::uint64_t term = 0);
 
 	// A logged index's V (D4): what its log made durable, and its group's last durable sequence.
 	std::uint64_t logged_visible() const noexcept { return logged_ ? logged_->visible.load(std::memory_order_acquire) : visible_; }
@@ -1400,6 +1405,9 @@ public:
 	std::uint64_t last_docid() const noexcept { return cur_.last_docid; }
 	// The applied position, committed or not; the head's is manifest().applied().
 	files::position applied() const noexcept { return cur_.applied; }
+	// The term apply() recorded with applied(), or an install adopted with it; the head's is
+	// manifest().applied_term (docs/mechanisms/applied-term.md).
+	std::uint64_t applied_term() const noexcept { return cur_.applied_term; }
 	std::uint64_t schema_version() const noexcept { return cur_.schema_version; }
 	const std::map<std::string, std::string>& metadata() const noexcept { return meta_; }
 	// The field table as of the last applied transaction (never an in-flight one: apply runs on the
@@ -2590,6 +2598,15 @@ private:
 
 	// A key's live copy: the buffers' key maps newest first, then segments newest first.
 	copy lookup_key(std::string_view key) const;
+	// Rebuilds ranges_ from segs_; called right after every change to segs_ or its records.
+	void index_ranges() noexcept;
+	// The segments a key's lookup probes, as owned_segments lists them (get_segments' Segs).
+	struct probed_segments {
+		const std::vector<std::shared_ptr<open_segment>>& segs;
+		key_ranges::probes p;
+		std::size_t size() const noexcept { return p.size(); }
+		segment_view operator[](std::size_t i) const noexcept { return owned_segments{segs}[p[i]]; }
+	};
 	// A copy's key, when the buffer holds it; a segment's is not recoverable from its ordinal.
 	std::string_view key_of_copy(const copy& c) const;
 
@@ -2879,6 +2896,7 @@ private:
 		std::array<char, 16> uuid{};
 		std::uint64_t last_docid = 0, next_segment = 1, schema_version = 0, configured = 0;
 		files::position applied;
+		std::uint64_t applied_term = 0;  // the term of the entry at `applied`
 	} cur_;
 	// The current log (manifest-log D1, D4): its descriptor while hot, its appender, the generation
 	// of its snapshot (0: none yet), its end and the edits it holds; a rollover is owed by the first
@@ -2893,6 +2911,7 @@ private:
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> deleted_since_;
 	std::set<std::string> meta_since_;
 	std::vector<std::shared_ptr<open_segment>> segs_;  // by id, as the manifest lists them; a background merge shares its sources
+	key_ranges ranges_;  // segs_' mapped key ranges, for lookups (D9)
 	std::vector<std::shared_ptr<merge_job>> pending_;  // handed to the executor, oldest first
 	// The buffers (D18's stage 2, write-buffer D3, D8): the active one takes writes; frozen ones,
 	// oldest first, wait for their flush. In an inverting layout each holds its inverter.

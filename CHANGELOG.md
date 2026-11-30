@@ -6,6 +6,11 @@ entries are dated.
 
 ## 2026-11-30
 
+### Added
+
+- The index records the term of the log entry at its applied position: `apply(const transaction&, files::position at, std::uint64_t term = 0)` and `applied_term()`. At a new position, a lower term, or another term at the applied log index, throws `std::invalid_argument`. Install adopts the source generation's term; a standalone or logged index records 0 and refuses another (docs/mechanisms/applied-term.md).
+- The manifest log carries an `applied_term` scalar after `applied_count`; the files version is 0x8000'0009. A log of 0x8000'0008 opens with term 0 and rolls over to the new version at its first commit.
+
 ### Changed
 
 - `strata::group::open()` refuses a journal that holds no group under an index with state before it creates one (docs/design/journal-binding.md D4): the host's table still holds no group after the refusal, so a retry refuses the same way. Before, the open created the group, and its election could append before the position check refused.

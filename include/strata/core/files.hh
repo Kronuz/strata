@@ -38,7 +38,8 @@ namespace files {
 // index is refused, never misparsed (C17). 0x8000'0006: the field table replaces the slot table
 // (fields-and-keys F1). 0x8000'0007: the manifest drops the key prefix (F3). 0x8000'0008: the
 // manifest log replaces the manifest, live-docs, metadata and field-table files (manifest-log D11).
-inline constexpr std::uint64_t pre_freeze = 0x8000'0008;
+// 0x8000'0009: the log's applied_term scalar (applied-term); a log of 0x8000'0008 reads with term 0.
+inline constexpr std::uint64_t pre_freeze = 0x8000'0009;
 inline constexpr std::uint64_t version = pre_freeze;
 // The retired manifest file's magic: a `manifest-<g>` that starts with it is another build's
 // index (unsupported_index, D11).
