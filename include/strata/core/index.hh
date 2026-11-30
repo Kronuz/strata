@@ -910,8 +910,9 @@ public:
 	// D2, D3): its command joins the group's open record, or past options::command_bytes streams as
 	// chunk records (rocksdb-parity A3), and the position it takes there becomes the applied one.
 	// `term` is the term of the log entry at `at`, recorded with it (applied_term()); 0 for a
-	// standalone or logged index. A term below the applied one at a new position throws
-	// std::invalid_argument before anything changes: a log's terms never decrease.
+	// standalone or logged index, which refuses any other. At a new position, a term below the
+	// applied one, or another term at the applied log index, throws std::invalid_argument before
+	// anything changes: a log's terms never decrease, and one entry has one term.
 	verdict apply(const transaction& t, files::position at, std::uint64_t term = 0);
 
 	// A logged index's V (D4): what its log made durable, and its group's last durable sequence.

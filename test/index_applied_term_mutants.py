@@ -37,7 +37,11 @@ MUTANTS = {
     # A1: an install keeps the target's term.
     "install-keeps-term": (INDEX_TEST, [(INSTALL, "\t\tcur_.applied_term = theirs.applied_term;  // the source's, with its position\n", "")]),
     # A1: a lower term at a new position is accepted.
-    "lower-term-accepted": (INDEX_TEST, [(APPLY, "if (at > cur_.applied && term < cur_.applied_term) {", "if (false) {")]),
+    "lower-term-accepted": (INDEX_TEST, [(APPLY, "if (term < cur_.applied_term) {", "if (false) {")]),
+    # A1 (review N2): another term at the applied log index is accepted.
+    "same-index-other-term": (INDEX_TEST, [(APPLY, "if (at.index == cur_.applied.index && term != cur_.applied_term) {", "if (false) {")]),
+    # A1 (review N1): a logged index records a term given with a position.
+    "logged-term-accepted": (INDEX_TEST, [(APPLY, "if (term && (at == files::position{} || logged_)) {", "if (term && at == files::position{}) {")]),
     # A1: an old manifest is refused.
     "pre-term-refused": (LOG_TEST, [(LOG, "if (v != version && v != pre_term_version) {", "if (v != version) {")]),
     # A1: an old manifest's edit masks read in this version's order.

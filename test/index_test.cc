@@ -2,6 +2,9 @@
 // explicit docids, replayed positions, commits surviving crashes, fencing, ENOSPC
 // recovery, retention, and fail-closed opens.
 #include "kv_test.hh"
+#include "strata/core/turn_seal.hh"
+
+#include "journal/turn_driver.h"
 
 #include <algorithm>
 #include <random>
@@ -312,10 +315,15 @@ static void applied_term_cases(const kv_index::options& keyed) {
 			CHECK(ix.apply(tx({add("Qd", "d")}), {5, 1}, 6).result == verdict::accepted);  // the same term, a later entry
 			ix.commit();
 			CHECK(!carries_term(last_edit(io)));
+			// One log entry has one term: a later position of index 5 with another term refuses.
+			CHECK(throws([&] { ix.apply(tx({add("Qe", "e")}), {5, 2}, 7); }));
+			CHECK(head_of(ix) == pair_t({5, 1}, 6) && !ix.find_key("Qe"));
+			CHECK(ix.apply(tx({add("Qe", "e")}), {5, 2}, 6).result == verdict::accepted);
+			ix.commit();
 			ix.close();
 		}
 		auto ix = kv_index::open(io, o);
-		CHECK(head_of(ix) == pair_t({5, 1}, 6) && ix.manifest().applied_term == 6);
+		CHECK(head_of(ix) == pair_t({5, 2}, 6) && ix.manifest().applied_term == 6);
 	}
 	// A standalone index writes 0.
 	{
@@ -328,12 +336,40 @@ static void applied_term_cases(const kv_index::options& keyed) {
 			ix.apply(tx({add("Qb", "b")}), {});
 			ix.commit();
 			CHECK(!carries_term(last_edit(io)));
+			CHECK(throws([&] { ix.apply(tx({add("Qc", "c")}), {}, 3); }));  // a term with no position
+			CHECK(!ix.find_key("Qc"));
 		}
 		CHECK(kv_index::open(io, o).applied_term() == 0);
+	}
+	// A logged index records term 0: a term refuses, with a position (a replay's form) or without.
+	{
+		namespace jr = kronuz::journal;
+		fl::filesystem fs, hfs;
+		fl::io io(fs);
+		jr::TurnLogOptions g;
+		g.segment_bytes = 256 << 10;
+		g.block_bytes = 4096;
+		jr::Identity id{};
+		id[0] = 't';
+		jr::Host table(std::make_shared<fl::io>(hfs), id, jr::HostOptions{1, g});
+		strata::turn_sealer sealer(table, 0, id, g, 32 << 10);
+		kv_index::options lo = keyed;
+		lo.log = &sealer;
+		lo.log_group = 7;
+		lo.command_bytes = 32 << 10;
+		auto ix = kv_index::create(io, lo, uuid);
+		CHECK(ix.logged());
+		CHECK(ix.apply(tx({add("Qa", "a")}), {}).result == verdict::accepted);
+		const pair_t before = head_of(ix);
+		CHECK(before.first != position{} && before.second == 0);
+		CHECK(throws([&] { ix.apply(tx({add("Qb", "b")}), {}, 3); }));
+		CHECK(throws([&] { ix.apply(tx({add("Qb", "b")}), {before.first.index + 1, 1}, 3); }));
+		CHECK(head_of(ix) == before && !ix.find_key("Qb"));
 	}
 	// Crash recovery of the manifest log: a crash during a commit that moves the position and the
 	// term opens either pair, never one's position with the other's term. Odd seeds tear the
 	// log first, so the commit rolls over (its snapshot) instead of appending an edit.
+	std::size_t reached[2][2] = {};  // [append, rollover][first, second]
 	for (std::uint64_t seed = 0; seed < 240; ++seed) {
 		fl::filesystem fs;
 		fl::io io(fs);
@@ -362,7 +398,9 @@ static void applied_term_cases(const kv_index::options& keyed) {
 		CHECK(now == first || now == second);
 		CHECK(ix.manifest().applied_term == now.second);
 		CHECK((now == second) == (ix.find_key("Qb").has_value()));
+		++reached[seed % 2][now == second];
 	}
+	for (const auto& path : reached) { CHECK(path[0] > 0 && path[1] > 0); }  // both pairs on both write paths
 	// A merge keeps the term, and writes none.
 	{
 		fl::filesystem fs;

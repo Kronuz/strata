@@ -12,10 +12,13 @@ whether the recovered journal holds the index's head, not only whether it reache
   verdict (a rejected or empty transaction moves both). A replay at or below the applied
   position is skipped and keeps both.
 - `applied_term()`: the term recorded with `applied()`; the head's is `manifest().applied_term`.
-- A term below the applied one at a new position throws `std::invalid_argument` before anything
-  changes: a log's terms never decrease along its indexes. The two-argument call is term 0, so it
-  refuses above a termed head.
-- A standalone index (no position) and a logged index (its own turn log) keep term 0.
+- `std::invalid_argument`, thrown before anything changes, refuses at a new position a term below
+  the applied one (a log's terms never decrease along its indexes) and another term at the applied
+  log index (`{i, 1}` then `{i, 2}`: one entry has one term). The two-argument call is term 0, so
+  it refuses above a termed head.
+- A standalone index (no position) and a logged index (its own turn log) record term 0 and refuse
+  any other, so a logged index's turn-log replay, which moves the position without a term, never
+  meets a recorded one.
 
 ## Where it is written
 
@@ -57,7 +60,8 @@ instead of appending an edit the old log's readers would misplace. Any other ver
   scalar in place, a 15th mask bit refused there, 0x8000'0007 refused.
 - `test/index_test.cc` (`applied_term_cases`): commit and reopen; one scalar per term change and
   none for an unchanged term; an empty transaction at a NoOp's position; a skipped replay; a lower
-  term refused; a standalone index at 0; a crash at each commit step (sync, directory sync,
-  rename, create, write; append and rollover) opens one of the two pairs whole; a merge keeps the
+  term and another term at one log index refused; a standalone and a logged index at 0, a term
+  refused on each; a crash at each commit step (sync, directory sync, rename, create, write; append
+  and rollover, each asserted to reach both pairs) opens one of the two pairs whole; a merge keeps the
   term; an install adopts the source's, lower or 0 included; a pre-term log opens at 0 and rolls
-  over at its first commit.
+  over at its first commit. `test/index_applied_term_mutants.py` breaks each claim; each is killed.
