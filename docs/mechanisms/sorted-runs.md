@@ -111,7 +111,11 @@ Step 2 (runs at any size, the cap, `key_ranges`), job 261125-020727-610311, A = 
 | `twox1` fillrandom | 1.70/1.71 | 2.42/2.58 | 36/39 | 0.93 [0.90, 0.99], within the A/A |
 | `tenx1` readrandom | 2.08/2.11 | 2.51/2.57 | 171/175 | 0.97 [0.97, 1.04], tie |
 
-The A/A spreads 2.6-17.5%. A fillseq of 1,000,000 records then readall, 3 trials each: write amp
+The A/A spreads 2.6-17.5%. The same job at `5f3ec344` (the layout cap, 261125-064621-f029b4; A/A
+0-6.4%) repeats the sequential rows (`tenx1` fillseq 1.17x [1.14, 1.47], write amp 1.29/0.57, CPU
+2.13/1.25; `twox1` fillseq 1.17x) but reads `tenx1` fillrandom 0.90 [0.88, 1.00], CPU 3.52/4.01,
+where the first job tied (3.97/3.93): B's CPU holds at 3.93-4.01 across both, A's moves 13%, and
+write amp is equal (2.17/2.13). Unsettled; a five-trial rerun of that row decides. A fillseq of 1,000,000 records then readall, 3 trials each: write amp
 1.30 to 0.575 (62 runs where step 1 left 8 or 9 segments), the fill at 610-655k to 790k ops/s and
 2.21-2.35 to 1.26 µs/op, readall unchanged (467-475k against 438-481k ops/s, p99 3.2-4.2 µs), and
 the same get digest on both. RocksDB wrote 0.64 of the logical bytes on `tenx1` fillseq in
