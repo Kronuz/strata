@@ -81,6 +81,7 @@ files::log_detail::scalar_values basic_index<Layout>::target_scalars(const std::
 	v[sc::next_segment] = cur_.next_segment;
 	v[sc::applied_index] = cur_.applied.index;
 	v[sc::applied_count] = cur_.applied.applied;
+	v[sc::applied_term] = cur_.applied_term;
 	v[sc::schema_version] = cur_.schema_version;
 	v[sc::configured] = cur_.configured;
 	v[sc::mask] = cur_.configured;

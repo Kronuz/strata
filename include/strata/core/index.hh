@@ -909,7 +909,10 @@ public:
 	// A logged index (options::log) given no position logs an accepted transaction (standalone-turn-log
 	// D2, D3): its command joins the group's open record, or past options::command_bytes streams as
 	// chunk records (rocksdb-parity A3), and the position it takes there becomes the applied one.
-	verdict apply(const transaction& t, files::position at);
+	// `term` is the term of the log entry at `at`, recorded with it (applied_term()); 0 for a
+	// standalone or logged index. A term below the applied one at a new position throws
+	// std::invalid_argument before anything changes: a log's terms never decrease.
+	verdict apply(const transaction& t, files::position at, std::uint64_t term = 0);
 
 	// A logged index's V (D4): what its log made durable, and its group's last durable sequence.
 	std::uint64_t logged_visible() const noexcept { return logged_ ? logged_->visible.load(std::memory_order_acquire) : visible_; }
@@ -1401,6 +1404,9 @@ public:
 	std::uint64_t last_docid() const noexcept { return cur_.last_docid; }
 	// The applied position, committed or not; the head's is manifest().applied().
 	files::position applied() const noexcept { return cur_.applied; }
+	// The term apply() recorded with applied(), or an install adopted with it; the head's is
+	// manifest().applied_term (docs/mechanisms/applied-term.md).
+	std::uint64_t applied_term() const noexcept { return cur_.applied_term; }
 	std::uint64_t schema_version() const noexcept { return cur_.schema_version; }
 	const std::map<std::string, std::string>& metadata() const noexcept { return meta_; }
 	// The field table as of the last applied transaction (never an in-flight one: apply runs on the
@@ -2889,6 +2895,7 @@ private:
 		std::array<char, 16> uuid{};
 		std::uint64_t last_docid = 0, next_segment = 1, schema_version = 0, configured = 0;
 		files::position applied;
+		std::uint64_t applied_term = 0;  // the term of the entry at `applied`
 	} cur_;
 	// The current log (manifest-log D1, D4): its descriptor while hot, its appender, the generation
 	// of its snapshot (0: none yet), its end and the edits it holds; a rollover is owed by the first

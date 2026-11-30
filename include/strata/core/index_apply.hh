@@ -6,9 +6,13 @@
 namespace strata {
 
 template <class Layout>
-verdict basic_index<Layout>::apply(const transaction& t, files::position at) {
+verdict basic_index<Layout>::apply(const transaction& t, files::position at, std::uint64_t term) {
 	const writer_scope leased{*this, opts_.defer_io};
 	live();
+	if (at > cur_.applied && term < cur_.applied_term) {
+		throw std::invalid_argument("strata: apply at {" + std::to_string(at.index) + ", " + std::to_string(at.applied) + "} with term " + std::to_string(term) +
+			", below the applied term " + std::to_string(cur_.applied_term));
+	}
 	const bool logs = logged_ && at == files::position{};
 	std::string cmd;
 	if constexpr (command::loggable<Layout>) {
@@ -106,6 +110,7 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at) {
 	if (at != files::position{}) {
 		assert(at > cur_.applied);  // the applied position never moves back
 		cur_.applied = at;
+		cur_.applied_term = term;  // with its position, so one commit's edit carries both
 		changed();  // a rejected transaction moves the position too (SR-D16)
 		if (logged_ && v.result == verdict::accepted) { logged_->replayed(visible_); }  // replay: durable
 	}

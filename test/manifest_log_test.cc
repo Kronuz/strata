@@ -269,10 +269,10 @@ void layout() {
 	log_state s;
 	s.generation = 1;
 	recount(s);
-	const std::string v = "\x88\x80\x80\x80\x08";  // files::version 0x8000'0008 in LEB128
-	CHECK(version == 0x8000'0008);
+	const std::string v = "\x89\x80\x80\x80\x08";  // files::version 0x8000'0009 in LEB128
+	CHECK(version == 0x8000'0009);
 	std::string want = std::string("\x01\x01", 2) + v + std::string(16, '\0');
-	want += std::string("\x00\x00\x01", 3) + std::string(11, '\0');  // revision, last docid, next segment 1, the rest 0
+	want += std::string("\x00\x00\x01", 3) + std::string(12, '\0');  // revision, last docid, next segment 1, the rest 0
 	want += std::string(5, '\0');                                       // pins, segments, metadata, fields, attributes: none
 	CHECK(encode_snapshot(s) == want);
 	CHECK(snapshot_size(s) == want.size());
@@ -283,6 +283,13 @@ void layout() {
 	e.scalars = 1u << log_scalar::revision;
 	e.values[log_scalar::revision] = 5;
 	CHECK(encode_edit(e) == std::string("\x02\x02\x01\x05\x00", 5));  // kind, generation, scalar mask, revision, no sections
+	log_edit term;  // applied_term is bit 5, after applied_count
+	term.generation = 2;
+	term.scalars = 1u << log_scalar::applied_term;
+	term.values[log_scalar::applied_term] = 7;
+	CHECK(log_scalar::applied_term == log_scalar::applied_count + 1);
+	CHECK(encode_edit(term) == std::string("\x02\x02\x20\x07\x00", 5));
+	CHECK(decode_edit(encode_edit(term)) == term);
 
 	log_edit del;
 	del.generation = 3;
@@ -293,8 +300,9 @@ void layout() {
 	CHECK(decode_edit(encode_edit(del)) == del);
 }
 
-// The fixtures: a snapshot and one edit of each kind, bytes committed under test/fixtures/manifest_log.
-log_state fixture_base() {
+// The fixtures: a snapshot and one edit of each kind, bytes committed under test/fixtures/manifest_log;
+// without a term, those of pre_term_version under its pre-term directory.
+log_state fixture_base(bool termed = true) {
 	log_state s;
 	s.uuid = {'s', 't', 'r', 'a', 't', 'a', '-', 'f', 'i', 'x', 't', 'u', 'r', 'e', 's', '!'};
 	s.generation = 3;
@@ -303,6 +311,7 @@ log_state fixture_base() {
 	s.next_segment = 8;
 	s.applied_index = 4;
 	s.applied_count = 1;
+	s.applied_term = termed ? 3 : 0;
 	s.schema_version = 2;
 	s.configured = 15;
 	s.mask = 15 | 1u << 7;
@@ -334,9 +343,9 @@ struct fixture_log {
 	log_state last;                                      // after every edit, as decoded
 };
 
-fixture_log fixture_edits() {
+fixture_log fixture_edits(bool termed = true) {
 	fixture_log f;
-	f.base = fixture_base();
+	f.base = fixture_base(termed);
 	log_state d = f.base;
 	auto step = [&](const char* name, const std::function<void(log_state&)>& change) {
 		log_state c = d;
@@ -346,9 +355,10 @@ fixture_log fixture_edits() {
 		f.edits.emplace_back(name, diff(d, c));
 		d = c;
 	};
-	step("scalars", [](log_state& c) {
+	step("scalars", [&](log_state& c) {
 		c.revision = 10;
 		c.last_docid = 130;
+		if (termed) { c.applied_term = 4; }
 	});
 	step("pins", [](log_state& c) { c.pins = {4}; });
 	step("flush", [](log_state& c) {
@@ -438,6 +448,62 @@ void fixtures() {
 	required.attributes.reset();
 	required.segment_attributes.push_back({5, {{5, "y"}}});
 	CHECK(throws<unsupported_index>([&] { decode_edit(encode_edit(required)); }));
+}
+
+// A log of pre_term_version (applied-term): its committed fixtures decode with term 0 and every
+// other scalar where it was, its edits' masks widened past applied_count; a bit past its 14
+// scalars is damage; another older version is refused.
+void pre_term() {
+	const fixture_log f = fixture_edits(false);
+	const std::filesystem::path dir = std::filesystem::path(STRATA_FIXTURES) / "manifest_log" / "pre-term";
+	auto read = [&](const std::string& name) {
+		std::ifstream in(dir / name, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	};
+	std::uint64_t v = 0;
+	const std::string snap = read("snapshot.bin");
+	log_state s = decode_snapshot(snap, {}, &v);
+	CHECK(v == pre_term_version && s == f.base && s.applied_term == 0);
+	CHECK(encode_snapshot(s) != snap);  // this version writes the term
+	for (const auto& [name, e] : f.edits) {
+		const std::string bytes = read("edit-" + name + ".bin");
+		CHECK(!bytes.empty());
+		apply(s, decode_edit(bytes, {}, pre_term_version));
+	}
+	CHECK(s == f.last);
+	// The flush edit carries scalars past applied_count: read as this version, its mask shifts.
+	const std::string flush = read("edit-flush.bin");
+	const log_edit widened = decode_edit(flush, {}, pre_term_version);
+	CHECK(widened.scalars >> log_scalar::doc_count & 1 && !(widened.scalars >> log_scalar::applied_term & 1));
+	bool shifted = false;
+	try {
+		shifted = !(decode_edit(flush) == widened);
+	} catch (const std::exception&) {
+		shifted = true;
+	}
+	CHECK(shifted);
+	// A whole log of pre_term_version reads, and says so.
+	{
+		::kronuz::journal::framing::Emitter emitter(log_stream(f.base.uuid, f.base.generation), 0);
+		emitter.record(snap);
+		for (std::size_t i = 0; i < 3; ++i) { emitter.record(read("edit-" + f.edits[i].first + ".bin")); }
+		const log_read lr = read_log(emitter.bytes(), f.base.generation);
+		CHECK(lr.version == pre_term_version && lr.edits == 3 && lr.state.applied_term == 0 && lr.state.next_segment == 9);
+		CHECK(read_log(frame_snapshot(f.base), f.base.generation).version == version);
+	}
+	// The old mask has 14 bits.
+	std::string past = std::string("\x02\x04", 2);
+	past += char(0x80);
+	past += char(0x80);
+	past += char(0x01);  // bit 14
+	past += std::string("\x01\x00", 2);
+	CHECK(corrupt([&] { decode_edit(past, {}, pre_term_version); }));
+	CHECK(!corrupt([&] { decode_edit(past); }));  // this version's bit 14 is live_length
+	// 0x8000'0007 is refused, as before.
+	std::string older = snap;
+	CHECK(older.substr(2, 5) == std::string("\x88\x80\x80\x80\x08"));
+	older[2] = char(0x87);
+	CHECK(throws<unsupported_index>([&] { decode_snapshot(older); }));
 }
 
 // Each of D3's replay checks: a valid edit broken one way throws corrupt_index and leaves the
@@ -1534,6 +1600,7 @@ int main(int argc, char** argv) {
 	}
 	stage("layout", layout);
 	stage("fixtures", fixtures);
+	stage("pre-term", pre_term);
 	stage("round trip", [] {
 		for (std::uint64_t seed = 1; seed <= 40; ++seed) { round_trip(seed, 60); }
 	});

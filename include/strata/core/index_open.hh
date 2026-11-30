@@ -350,15 +350,16 @@ void basic_index<Layout>::recover(std::optional<std::uint64_t> to) {
 	index_ranges();
 	meta_ = m_.metadata;
 	fields_ = m_.fields;
-	cur_ = {m_.uuid, m_.last_docid, std::max(m_.next_segment, max_segment + 1), m_.schema_version, m_.configured, {m_.applied_index, m_.applied_count}};
+	cur_ = {m_.uuid, m_.last_docid, std::max(m_.next_segment, max_segment + 1), m_.schema_version, m_.configured, {m_.applied_index, m_.applied_count}, m_.applied_term};
 	if (opts_.keyed && !(cur_.configured & format::bit::keys)) { throw std::invalid_argument("strata: the index is keyless"); }
 	log_g_ = chosen;
 	log_end_ = lr.end;
 	log_edits_ = lr.edits;
 	// A log that does not end at its last whole record replayed (a torn tail, or records past
-	// `to`) is never appended to: the next commit rolls over (D6.4, D7), skipping the torn
-	// record's generation (D6.7). Counters start above every name on disk (D3).
-	rollover_owed_ = lr.dirty || lr.end != ledger_.size_of(index_detail::manifest_name(chosen));
+	// `to`), or of an older files version (applied-term), is never appended to: the next commit
+	// rolls over (D6.4, D7), skipping the torn record's generation (D6.7). Counters start above
+	// every name on disk (D3).
+	rollover_owed_ = lr.dirty || lr.version != files::version || lr.end != ledger_.size_of(index_detail::manifest_name(chosen));
 	next_generation_ = std::max(m_.generation + 1 + (rollover_owed_ ? 1 : 0), top + 1);
 	std::optional<std::uint64_t> newest;
 	if (to) {
