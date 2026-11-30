@@ -181,15 +181,6 @@ struct group_fenced : std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
-// strata's core keeps the term of the entry at its applied position (strata:applied-term). Until
-// it does, the open passes no recover gate and checks positions after Start
-// (docs/design/journal-binding.md, the open's lifecycle: the stub).
-template <class Index>
-inline constexpr bool applied_term_known = requires(Index& ix, const typename Index::transaction& t, files::position at) {
-	{ ix.applied_term() } -> std::convertible_to<std::uint64_t>;
-	ix.apply(t, at, std::uint64_t{});
-};
-
 template <class App>
 	requires application<App>
 class group final : public member {
@@ -290,13 +281,10 @@ public:
 			} else {
 				co_await driver.create(id_, opening_->identity);
 			}
-			// The stub's check: E, the log's end after Start, when no gate ran.
-			std::optional<cs::Index> log_end;
-			if (!b.gated) { log_end = driver.state(id_)->last; }
 			co_await on_chore(
-				[this, b = std::move(restored), log_end]() mutable {
+				[this, b = std::move(restored)]() mutable {
 					try {
-						recover(std::move(b), log_end);
+						recover(std::move(b));
 					} catch (...) {
 						fence_local(error_text(std::current_exception()));  // before any range applies
 						throw;
@@ -945,12 +933,7 @@ private:
 	// One strata attempt at entry `at`'s position (index, 1), with the entry's term.
 	step write(const transaction& t, cs::Index at, std::uint64_t term, verdict& v) {
 		try {
-			if constexpr (applied_term_known<index_type>) {
-				v = ix_->apply(t, files::position{at, 1}, term);
-			} else {
-				(void)term;
-				v = ix_->apply(t, files::position{at, 1});
-			}
+			v = ix_->apply(t, files::position{at, 1}, term);
 		} catch (const index_fenced&) {
 			throw;
 		} catch (...) {
@@ -1263,25 +1246,25 @@ private:
 	struct opening_binding {
 		cs::LogBoundary head{0, 0};
 		std::vector<cs::LogBoundary> accept;
-		bool gated = false, damaged = false;
+		bool damaged = false;
 	};
 	opening_binding binding() {
 		opening_binding b;
-		b.head.index = ix_->applied().index;
+		b.head = {ix_->applied().index, ix_->applied_term()};
 		b.damaged = marked_damaged(files_.io());
-		if constexpr (applied_term_known<index_type>) {
-			if (b.damaged) { return b; }
-			b.head.term = ix_->applied_term();
-			b.gated = true;
-			b.accept.push_back(b.head);
-			if (auto s = staged(files_.io()); s && s->base.position > b.head.index) { b.accept.push_back({s->base.position, s->base.term}); }
-		}
+		if (b.damaged) { return b; }
+		b.accept.push_back(b.head);
+		if (auto s = staged(files_.io()); s && s->base.position > b.head.index) { b.accept.push_back({s->base.position, s->base.term}); }
 		return b;
 	}
 	// The gate's refusal, naming H, the log's base and last, and the remedy (D6).
 	static std::string refusal(const opening_binding& b, const cs::recover_refused& r) {
 		const auto h = "strata's durable head P_H = " + std::to_string(b.head.index) + " (term " + std::to_string(b.head.term) + ")";
 		const auto log = "base (" + std::to_string(r.base.index) + ", term " + std::to_string(r.base.term) + "), last " + std::to_string(r.last);
+		if (b.head.index > 0 && b.head.term == 0) {  // no entry past base 0 has term 0: H matches nothing
+			return "strata::group: " + h + " predates the applied term (the index was written before strata kept it); " + log +
+				"; a replacement snapshot is owed: reinstall it, or replace this member";
+		}
 		if (b.head.index > r.last) {
 			return "strata::group: " + h + " is past the recovered log's end E = " + std::to_string(r.last) + ": the journal is older than the index; " + log +
 				"; put its journal back, or replace this member";
@@ -1295,9 +1278,9 @@ private:
 	// strata at its head P_H, the borrowed index's (its durable head once opened, or past it when
 	// an earlier group over it closed); the file set as the bundle names it; the application state
 	// loaded. Core then delivers every committed entry above P_b: file effects re-run, strata
-	// skips at or below P_H. `log_end` is E, the recovered log's last index.
-	void recover(std::optional<bundle> restored, std::optional<cs::Index> log_end) {
-		adopt(restored.value_or(bundle{}), restored.has_value(), log_end);
+	// skips at or below P_H; the open's gate checked that the recovered log holds P_H's entry.
+	void recover(std::optional<bundle> restored) {
+		adopt(restored.value_or(bundle{}), restored.has_value());
 		// A pin outlives its process in strata's manifest; no flight does. Its release commits,
 		// so it waits on the chore, where short of space it stalls and never fails the open.
 		auto stale = held_pins(files_.io());
@@ -1313,13 +1296,7 @@ private:
 	// Recovery's, and an install's activation, which so is what a restore after a crash does.
 	// A replica marked damaged, or whose set fails its checks, adopts the bundle's position only,
 	// damaged, and reinstalls (repair.hh); an activation that replaced its bytes ends the damage.
-	// Recovery's `log_end` (E) refuses first, nothing on disk changed, an index past the log's
-	// end: the log lost entries strata applied (docs/mechanisms/group-open.md).
-	void adopt(const bundle& b, bool restored, std::optional<cs::Index> log_end) {
-		if (log_end && ix_->applied().index > *log_end) {
-			throw group_fenced("strata::group: strata's durable head P_H = " + std::to_string(ix_->applied().index) + " is past the recovered log's end E = " +
-				std::to_string(*log_end) + ": the journal is older than the index");
-		}
+	void adopt(const bundle& b, bool restored) {
 		recovered_ = b;
 		try {
 			if (::strata::group::resume(files_.io(), b, *ix_)) {
@@ -1695,7 +1672,7 @@ private:
 		try {
 			co_await on_chore(
 				[this, &b] {
-					adopt(b, true, std::nullopt);  // the image replaces the index: no E to check
+					adopt(b, true);  // the image replaces the index: check_stage checked its head
 					release_later();
 				},
 				false, true);

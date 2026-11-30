@@ -11,13 +11,15 @@
 // index with state (journal-binding.md D4); the table still holds no group.
 // stable (A4, re-check F2): a lone voter's journal copied while it ran, put back under an index 1
 // and 2 entries past it, opened 10 times: each refuses at consensus's recover gate with the same
-// P_H and E, and every journal, index and volume file stays byte-equal. Skipped (77) until strata's
-// core keeps the applied term (strata:applied-term).
+// P_H and E, every index and volume file stays byte-equal, and the journal equals an idle restart's.
 // leftover-stage (design check G1): a complete stage left below P_H by a crash, its bundle inside
 // a journal put back older than the index: the stage admits nothing, every open refuses.
+// predates-term (msg-4): an index whose head has no applied term (written before strata kept it)
+// under a journal that holds its position: refused as predating the applied term, a snapshot owed,
+// not as another history; nothing changes.
 // sound: a crash after a checkpoint and more acknowledged writes, journal and directory through
 // faultfs's crash: the reopen has P_H < E, replays (P_H, E] and serves every acknowledged write.
-// `group_journal_behind_test [clean-stop|crash|missing|sound]`.
+// `group_journal_behind_test [clean-stop|crash|missing|stable|leftover-stage|predates-term|sound]`.
 #include "blob_app.hh"
 #include "group_catalog_borrow.hh"
 #include "host_io.hh"
@@ -347,27 +349,34 @@ older_copy run_past_copy(disks& d, blob::app& app, int gap) {
 	p->shut();
 	return c;
 }
+// The journal files `run` changes beyond what a restart that opens nothing leaves (each host
+// start adds its own turn-log segment, as consensus's recover_gate_lone compares).
+std::string journal_changes(disks& d, blob::app& app, const std::function<void()>& run) {
+	disks idle;
+	idle.host = std::make_unique<fl::filesystem>(d.host->snapshot());
+	std::make_unique<process>(idle, app)->shut();
+	const auto expected = files_of(*idle.host);
+	run();
+	const auto after = files_of(*d.host);
+	std::string changed;
+	for (const auto& [name, bytes] : after) {
+		if (const auto it = expected.find(name); it == expected.end() || it->second != bytes) { changed += " " + name; }
+	}
+	for (const auto& [name, bytes] : expected) {
+		if (!after.contains(name)) { changed += " -" + name; }
+	}
+	return changed;
+}
 // `n` opens of the journal put back: each refuses naming the same P_H and E; the index's files stay
-// byte-equal, and the journal's equal what a restart that opens nothing leaves (each host start
-// adds its own turn-log segment, as consensus's recover_gate_lone compares).
+// byte-equal, and the journal's equal an idle restart's.
 void refuses_every_time(disks& d, blob::app& app, const older_copy& c, int n) {
 	const auto index_before = files_of(d.dir);
 	for (int attempt = 1; attempt <= n; ++attempt) {
-		disks idle;
-		idle.host = std::make_unique<fl::filesystem>(d.host->snapshot());
-		std::make_unique<process>(idle, app)->shut();
-		const auto expected = files_of(*idle.host);
-		auto p = std::make_unique<process>(d, app);
-		refused(*p, p->open(), c.ph, c.e, index_before);
-		p->shut();
-		const auto after = files_of(*d.host);
-		std::string changed;
-		for (const auto& [name, bytes] : after) {
-			if (const auto it = expected.find(name); it == expected.end() || it->second != bytes) { changed += " " + name; }
-		}
-		for (const auto& [name, bytes] : expected) {
-			if (!after.contains(name)) { changed += " -" + name; }
-		}
+		const auto changed = journal_changes(d, app, [&] {
+			auto p = std::make_unique<process>(d, app);
+			refused(*p, p->open(), c.ph, c.e, index_before);
+			p->shut();
+		});
 		check(changed.empty(), "open " + std::to_string(attempt) + ": the journal is byte-equal to an idle restart's; changed:" + changed);
 	}
 }
@@ -405,6 +414,49 @@ void leftover_stage() {
 	refuses_every_time(d, app, c, 3);
 }
 
+void predates_term() {
+	context = "predates-term";
+	disks run;
+	blob::app app;
+	auto p = std::make_unique<process>(run, app);
+	check(!p->open(), "the first open");
+	write_all(*p, {"a", "b"});
+	const auto ph = p->last();
+	p->shut();  // stored, not closed: a closed group's first recovery reopens its table entry (Q1)
+	// The group's journal over an index as a build before the applied term left it: P_H, term 0.
+	disks d;
+	d.host = std::move(run.host);
+	{
+		fl::io io(d.dir);
+		blob::index_type::options o;
+		o.keyed = true;
+		o.storage = &d.storage;
+		auto ix = group_type::open_index(io, o, {'j', 'b', 'h'});
+		ix.apply(blob::index_type::transaction{}, strata::files::position{ph, 1});
+		ix.commit();
+		check(ix.applied().index == ph && ix.applied_term() == 0, "the index's head is P_H = " + std::to_string(ph) + " at term 0");
+		ix.close();
+	}
+	const auto index_before = files_of(d.dir);
+	for (int attempt = 1; attempt <= 3; ++attempt) {
+		const auto changed = journal_changes(d, app, [&] {
+			auto q = std::make_unique<process>(d, app);
+			const auto error = q->open();
+			const auto text = what(error);
+			check(error != nullptr, "the open refuses");
+			check(text.find("P_H = " + std::to_string(ph) + " (term 0) predates the applied term") != std::string::npos &&
+					text.find("a replacement snapshot is owed") != std::string::npos,
+				"the refusal says the index predates the applied term and a snapshot is owed: " + text);
+			check(text.find("another history") == std::string::npos, "the refusal is not another history's: " + text);
+			check(!q->lp->find(gid) && q->lp->driver().groups() == 0, "the refused open left the loop's table and closed its row");
+			q->shut();
+			if (error) { std::printf("%s: refused: %s\n", context.c_str(), text.c_str()); }
+		});
+		check(files_of(d.dir) == index_before, "open " + std::to_string(attempt) + ": every index file is byte-equal");
+		check(changed.empty(), "open " + std::to_string(attempt) + ": the journal is byte-equal to an idle restart's; changed:" + changed);
+	}
+}
+
 void sound(std::uint64_t seed) {
 	context = "sound seed " + std::to_string(seed);
 	disks d;
@@ -439,13 +491,9 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "clean-stop") { clean_stop(); }
 	if (only.empty() || only == "crash") { crash(); }
 	if (only.empty() || only == "missing") { missing(); }
-	if (only == "stable" || only == "leftover-stage") {
-		if (!sg::applied_term_known<blob::index_type>) {
-			std::printf("journal-behind %s: skipped, strata's core keeps no applied term (strata:applied-term)\n", only.c_str());
-			return 77;
-		}
-		only == "stable" ? stable() : leftover_stage();
-	}
+	if (only.empty() || only == "stable") { stable(); }
+	if (only.empty() || only == "leftover-stage") { leftover_stage(); }
+	if (only.empty() || only == "predates-term") { predates_term(); }
 	if (only.empty() || only == "sound") {
 		for (std::uint64_t seed = 1; seed <= 8; ++seed) { sound(seed); }
 	}

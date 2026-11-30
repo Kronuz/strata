@@ -14,7 +14,7 @@ entries are dated.
 ### Changed
 
 - `strata::group::open()` refuses a journal that holds no group under an index with state before it creates one (docs/design/journal-binding.md D4): the host's table still holds no group after the refusal, so a retry refuses the same way. Before, the open created the group, and its election could append before the position check refused.
-- `strata::group::open()` passes strata's head (P_H and the term of its entry) to consensus's gated `Driver::recover`, which refuses before Start, so a refused journal is never elected into or appended to (D3). This needs strata's core to keep the applied term (`strata:applied-term`); until it does, the open checks positions after Start as before, and `group_journal_behind_test stable` and `leftover-stage` report themselves skipped. The consensus pin moves to deb12f7b.
+- `strata::group::open()` passes strata's head (P_H and the term of its entry) to consensus's gated `Driver::recover`, which refuses before Start, so a refused journal is never elected into or appended to (D3). Strata's head is H = (P_H, the applied term); the check after Start is gone. An index whose head has term 0 past position 0 (written before the applied term) is refused as predating it, a replacement snapshot owed (`group_journal_behind_test stable`, `leftover-stage`, `predates-term`). The consensus pin moves to deb12f7b.
 
 ## 2026-11-25
 

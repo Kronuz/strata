@@ -145,11 +145,11 @@ include/strata/group):
 - A reinstall's activation (`activate_image`, group.hh:1634) adopts with no E: the image replaces
   the index (D5).
 
-The stub (until `strata:applied-term` lands): `applied_term_known<Index>` (group.hh) checks that
-strata's core provides `applied_term()` and `apply(t, at, term)`. With them the open gates and
-every write passes its entry's term (the capture's empty transaction the term at P_b, W2);
-without them the open passes accept {}, keeps step 12's check, and the A4 and G1 cases report
-themselves skipped (77). Once applied-term lands, the check and step 12's position check go.
+Built at strata:applied-term's landing: the open gates on every path but a marked replica's, every
+write passes its entry's term (the capture's empty transaction the term at P_b, W2), and step 12's
+position check is gone. A head of term 0 at P_H > 0 (an index a build before the applied term
+wrote) matches no log entry past base 0, so the gate refuses it; the refusal says the index
+predates the applied term and a replacement snapshot is owed, not another history (msg-4).
 
 ## D5. An install lands the index on its bundle
 
