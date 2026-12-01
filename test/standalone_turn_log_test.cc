@@ -1173,14 +1173,14 @@ void t8() {
 	CHECK(ix.applied() == (files::position{s0 + 2, 1}) && ix.get("big"));
 	while (h.sealer.turn()) {}
 	CHECK(ix.log_synced() == s0 + 2);
-	// Two loop-mates each near command_bytes: the turn budget splits them across two turns.
+	// Two loop-mates each near command_bytes: the log's admission bound (rocksdb-parity D7) holds
+	// one turn's room, so the second join waits, writing the first one's turn inline.
 	const std::string near(small_command - 64, 'y');
-	CHECK(ix.apply(tx({replace("a", near)}), {}).result == verdict::accepted);
-	CHECK(mate.apply(tx({replace("b", near)}), {}).result == verdict::accepted);
 	const auto barriers = [&] { return h.driver.log().stats().barriers; };
+	CHECK(ix.apply(tx({replace("a", near)}), {}).result == verdict::accepted);
 	const std::uint64_t b0 = barriers();
-	CHECK(h.sealer.turn());
-	CHECK(barriers() == b0 + 1 && (ix.log_synced() == s0 + 3) != (mate.log_synced() == 2));
+	CHECK(mate.apply(tx({replace("b", near)}), {}).result == verdict::accepted);
+	CHECK(barriers() == b0 + 1 && ix.log_synced() == s0 + 3 && mate.log_synced() == 1);
 	CHECK(h.sealer.turn());
 	CHECK(barriers() == b0 + 2 && ix.log_synced() == s0 + 3 && mate.log_synced() == 2 && !h.sealer.turn());
 }
@@ -1339,8 +1339,8 @@ void rival() {
 // --- lag: a writer that outruns slow barriers (D4's window, D107) ------------------------------
 
 // Records close many times per barrier unless apply waits: the log stays within one turn in
-// flight and one open record of the applied position, so the ack=none window is one barrier plus
-// one write and the unsealed bytes one command.
+// flight and the records its admission bound holds (rocksdb-parity D7), so the ack=none window is
+// one barrier plus one turn and the unsealed bytes one turn's room.
 void lag() {
 	constexpr int n = 4000;
 	fl::filesystem fs;
@@ -1367,7 +1367,9 @@ void lag() {
 	std::printf("lag: %d transactions, %llu records, %llu turns, worst lag %llu records\n", n, (unsigned long long)records, (unsigned long long)turns,
 		(unsigned long long)worst);
 	CHECK(records > 64);  // the writer closed records throughout
-	CHECK(worst <= 2);
+	// In flight and admitted, each at most the bound's records: those a full command closed (over
+	// half a command each), one a pass closed, and a turn's first, which may pass the bound.
+	CHECK(worst <= 2 * (h.sealer.admission_bound() / jr::turn_log_detail::record_cost(small_command / 2) + 2));
 }
 
 // --- T6: joining and leaving (D7) ---------------------------------------------------------

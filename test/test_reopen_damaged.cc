@@ -205,7 +205,8 @@ void manifest_unknown() {
 	CHECK(throws_as<log_lost>([&] { (void)kv_index::open(w.wio, logged(h.sealer, w_group)); }));
 }
 
-// C's shape with one chunk run: k0, then a ~100 KiB value (about four chunks at command_bytes),
+// C's shape with one chunk run: k0, then a ~200 KiB value (about seven chunks at command_bytes,
+// two turns under the log's admission bound, rocksdb-parity D7),
 // durable, then a commit whose checkpoint record is never sealed, so the head covers the run's
 // last chunk and the log holds nothing after it. `third` picks the damaged chunk: the value's
 // first bytes in the log (the first chunk) or a third of the way in (a middle one). The bound
@@ -213,7 +214,7 @@ void manifest_unknown() {
 void chunk_covered(const char* name, std::size_t third) {
 	fl::filesystem hfs, cfs;
 	fl::io hio{hfs}, cio{cfs};
-	const std::string big(100 << 10, 'B');
+	const std::string big(200 << 10, 'B');
 	{
 		host h(hio);
 		kv_index c = kv_index::create(cio, logged(h.sealer, c_group), uuid_of("tolerant-run"));
