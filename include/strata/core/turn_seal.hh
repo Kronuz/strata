@@ -416,6 +416,9 @@ public:
 		for (std::uint64_t m = max_lag_.load(std::memory_order_relaxed); lag > m && !max_lag_.compare_exchange_weak(m, lag, std::memory_order_relaxed);) {}
 	}
 	std::uint64_t seal_lag() const noexcept { return max_lag_.load(std::memory_order_relaxed); }
+	// Tests: runs after each charge the bound admits, under the joining group's lock (a join's
+	// window between its charge and its pass check). Set before any writer joins.
+	std::function<void()> admit_seam;
 
 private:
 	bool fits(std::uint64_t cost) const noexcept {
@@ -427,6 +430,7 @@ private:
 		do {
 			if (a && a + cost > half_) { return false; }
 		} while (!admitted_.compare_exchange_weak(a, a + cost, std::memory_order_acq_rel, std::memory_order_acquire));
+		if (admit_seam) { admit_seam(); }
 		return true;
 	}
 	// Whether a writer queued before `t` waits (t null: any writer queued).
