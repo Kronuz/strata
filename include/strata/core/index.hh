@@ -474,7 +474,6 @@ struct log_state {
 	std::deque<closed_record> closed;                            // records the size cap closed, oldest first
 	std::deque<std::pair<std::uint64_t, std::uint64_t>> sealed;  // (sequence, V) staged, not yet durable
 	std::atomic<std::uint64_t> synced{0};                        // the last durable sequence
-	std::atomic<std::uint64_t> handed{0};                        // the last sequence sealed into a turn
 	std::atomic<std::uint64_t> visible{0};                       // V
 	std::shared_ptr<std::atomic<std::uint64_t>> readers;         // the readers' V, once reader()
 	// The owner's: X of the last checkpoint record staged or recovered, and the command bytes
@@ -561,7 +560,6 @@ struct log_state {
 			log->discharge(c.charge);
 			log->sealed_since(c.pass);
 			closed.pop_front();
-			handed.store(r.sequence, std::memory_order_release);
 			return r;
 		}
 		if (!count || open_pass >= now || (!first && cost(command::batch_bytes(count, body.size())) > room)) { return std::nullopt; }
@@ -574,7 +572,6 @@ struct log_state {
 		count = 0;
 		open = 0;
 		open_charge = 0;
-		handed.store(r.sequence, std::memory_order_release);
 		return r;
 	}
 	// The group left the log with records unsealed (a fenced or failed index): their charges leave
