@@ -575,11 +575,8 @@ seals only records admitted before it began: `turn_sealer::turn` counts passes (
 `commit`, every record carries the pass it was admitted in, and a join into an open record of an
 earlier pass closes it first, so what a pass carries is what the bound counted when it began.
 Checkpoint records take the same ticket; a group
-that leaves with records unsealed drops their charges (`drop_charges`). Every path that lowers
-`admitted_` goes through `turn_sealer::discharge`, which wakes the queue's waiters itself: a seal,
-a drop and a join's retry each free room a queued writer may be waiting for. Lock order: the
-group's `mu`, then the queue's `admit_mu_` or the waiters' `mu_` (a discharge); `mu_`, then
-`admit_mu_`. Limit: a record the
+that leaves with records unsealed drops their charges (`drop_charges`). Lock order: the group's
+`mu`, then the queue's `admit_mu_`; the waiters' `mu_`, then `admit_mu_`. Limit: a record the
 host stages itself (a reopened group's table record) is not charged; it can push one turn's last
 record to the next turn. Test: `index_test` `packed_turn_cases` (`seal_lag() <= 1`: every record
 seals in the pass after its admission; the sync writer within 3 turns a write; one group packing at
