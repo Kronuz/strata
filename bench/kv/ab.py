@@ -46,6 +46,8 @@ def ab_sets() -> dict[str, list[dict[str, Any]]]:
     # Sorted runs (D9): the sequential fills it moves, and a random fill and a point read it must not.
     s["runs"] = [r for r in s["tenx1"] + s["twox1"] if r["w"] in ("fillseq", "fillrandom") and r["value"] == 100]
     s["runs"] += [r for r in s["tenx1"] if r["w"] == "readrandom"]
+    # The packed turn (D7): the ack=none rows its bound moves, and the synced rows it must not.
+    s["packed"] = s["wal1"] + [r for r in s["sync1"] if r["w"] == "fillrandom" and r["batch"] in (1, 100)]
     return s
 
 
@@ -118,9 +120,9 @@ def cmd_report(out: Path) -> None:
         groups.setdefault(kv.key_of(r), {}).setdefault(r["side"], []).append(r)
     mib = 1 << 20
     print(
-        "| set | workload | value | indexes | A ops/s | B ops/s | B/A [95% CI] | direction | p50 µs A/B | p99 µs A/B | CPU µs/op A/B | peak RSS MiB A/B | disk MiB A/B | write amp A/B | n |"
+        "| set | workload | value | indexes | A ops/s | B ops/s | B/A [95% CI] | direction | p50 µs A/B | p99 µs A/B | p99.9 µs A/B | p99.99 µs A/B | CPU µs/op A/B | peak RSS MiB A/B | disk MiB A/B | write amp A/B | n |"
     )
-    print("|" + "---|" * 15)
+    print("|" + "---|" * 17)
     for k, g in groups.items():
         if "a" not in g or "b" not in g:
             continue
@@ -129,7 +131,8 @@ def cmd_report(out: Path) -> None:
         d = kv.direction(ratio, lo, hi, True, ("faster", "slower"))
         print(
             f"| {k[0]} | {k[1]} | {k[2]} | {k[7]} | {a['ops']:,.0f} | {b['ops']:,.0f} | {ratio:.3f} [{lo:.3f}, {hi:.3f}] | {d} | "
-            f"{a['p50']:.2f}/{b['p50']:.2f} | {a['p99']:.2f}/{b['p99']:.2f} | {a['cpu']:.2f}/{b['cpu']:.2f} | "
+            f"{a['p50']:.2f}/{b['p50']:.2f} | {a['p99']:.2f}/{b['p99']:.2f} | {a['p999']:.1f}/{b['p999']:.1f} | {a['p9999']:.1f}/{b['p9999']:.1f} | "
+            f"{a['cpu']:.2f}/{b['cpu']:.2f} | "
             f"{a['peak'] / mib:.0f}/{b['peak'] / mib:.0f} | {a['disk'] / mib:.1f}/{b['disk'] / mib:.1f} | {a['wamp']:.2f}/{b['wamp']:.2f} | {a['n']}/{b['n']} |"
         )
     print()

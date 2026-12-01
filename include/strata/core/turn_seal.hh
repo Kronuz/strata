@@ -6,7 +6,8 @@
 // each group's watcher how far the log is durable, the step a watcher coroutine on durable()
 // takes. Its loop holds each turn for the writers the last one released, counted per writer
 // (rocksdb-parity D5's cohort wait), so a closed loop of writers rides one barrier each, writers
-// sharing a group too.
+// sharing a group too. One admission bound per log (D7) keeps the records joined and not yet
+// sealed within one turn's room, so each seals in the turn after its admission.
 #pragma once
 
 #include "journal/host.h"
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
@@ -58,7 +60,8 @@ public:
 	turn_sealer(kronuz::journal::Host& host, std::uint32_t loop, const kronuz::journal::Identity& identity, const kronuz::journal::TurnLogOptions& geometry,
 		std::uint64_t command_bytes)
 		: host_(host), turns_(host.driver(loop)), identity_(identity), loop_(loop), block_(geometry.block_bytes),
-		  window_(geometry.retain_segments ? (geometry.retain_segments - 1) * geometry.segment_bytes : 0) {
+		  window_(geometry.retain_segments ? (geometry.retain_segments - 1) * geometry.segment_bytes : 0),
+		  half_(kronuz::journal::turn_log_detail::turn_room(geometry.segment_bytes / 2, geometry.block_bytes)) {
 		if (block_ < 512 || geometry.segment_bytes < 2 * turn_framed_bytes(command_bytes + 32, block_) + turn_framed_bytes(4, block_)) {
 			throw std::invalid_argument("strata: the turn log's segments are smaller than two commands");
 		}
@@ -213,6 +216,7 @@ public:
 		const auto start = std::chrono::steady_clock::now();
 		try {
 			if (turns_.idle()) { turns_.wake(); }  // asks the sealers: commit() then writes nothing when none seals
+			pass_.fetch_add(1);  // D7: this turn seals only records admitted before it began
 			turns_.commit();
 		} catch (...) {
 			const std::lock_guard lock(mu_);
@@ -369,7 +373,84 @@ public:
 	std::uint64_t writers() const noexcept { return writers_.load(std::memory_order_relaxed); }
 	void writing(bool on) noexcept { on ? writers_.fetch_add(1, std::memory_order_relaxed) : writers_.fetch_sub(1, std::memory_order_relaxed); }
 
+	// D7's bound: the record_cost (the driver's room units) of every record joined or staged on
+	// this log and not yet sealed stays within the driver's room after a turn's first record, so
+	// every admitted record seals in the next turn. A join past it waits in arrival order; one
+	// that finds nothing admitted always passes, so a record larger than the bound seals first.
+	class ticket {
+	public:
+		explicit ticket(turn_sealer& s) noexcept : s_(s) {}
+		~ticket() {
+			if (queued_) { s_.dequeue(this); }
+		}
+		ticket(const ticket&) = delete;
+		ticket& operator=(const ticket&) = delete;
+		// Charges `cost`: false, charging nothing, when it would pass the bound or a writer
+		// queued before this one still waits.
+		bool admit(std::uint64_t cost) noexcept { return !s_.ahead(queued_ ? this : nullptr) && s_.admit(cost); }
+		// Until a seal leaves room for `cost` and no writer queued before this one waits. Throws
+		// as await_sealed() does.
+		void await(std::uint64_t group, std::uint64_t cost) {
+			if (!queued_) {
+				s_.enqueue(this);
+				queued_ = true;
+			}
+			s_.joined(false);  // the joined records seal next turn: it need not wait for this writer
+			s_.await_sealed(group, [this, cost] { return !s_.ahead(this) && s_.fits(cost); });
+		}
+
+	private:
+		turn_sealer& s_;
+		bool queued_ = false;
+	};
+	// A record sealed, or dropped with its group.
+	void discharge(std::uint64_t cost) noexcept { admitted_.fetch_sub(cost, std::memory_order_release); }
+	std::uint64_t admitted() const noexcept { return admitted_.load(std::memory_order_relaxed); }
+	std::uint64_t admission_bound() const noexcept { return half_; }
+	// The seal passes begun: a record admitted during pass p's turn (or before it, at p) seals in
+	// pass p + 1, never in p, whose room the bound counted before the record came. A seal of a
+	// record admitted at `pass` records how many passes it waited (tests: D7's contract is 1).
+	std::uint64_t pass() const noexcept { return pass_.load(); }
+	void sealed_since(std::uint64_t pass) noexcept {
+		const std::uint64_t lag = pass_.load() - pass;
+		for (std::uint64_t m = max_lag_.load(std::memory_order_relaxed); lag > m && !max_lag_.compare_exchange_weak(m, lag, std::memory_order_relaxed);) {}
+	}
+	std::uint64_t seal_lag() const noexcept { return max_lag_.load(std::memory_order_relaxed); }
+
 private:
+	bool fits(std::uint64_t cost) const noexcept {
+		const std::uint64_t a = admitted();
+		return a == 0 || a + cost <= half_;
+	}
+	bool admit(std::uint64_t cost) noexcept {
+		std::uint64_t a = admitted_.load(std::memory_order_acquire);
+		do {
+			if (a && a + cost > half_) { return false; }
+		} while (!admitted_.compare_exchange_weak(a, a + cost, std::memory_order_acq_rel, std::memory_order_acquire));
+		return true;
+	}
+	// Whether a writer queued before `t` waits (t null: any writer queued).
+	bool ahead(const ticket* t) noexcept {
+		if (!t) { return queued_count_.load(std::memory_order_acquire) != 0; }
+		const std::lock_guard lock(admit_mu_);
+		return queue_.front() != t;
+	}
+	void enqueue(const ticket* t) {
+		const std::lock_guard lock(admit_mu_);
+		queue_.push_back(t);
+		queued_count_.fetch_add(1, std::memory_order_release);
+	}
+	// The ticket leaves the queue: the writer after it may be first now.
+	void dequeue(const ticket* t) noexcept {
+		{
+			const std::lock_guard lock(admit_mu_);
+			std::erase(queue_, t);
+			queued_count_.fetch_sub(1, std::memory_order_release);
+		}
+		const std::lock_guard lock(mu_);
+		cv_.notify_all();
+	}
+
 	// A waiter's own turn, when no loop serves them: false when it wrote nothing.
 	bool inline_turn() {
 		try {
@@ -461,8 +542,12 @@ private:
 	kronuz::journal::TurnDriver& turns_;
 	const kronuz::journal::Identity identity_;
 	const std::uint32_t loop_, block_;
-	const std::uint64_t window_;
+	const std::uint64_t window_, half_;
 	std::atomic<std::uint64_t> writers_{0};
+	std::atomic<std::uint64_t> admitted_{0}, pass_{0}, max_lag_{0};
+	std::atomic<std::size_t> queued_count_{0};
+	std::mutex admit_mu_;  // the queue; taken under mu_ (a waiter's predicate) or no lock, never before mu_
+	std::deque<const ticket*> queue_;  // joins waiting for the bound, in arrival order
 	std::mutex turn_mu_;  // the driver's loop: one turn at a time, and every driver call but unseal and wake
 	mutable std::mutex mu_;
 	std::condition_variable cv_;

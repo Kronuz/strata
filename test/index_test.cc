@@ -7,8 +7,11 @@
 #include "journal/turn_driver.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <random>
 #include <set>
+#include <thread>
 
 using kv = std::pair<std::uint64_t, std::uint64_t>;
 
@@ -473,11 +476,88 @@ static void applied_term_cases(const kv_index::options& keyed) {
 	std::printf("  applied term: ok\n");
 }
 
+// The packed turn (rocksdb-parity D7): one admission bound per log. N groups write `ack=none` as
+// fast as they can beside one `ack=sync` group, on one served log with slow barriers. Every record
+// seals in the turn after its admission (seal_lag at most 1), the sync writer waits at most three
+// turns a write, and one group alone packs several records into a turn. Without the per-log bound
+// (one record a group a turn, or a bound per group) records wait turns past their admission.
+static void packed_turn_cases() {
+	namespace jr = kronuz::journal;
+	constexpr std::uint64_t command = 32 << 10;
+	jr::TurnLogOptions g;
+	g.segment_bytes = 256 << 10;
+	g.block_bytes = 4096;
+	jr::Identity id{};
+	id[0] = 'p';
+	for (const int writers : {1, 8}) {
+		fl::filesystem hfs;
+		jr::Host table(std::make_shared<fl::io>(hfs), id, jr::HostOptions{1, g});
+		strata::turn_sealer sealer(table, 0, id, g, command);
+		std::vector<std::unique_ptr<fl::filesystem>> fss;
+		std::vector<std::unique_ptr<fl::io>> ios;
+		std::vector<kv_index> ixs;
+		ixs.reserve(std::size_t(writers) + 1);
+		for (int i = 0; i <= writers; ++i) {  // the last one is the sync writer's
+			fss.push_back(std::make_unique<fl::filesystem>());
+			ios.push_back(std::make_unique<fl::io>(*fss.back()));
+			kv_index::options o;
+			o.keyed = true;
+			o.log = &sealer;
+			o.log_group = std::uint64_t(i) + 1;
+			o.command_bytes = command;
+			o.auto_merge = false;
+			ixs.push_back(kv_index::create(*ios.back(), o, uuid_of(("packed-" + std::to_string(i)).c_str())));
+		}
+		while (sealer.turn()) {}  // the joins' records
+		hfs.sync_latency(std::chrono::milliseconds(8));
+		sealer.served(true);
+		std::thread loop([&] { sealer.serve(); });
+		const std::uint64_t turn0 = sealer.turns_written(), seq0 = ixs[0].log_synced();
+		std::atomic<bool> stop{false};
+		std::vector<std::thread> ts;
+		std::vector<std::uint64_t> puts(std::size_t(writers), 0);
+		const std::string value(1000, 'v');
+		for (int w = 0; w < writers; ++w) {
+			ts.emplace_back([&, w] {
+				for (std::uint64_t n = 0; !stop.load(std::memory_order_relaxed); ++n) {
+					CHECK(ixs[std::size_t(w)].apply(tx({add("k" + std::to_string(n), value)}), {}).result == verdict::accepted);
+					++puts[std::size_t(w)];
+				}
+			});
+		}
+		// The sync writer: each write durable within three turns of its apply, behind the bound's
+		// queue (D7: in arrival order, then the next turn).
+		std::uint64_t worst = 0;
+		kv_index& sync_ix = ixs.back();
+		for (int r = 0; r < 24; ++r) {
+			const std::uint64_t before = sealer.turns_written();
+			CHECK(sync_ix.apply(tx({add("s" + std::to_string(r), "x")}), {}).result == verdict::accepted);
+			sync_ix.await_durable(sync_ix.applied());
+			worst = std::max(worst, strata::turn_sealer::last_ack().turn - before);
+		}
+		stop = true;
+		for (auto& t : ts) { t.join(); }
+		const std::uint64_t turns = sealer.turns_written() - turn0, records = ixs[0].log_synced() - seq0;
+		for (auto& ix : ixs) { ix.await_durable(ix.applied()); }
+		ixs.clear();  // their leaves, while the loop serves
+		sealer.stop();
+		loop.join();
+		std::printf("packed turn, %d writers: %llu turns, seal lag %llu, sync worst %llu turns, group 1 %llu records (%llu puts)\n", writers,
+			(unsigned long long)turns, (unsigned long long)sealer.seal_lag(), (unsigned long long)worst, (unsigned long long)records, (unsigned long long)puts[0]);
+		CHECK(sealer.seal_lag() <= 1);
+		CHECK(worst <= 3);
+		CHECK(sealer.admitted() == 0);  // every charge left with its seal
+		if (writers == 1) { CHECK(turns > 0 && records >= 2 * turns); }  // several records a turn, not one
+	}
+}
+
 int main(int argc, char** argv) {
 	kv_index::options keyed;
 	keyed.keyed = true;
 	applied_term_cases(keyed);
 	if (argc > 1 && std::string_view(argv[1]) == "applied-term") { return failures ? EXIT_FAILURE : EXIT_SUCCESS; }  // the mutants' run
+	packed_turn_cases();
+	if (argc > 1 && std::string_view(argv[1]) == "packed-turn") { return failures ? EXIT_FAILURE : EXIT_SUCCESS; }
 	flush_spill();
 	// The version map's table against std::map: inserts, finds, and removals (which shift
 	// entries back) with hashes narrowed so many values share one.
