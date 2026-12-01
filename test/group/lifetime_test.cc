@@ -652,7 +652,8 @@ void failed_open() {
 	p = std::make_unique<process>(d, app);
 	const auto error = open_group(lost);
 	check(error != nullptr, "an open over the lost directory fails closed");
-	check(what(error).find("P_b > P_H") != std::string::npos, "it fails on the bundle past strata's head: " + what(error));
+	check(what(error).find("P_H = 0 (term 0) is below the recovered log's base (") != std::string::npos && what(error).find("the index is older than the journal") != std::string::npos,
+		"it fails at the recover gate, the index older than the journal: " + what(error));
 	check(p->g->fenced(), "the failed group is fenced");
 	check(!p->lp->find(gid), "the failed open left the loop's table");
 	check(p->lp->driver().groups() == 0, "the failed open closed its row: " + std::to_string(p->lp->driver().groups()) + " rows");

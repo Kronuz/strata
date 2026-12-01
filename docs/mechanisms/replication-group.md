@@ -38,7 +38,9 @@ transaction and its own state.
   3. The application state (`application::advance`), whatever strata answered: replay skips strata
      at or below its head, where the verdict is unknown, and the next locator depends on the state.
   4. The applied position, published after strata's write is visible.
-  5. The `quorum` waiter at that index: the verdict when the term matches, `superseded` otherwise.
+  5. Every `quorum` waiter at that index: the verdict when the term matches, `superseded` otherwise.
+     A replica can hold two: a later term may place at an index whose earlier placement it has not
+     applied yet.
 - **A stalled group** (`no_space`, ENOSPC) applies nothing until the host calls `resume()`;
   its `quorum` answers wait with it. A stalled group arms a loop timer for one election
   timeout and re-arms it each timeout while the stall lasts, whatever its role; at each, a
@@ -112,7 +114,9 @@ one is pending, so a close racing a checkpoint would fail.
    `no_space` like an entry.
 2. **Sync** each named file (an immutable one once) and the directory. A failure fences the
    replica; it reopens through recovery, since a retried sync can succeed with the bytes lost.
-3. **Commit strata**, so its durable head P_H is at or past P_b.
+3. **Commit strata**, so its durable head P_H is at or past P_b. Capture, sync and commit are one
+   chore item, so the commit's generation is at P_b; while a peer awaits an install it is also
+   the bundle's pin (the pin is at the bundle, journal-binding.md D5).
 4. **Publish** the bundle through `Driver::checkpoint`; consensus may compact at or below P_b.
    A bundle plus the log's bound (`maximum_size(limits)`) larger than the admission's replacement
    pool would wait forever for its reservation, so the checkpoint fails with `length_error`
@@ -132,7 +136,7 @@ of every range Core delivers meanwhile:
 A failed open fences the group and closes its Driver row, so the same process opens the id
 again with a new group object.
 
-1. Open strata at P_H; fail closed if P_b > P_H. With no index there, create it deferred (D112):
+1. Open strata at P_H; fail closed if P_b > P_H (the open's recover gate refuses it before Start, group-open.md). With no index there, create it deferred (D112):
    nothing is written until the first checkpoint commits it, and a crash before that finds no
    index again and recreates it from the log.
 2. Truncate each named file to its length (missing or short fails closed), and check each sealed

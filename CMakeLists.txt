@@ -34,7 +34,7 @@ FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.gi
 # Background work's threaded executor: one WorkPool per node, a WorkGroup per index.
 FetchContent_Declare(workpool GIT_REPOSITORY https://github.com/Kronuz/workpool.git GIT_TAG 640c66bfebccae811377670a265b62f4878ede8a)
 # strata::group's replication: consensus's Driver (docs/DRIVER.md, contract consensus:driver).
-FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG 6e1122cc691ddcdd3b5e527a1d4ac037cd7add57)
+FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG deb12f7b0b1d0ca7c531148f73230ceb6cf68fa3)
 # fst is termdict's; strata pins it so the dictionary's bytes do not drift.
 FetchContent_MakeAvailable(fst task hashes crc32c residency varint termdict compressors fusefilter completion workpool journal consensus)
 
@@ -144,6 +144,24 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
   add_test(NAME group_install COMMAND group_install_test)
+  # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
+  add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
+  target_link_libraries(group_install_bundle_test PRIVATE strata::group)
+  foreach(case restart busy)
+    add_test(NAME group_install_bundle_${case} COMMAND group_install_bundle_test ${case})
+    set_tests_properties(group_install_bundle_${case} PROPERTIES TIMEOUT 600)
+  endforeach()
+  # C5: quorum write latency under periodic checkpoints with an install in flight
+  # (bench/group/ab.sh); STRATA_GROUP_BENCH_BASE names a directory of strata/group headers to
+  # build the same bench against as group_checkpoint_latency_base.
+  add_executable(group_checkpoint_latency bench/group/checkpoint_latency.cc)
+  target_link_libraries(group_checkpoint_latency PRIVATE strata::group)
+  set(STRATA_GROUP_BENCH_BASE "" CACHE PATH "strata/group headers for the bench's base build")
+  if(STRATA_GROUP_BENCH_BASE)
+    add_executable(group_checkpoint_latency_base bench/group/checkpoint_latency.cc)
+    target_include_directories(group_checkpoint_latency_base BEFORE PRIVATE ${STRATA_GROUP_BENCH_BASE})
+    target_link_libraries(group_checkpoint_latency_base PRIVATE strata::group)
+  endif()
   # What an idle open group holds, on real directories (A6); frames counted, the frame pool off
   # so a freed frame leaves the heap count (the pool's cache is per thread, not per group).
   add_executable(group_footprint_test test/group/footprint_test.cc)
@@ -157,6 +175,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(group_file_set_test PRIVATE strata::group)
   add_test(NAME group_file_set COMMAND group_file_set_test)
   # Apply off the loop, close and capture against apply (A5, A10); threads under TSan.
+  # An open over a log that ends before the index's durable head refuses (docs/mechanisms/group-open.md).
+  add_executable(group_journal_behind_test test/group/journal_behind_test.cc)
+  target_link_libraries(group_journal_behind_test PRIVATE strata::group)
+  foreach(case clean-stop crash missing sound stable leftover-stage predates-term)
+    add_test(NAME group_journal_behind_${case} COMMAND group_journal_behind_test ${case})
+    set_tests_properties(group_journal_behind_${case} PROPERTIES TIMEOUT 300)
+  endforeach()
+
   add_executable(group_lifetime_test test/group/lifetime_test.cc)
   target_link_libraries(group_lifetime_test PRIVATE strata::group)
   add_test(NAME group_lifetime COMMAND group_lifetime_test)
