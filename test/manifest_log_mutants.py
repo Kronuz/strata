@@ -3,6 +3,7 @@
 
 Each mutant breaks one claim; manifest_log_test, or the test a mutant names, must fail with it. Usage:
   test/manifest_log_mutants.py BUILD_DIR   (a configured build of this checkout)
+  test/manifest_log_mutants.py --run NAME BUILD   (one mutant; the exit status is the test's: nonzero kills it)
 Restores every file it touches; exits 1 when a mutant survives or does not apply.
 """
 import os
@@ -62,12 +63,14 @@ MUTANTS = [
     ("a failed truncate-back leaves the appender usable", LOG,
      '\t\t\tbroken_ = true;  // the caller\'s error stands',
      '\t\t\t(void)0;  // the caller\'s error stands'),
-    ("declaration names scanned per declaration", LOG,
+    # The replay-cost bounds count operator new's bytes: each regression below allocates in
+    # proportion to the state per edit or per declaration (the sink keeps a copy from being elided).
+    ("declaration names copied per declaration", LOG,
      'if (s.fields.find(d.name) || !names.insert(d.name).second) { bad("a name twice"); }',
-     'if (s.fields.find(d.name) || !names.insert(d.name).second || std::count_if(e.fields.begin(), e.fields.end(), [&](const auto& x) { return x.name == d.name; }) > 1) { bad("a name twice"); }'),
-    ("identities scanned per edit", LOG,
+     '{ static volatile const void* sink; std::vector<std::string_view> copy(names.begin(), names.end()); sink = copy.data(); }\n\t\t\tif (s.fields.find(d.name) || !names.insert(d.name).second) { bad("a name twice"); }'),
+    ("identities copied per edit", LOG,
      '\tif (!added.empty()) {\n\t\tstd::set<std::array<std::uint8_t, 16>> leaving;',
-     '\tif (!added.empty()) {\n\t\tfor (const auto& [id, seg] : s.segments) { if (!removed(id) && added.count(seg.identity)) { bad("segment identity twice"); } }\n\t\tstd::set<std::array<std::uint8_t, 16>> leaving;'),
+     '\tif (!added.empty()) {\n\t\t{ static volatile const void* sink; std::set<std::array<std::uint8_t, 16>> copy(s.identities); sink = &copy; }\n\t\tstd::set<std::array<std::uint8_t, 16>> leaving;'),
     ("a snapshot's name twice accepted", LOG,
      'if (s.fields.find(d.name)) { in.bad("a name twice"); }',
      ''),
@@ -86,12 +89,15 @@ MUTANTS = [
     ("a deltas body decodes to ordinals past the threshold (D42)", LOG,
      '\t\tif (dense) {\n\t\t\tstd::vector<std::uint64_t> words(log_deleted::words_for(s.doc_count));',
      '\t\tif (false) {\n\t\t\tstd::vector<std::uint64_t> words(log_deleted::words_for(s.doc_count));'),
-    ("a delete edit walks the whole set (A3)", LOG,
+    ("a delete edit collects the whole set's ordinals (A3)", LOG,
      'return deltas_ + delta_change(fresh, doc_count); }',
-     'std::uint64_t n = 0; for (std::uint64_t o : ordinals()) { n += o & 0; } return n + deltas_ + delta_change(fresh, doc_count); }'),
-    ("a dense neighbour walks the words (SR2)", LOG,
-     'const std::optional<std::uint64_t> pw = l + 1 < levels() ? prev_bit(l + 1, w) : std::nullopt;',
-     'std::optional<std::uint64_t> pw;\n\t\t\tfor (std::size_t k = w; k-- > 0;) { if (v[k]) { pw = k; break; } }'),
+     '{ static volatile std::uint64_t sink; std::uint64_t n = 0; for (std::uint64_t o : ordinals()) { n += o; } sink = n; } return deltas_ + delta_change(fresh, doc_count); }'),
+    ("a dense neighbour copies the words (SR2)", LOG,
+     '\t\tconst std::vector<std::uint64_t>& v = level(l);\n\t\tif (x == 0) { return std::nullopt; }',
+     '\t\tconst std::vector<std::uint64_t>& v = level(l);\n\t\t{ static volatile const void* sink; std::vector<std::uint64_t> copy(v); sink = copy.data(); }\n\t\tif (x == 0) { return std::nullopt; }'),
+    ("the read applies each edit to a copy of the state (SR2)", LOG,
+     '\t\tapply(out.state, decode_edit(scan.records[i].bytes, r, out.version));\n\t\tout.end = scan.records[i].end;',
+     '\t\t{ static volatile const void* sink; log_state copy = out.state; sink = &copy; }\n\t\tapply(out.state, decode_edit(scan.records[i].bytes, r, out.version));\n\t\tout.end = scan.records[i].end;'),
     ("ordinals merged into one run per insert (SR2)", LOG,
      'while (runs_.size() >= 2 && runs_[runs_.size() - 2].size() <= 2 * runs_.back().size())',
      'while (runs_.size() >= 2)'),
@@ -144,7 +150,47 @@ def run(cmd):
     return subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+CONFIGURE = ["cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O3"]
+
+
+def run_one(name, build):
+    """One mutant, for a job that must fail: the test's own exit status, 127 when the mutant cannot be tried."""
+    build = pathlib.Path(build).resolve()
+    matches = [m for m in MUTANTS if m[0] == name]
+    if len(matches) != 1:
+        print(f"no mutant named {name!r}")
+        return 127
+    _, path, old, new, *target = matches[0]
+    target, env = target or ("manifest_log_test", {})
+    f = ROOT / path
+    run(["git", "checkout", "--", path])  # a mutant a killed job left behind
+    text = f.read_text()
+    if text.count(old) != 1:
+        print(f"DOES NOT APPLY: {name}")
+        return 127
+    if not (build / "build.ninja").exists():
+        c = run(CONFIGURE + ["-B", str(build)])
+        if c.returncode != 0:
+            print(c.stdout)
+            return 127
+    f.write_text(text.replace(old, new))
+    try:
+        b = run(["cmake", "--build", str(build), "--target", target, "-j", "4"])
+        if b.returncode != 0:
+            print(b.stdout)
+            print(f"the mutant does not build: {name}")
+            return 127
+        t = subprocess.run([str(build / target)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, **env})
+        print(t.stdout)
+        print(f"{'killed' if t.returncode else 'SURVIVED'}: {name} (exit {t.returncode})")
+        return t.returncode
+    finally:
+        f.write_text(text)
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--run":
+        return run_one(sys.argv[2], sys.argv[3])
     if len(sys.argv) != 2:
         print(__doc__)
         return 2
