@@ -285,9 +285,9 @@ public:
 			idle = !inline_turn();
 		}
 	}
-	// Returns once `ready()` holds, which a sealer's call makes true (a record handed to a turn):
-	// woken by sealed() while a loop serves turns, else after turns written inline. `ready` reads
-	// no lock of the group's. Throws as await() does.
+	// Returns once `ready()` holds, which a discharge or a dequeue makes true: woken by either
+	// while a loop serves turns, else after turns written inline. `ready` reads no lock of the
+	// group's. Throws as await() does.
 	template <class Ready>
 	void await_sealed(std::uint64_t group, Ready ready) {
 		for (bool idle = false;;) {
@@ -307,11 +307,6 @@ public:
 			}
 			idle = !inline_turn();
 		}
-	}
-	// From a sealer that handed out a record: wakes await_sealed().
-	void sealed() {
-		const std::lock_guard lock(mu_);
-		cv_.notify_all();
 	}
 	// Whether a loop serves the turns: writers then wait in await() rather than write turns.
 	void served(bool on) {
@@ -403,8 +398,13 @@ public:
 		turn_sealer& s_;
 		bool queued_ = false;
 	};
-	// A record sealed, or dropped with its group.
-	void discharge(std::uint64_t cost) noexcept { admitted_.fetch_sub(cost, std::memory_order_release); }
+	// A charge leaves the bound (a record sealed, dropped with its group, or a join's retry): the
+	// room it frees wakes the writers in await_sealed(), whichever path frees it.
+	void discharge(std::uint64_t cost) noexcept {
+		admitted_.fetch_sub(cost, std::memory_order_release);
+		const std::lock_guard lock(mu_);
+		cv_.notify_all();
+	}
 	std::uint64_t admitted() const noexcept { return admitted_.load(std::memory_order_relaxed); }
 	std::uint64_t admission_bound() const noexcept { return half_; }
 	// The seal passes begun: a record admitted during pass p's turn (or before it, at p) seals in

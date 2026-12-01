@@ -99,11 +99,7 @@ std::uint64_t basic_index<Layout>::seal_log(std::uint64_t durable)
 	st->visible.store(visible_, std::memory_order_relaxed);
 	const std::uint64_t staged = opts_.log->seal(
 		st->group,
-		[st, log = opts_.log](std::uint64_t room, bool first) {
-			auto r = st->seal(room, first);
-			if (r) { log->sealed(); }
-			return r;
-		},
+		[st](std::uint64_t room, bool first) { return st->seal(room, first); },
 		[st](std::uint64_t s) { st->durable_through(s); }, st.get());
 	st->synced.store(std::min(staged, durable), std::memory_order_release);
 	st->next = staged + 1;
