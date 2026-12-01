@@ -504,13 +504,13 @@ struct log_state {
 			const std::uint64_t pass = log->pass();
 			if (count && (open_pass != pass || command::batch_bytes(count + 1, body.size() + add) > command_bytes)) { close_open(); }
 			const std::uint64_t grown = cost(command::batch_bytes(count + 1, body.size() + add));
-			if (!t.admit(grown - open_charge)) { return {false, grown - open_charge}; }
+			if (!own_admit(grown - open_charge)) { return {false, grown - open_charge}; }
 			if (log->pass() == pass) {
 				open_pass = pass;
 				open_charge = grown;
 				break;
 			}
-			log->discharge(grown - open_charge);  // a pass began: the open record may be its, so it closes
+			own -= grown - open_charge;  // a pass began: the open record may be its, so it closes
 		}
 		const bool opened = count == 0;
 		if (opened) { open = next++; }
@@ -558,7 +558,7 @@ struct log_state {
 			r.covers = c.covers;
 			r.payload = std::move(c.payload);
 			sealed.emplace_back(c.sequence, c.through);
-			log->discharge(c.charge);
+			own -= c.charge;
 			log->sealed_since(c.pass);
 			closed.pop_front();
 			handed.store(r.sequence, std::memory_order_release);
@@ -568,7 +568,7 @@ struct log_state {
 		r.sequence = open;
 		r.payload = command::batch_payload(count, body);
 		sealed.emplace_back(open, through);
-		log->discharge(open_charge);
+		own -= open_charge;
 		log->sealed_since(open_pass);
 		body.clear();
 		count = 0;
@@ -628,8 +628,14 @@ struct log_state {
 private:
 	// Under mu: a new record of `c` charged, and the pass it belongs to, read after the charge (a
 	// pass begun before it counted the record, one begun after leaves it to the next).
-	std::optional<std::uint64_t> admit(turn_sealer::ticket& t, std::uint64_t c) {
-		if (!t.admit(c)) { return std::nullopt; }
+	std::uint64_t own = 0;
+	bool own_admit(std::uint64_t c) {
+		if (own && own + c > log->admission_bound()) { return false; }
+		own += c;
+		return true;
+	}
+	std::optional<std::uint64_t> admit(turn_sealer::ticket&, std::uint64_t c) {
+		if (!own_admit(c)) { return std::nullopt; }
 		return log->pass();
 	}
 	// Under mu: the open record closes, its charge with it.
