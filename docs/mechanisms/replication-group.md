@@ -38,7 +38,9 @@ transaction and its own state.
   3. The application state (`application::advance`), whatever strata answered: replay skips strata
      at or below its head, where the verdict is unknown, and the next locator depends on the state.
   4. The applied position, published after strata's write is visible.
-  5. The `quorum` waiter at that index: the verdict when the term matches, `superseded` otherwise.
+  5. Every `quorum` waiter at that index: the verdict when the term matches, `superseded` otherwise.
+     A replica can hold two: a later term may place at an index whose earlier placement it has not
+     applied yet.
 - **A stalled group** (`no_space`, ENOSPC) applies nothing until the host calls `resume()`;
   its `quorum` answers wait with it. A stalled group arms a loop timer for one election
   timeout and re-arms it each timeout while the stall lasts, whatever its role; at each, a

@@ -1027,7 +1027,11 @@ private:
 		}
 		~pending() {
 			std::lock_guard lock(self->mu_);
-			if (linked) { self->waiters_.erase(placement.index); }
+			if (linked) {
+				auto at = self->waiters_.lower_bound(placement.index);
+				while (at->second != this) { ++at; }
+				self->waiters_.erase(at);
+			}
 			unclaim();
 		}
 		// Registered or answered: apply need not keep outcomes for it any more.
@@ -1091,16 +1095,18 @@ private:
 		cs::Index since = 0;  // applied when it started: its placement is above
 		bool linked = false, counted = true;
 	};
+	// Every waiter at `index` answers: a later term may place again at an index whose earlier
+	// placement this replica has not yet applied, and only the entry's own term takes `v`.
 	void answer_waiter(cs::Index index, cs::Term term, const verdict& v) {
 		std::lock_guard lock(mu_);
-		if (auto it = waiters_.find(index); it != waiters_.end()) {
+		auto [at, end] = waiters_.equal_range(index);
+		for (auto it = at; it != end; ++it) {
 			auto* p = it->second;
-			waiters_.erase(it);
 			p->linked = false;
 			p->take(outcome{term, v});
 			p->home.post(p->handle);
-			return;
 		}
+		waiters_.erase(at, end);
 		// A proposal not yet registered is placed above the applied index it started at.
 		if (!outstanding_.empty() && index > *outstanding_.begin()) { recent_[index] = outcome{term, v}; }
 	}
@@ -1911,7 +1917,7 @@ private:
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer
 	bool refused_by_damage_ = false;  // refused_ is a damage's, which the repair clears
 	std::string damage_reason_;
-	std::map<cs::Index, pending*> waiters_;
+	std::multimap<cs::Index, pending*> waiters_;  // a multimap: an index can hold placements of two terms
 	std::multimap<cs::Index, applied_waiter*> readers_;
 	std::map<cs::Index, outcome> recent_;
 	std::multiset<cs::Index> outstanding_;  // the `since` of each proposal not yet registered

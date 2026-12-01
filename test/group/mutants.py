@@ -123,6 +123,11 @@ MUTANTS = {
         "\t\t\tif (f.crc && crc32c_of(*file, f.length) != *f.crc) {",
         "\t\t\tif (false) {")],
     # The close leaves a waiter whose placement never applied here linked (journal group_closed).
+    # One quorum waiter per index: a later term's placement at an index this replica has not
+    # applied yet never answers (group_sim_test faults 5; LeakSanitizer finds its frame).
+    "waiter-per-index": [(GROUP,
+        "\tstd::multimap<cs::Index, pending*> waiters_;",
+        "\tstd::map<cs::Index, pending*> waiters_;")],
     "close-keeps-waiters": [(GROUP,
         "\t\tfail_waiters(std::make_exception_ptr(cs::closed{}));\n",
         "")],

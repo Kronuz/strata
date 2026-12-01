@@ -222,7 +222,11 @@ struct sim {
 	void lost(cs::NodeId id) {
 		for (auto& c : clients) {
 			if (c.what == client::doing::idle || c.at != id) { continue; }
-			if (c.write) { record_write(c, nullptr); }
+			// The stop fenced the group, so every proposal there answered.
+			if (c.write) {
+				check(c.write->done, "a write at node " + std::to_string(id) + " answers once its process stopped");
+				record_write(c, nullptr);
+			}
 			c.read.reset();
 			c.what = client::doing::idle;
 		}
