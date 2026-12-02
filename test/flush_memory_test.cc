@@ -302,6 +302,7 @@ public:
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return inner_.scan_directory(); }
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view name) override { return inner_.entry_footprint(name); }
 	void sync_directory() override { inner_.sync_directory(); }
+	void flush_device() override { inner_.flush_device(); }
 	std::atomic<int> armed{0};
 	std::function<void(std::string_view)> on_create;  // before each file is created, on the creating thread
 

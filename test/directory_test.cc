@@ -141,6 +141,7 @@ public:
 	void remove(std::string_view name) override { inner_->remove(name); }
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return inner_->scan_directory(); }
 	void sync_directory() override { inner_->sync_directory(); }
+	void flush_device() override { inner_->flush_device(); }
 	void sync_files(std::span<kronuz::journal::File* const> files) override { inner_->sync_files(files); }
 
 private:

@@ -31,6 +31,7 @@ public:
 	std::unique_ptr<j::DirectoryCursor> scan_directory() override { return io_.scan_directory(); }
 	std::optional<j::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(n); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	void order_files_and_directory(std::span<j::File* const> files) override { io_.order_files_and_directory(files); }
 
 protected:

@@ -324,6 +324,7 @@ public:
 	std::optional<j::EntryFootprint> entry_footprint(std::string_view n) override { return in().entry_footprint(n); }
 	std::optional<j::EntryInspection> inspect_entry(std::string_view n) override { return in().inspect_entry(n); }
 	void sync_directory() override { in().sync_directory(); }
+	void flush_device() override { in().flush_device(); }
 	void sync_files(std::span<j::File* const> f) override { in().sync_files(f); }
 	void sync_data_files(std::span<j::File* const> f) override { in().sync_data_files(f); }
 	void sync_files_and_directory(std::span<j::File* const> f) override { in().sync_files_and_directory(f); }
