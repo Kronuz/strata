@@ -471,6 +471,7 @@ struct c1 {
 // Mutations a run makes on each disk from the re-found's start to the marker's unlink.
 struct span_of {
 	std::uint64_t journal = 0, index = 0;
+	bool retried = false;  // the first re-found refused, the write in flight past its checkpoint
 };
 
 // One C1 run: a lone voter with a write in flight, the re-found and the target's open, `disk`
@@ -485,6 +486,10 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		x.dir_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
 	}
 	if (!prepared(w, gen, 4)) { return false; }
+	// The history before the re-found settled on both devices: a plain-mode power cut that loses
+	// it is the ordinary checkpoint's hazard, not the re-found's (journal Findings).
+	fl::io(x.host_disk).flush_device();
+	fl::io(x.dir_disk).flush_device();
 	const auto target = fresh(c.equal_ids ? gid : 9);
 	const auto old_identity = x.p->g->identity();
 	const auto old_incarnation = x.p->host->entry(gid)->incarnation;
@@ -497,9 +502,25 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 	if (cut) { cut->power_off_after(k); }
 	const auto off = [&] { return cut && cut->powered_off(); };
 	std::optional<sg::bundle> base;
+	bool retried = false;
 	auto s = start(x.p->loop_ref(), sg::refound(*x.p->g, target));
 	x.run();
 	for (int i = 0; i < 400000 && !s->done && !off(); ++i) { w.step(); }
+	if (s->done && refused_error(s->error)) {
+		// The write in flight landed past the close's checkpoint, the group released (D2): the
+		// host reopens the old group and re-founds again, inside the cut window.
+		retried = true;
+		x.p->g.reset();
+		w.attach(x);
+		for (int i = 0; i < 400000 && !x.p->opening->done && !off(); ++i) { w.step(); }
+		if (!off()) { check(x.open(), "the old group reopens after the refusal: " + error_of(x.p->opening)); }
+		if (x.open() && !off()) { w.settle(false); }  // it elects itself and replays the write
+		if (x.open() && !off()) {
+			s = start(x.p->loop_ref(), sg::refound(*x.p->g, target));
+			x.run();
+			for (int i = 0; i < 400000 && !s->done && !off(); ++i) { w.step(); }
+		}
+	}
 	if (s->done && !s->error) {
 		base = x.p->g->recovered();
 		x.p->g.reset();
@@ -510,13 +531,11 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		if (span) {
 			span->journal = c.one_disk ? 0 : x.journal_disk().mutations() - journal_at;
 			span->index = x.dir_disk.mutations() - index_at;
+			span->retried = retried;
 		}
-		if (!cut && check(s->done, "the uncut run ends")) {
-			if (s->error) {  // a `none` write past the close's checkpoint: refused, Serving old
-				check(refused_error(s->error), "an uncut re-found completes or is refused: " + what(s->error));
-			} else {
-				check(x.open() && serving_new(x, target, gid, old_incarnation, *base), "the uncut run serves the target");
-			}
+		// Uncut, the run serves the target: the cuts then reach every write to the marker's unlink.
+		if (!cut && check(s->done && !s->error, "the uncut re-found completes: " + error_of(s))) {
+			check(x.open() && serving_new(x, target, gid, old_incarnation, *base), "the uncut run serves the target");
 		}
 		return false;
 	}
@@ -564,6 +583,7 @@ void crash(std::uint64_t seed, const std::vector<std::string>& only) {
 						context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", uncut";
 						span_of span;
 						crash_run(c, seed, 0, 0, &span);
+						if (!check(span.index > 0, "the uncut run writes the index (the marker)")) { continue; }
 						std::uint64_t runs = 0;
 						for (const int disk : {1, 2}) {
 							if (disk == 1 && one_disk) { continue; }
@@ -574,7 +594,8 @@ void crash(std::uint64_t seed, const std::vector<std::string>& only) {
 								++runs;
 							}
 						}
-						std::printf("refound: crash %s, seed %llu: %llu journal and %llu index writes, %llu cuts\n", c.name().c_str(), ull(seed), ull(span.journal), ull(span.index), ull(runs));
+						std::printf("refound: crash %s, seed %llu: %llu journal and %llu index writes%s, %llu cuts\n", c.name().c_str(), ull(seed), ull(span.journal), ull(span.index),
+							span.retried ? " (the first re-found refused, then again)" : "", ull(runs));
 						++cases;
 					}
 				}
