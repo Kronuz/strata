@@ -14,7 +14,7 @@ namespace j = kronuz::journal;
 
 class host_io final : public j::IO {
 public:
-	explicit host_io(fl::filesystem& fs) : io_(fs) {}
+	explicit host_io(fl::filesystem& fs, std::string directory = {}) : io_(fs, std::move(directory)) {}
 
 	j::FilesystemClass directory_filesystem() const override { return io_.directory_filesystem(); }
 	j::DirectoryTrust directory_trust() const override { return io_.directory_trust(); }

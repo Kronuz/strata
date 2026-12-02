@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Mutants for strata::group's re-found (docs/design/refound.md, C4).
+"""Mutants for strata::group's re-found (docs/design/refound.md, C1 and C4).
 
-Each mutant removes one of R's checks; refound_test's case beside it must fail with it. Usage:
+Each mutant removes one check, flush or order; refound_test's case beside it must fail with it. Usage:
   test/group/refound_mutants.py BUILD_DIR NAME     the named case's status with the mutant
   test/group/refound_mutants.py BUILD_DIR --list
 BUILD_DIR is configured here (Ninja, Release) when it holds no build. group_refound_test is built
@@ -16,10 +16,40 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 REFOUND = "include/strata/group/refound.hh"
+MARKER = "include/strata/group/refound_marker.hh"
+GROUP = "include/strata/group/group.hh"
 TARGET = "group_refound_test"
 
-# name: (the case that kills it, [(file, old, new), ...])
+# name: (the case's arguments that kill it, [(file, old, new), ...])
 MUTANTS = {
+    # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache.
+    "close-unbarriered": ("crash plain power", [(GROUP,
+        "\t\tif (flush_journal_.load()) { loop_->host().flush_device(); }\n",
+        "")]),
+    # C1: the journal flushed before the close's checkpoints: a write placed during them is past it.
+    "close-flush-early": ("crash plain power", [(REFOUND,
+        "\told.flush_journal_before_commits();\n",
+        "\tl.host().flush_device();\n")]),
+    # C1: the marker unlinked with the old group's delete and the found in the journal's cache.
+    "unlink-unbarriered": ("crash plain power", [(GROUP,
+        "\t\t\t\t\t\t\tloop_->host().flush_device();\n",
+        "")]),
+    # C1: the marker written without its device flush, then the old group deleted.
+    "marker-unsynced": ("crash plain power", [(MARKER,
+        "\tdir.sync_directory();\n\tdir.flush_device();\n",
+        "\tdir.sync_directory();\n")]),
+    # C1: the old group left before its marker is written.
+    "marker-after-delete": ("crash full kill", [(REFOUND,
+        "\twrite_marker(directory, m);\n\tco_await refound_detail::leave_old(l, m);\n",
+        "\tco_await refound_detail::leave_old(l, m);\n\twrite_marker(directory, m);\n")]),
+    # C1: the marker unlinked before the found is durable.
+    "unlink-before-found": ("crash full kill", [(GROUP,
+        "\t\t\t\tco_await driver.create_from_capture(",
+        "\t\t\t\tco_await on_chore([&] { remove_marker(files_.io()); });\n\t\t\t\tco_await driver.create_from_capture(")]),
+    # C1, chained ids: refound_finish leaves the old id whatever group the host holds there.
+    "id-only": ("chained", [(REFOUND,
+        " && entry && entry->incarnation == m.old_incarnation) { co_await",
+        " && entry) { co_await")]),
     # The old group's membership goes unchecked: a group of two voters closes and is marked.
     "voters-unchecked": ("two-voters", [(REFOUND,
         '\tif (!lone) { return "the group is not a lone voter of this node"; }\n',
@@ -69,7 +99,7 @@ def main():
         if built.returncode != 0:
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
             return 127
-        run = subprocess.run([str(out / TARGET), case], check=False)
+        run = subprocess.run([str(out / TARGET), *case.split()], check=False)
         print(f"mutant {name}: {case} {'fails (killed)' if run.returncode else 'passes (survives)'}")
         return run.returncode
     finally:

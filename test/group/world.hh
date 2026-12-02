@@ -131,6 +131,9 @@ struct node {
 	std::uint64_t installs = 0;  // activated by its processes that stopped
 	std::uint64_t witness_ranges = 0, witness_images = 0;  // a witness's Sink answered, by its processes that stopped
 	fl::filesystem host_disk, dir_disk;  // dir_disk: the group's, strata's names and the file set's under its prefix
+	bool one_disk = false;  // the journal and the index in two directories of dir_disk
+	fl::filesystem& journal_disk() { return one_disk ? dir_disk : host_disk; }
+	std::unique_ptr<fl::io> index_io() { return std::make_unique<fl::io>(dir_disk, one_disk ? "index" : ""); }
 	strata::byte_budget storage{std::uint64_t(1) << 30};
 	std::map<std::uint64_t, blob::app::seen_entry> log;
 	blob::app app;
@@ -191,9 +194,11 @@ struct world {
 	std::uint64_t stalls = 0, crashes = 0;
 	bool hand_off;  // the hosts know their peers' applied positions: a stalled leader hands off
 	std::optional<cs::Membership> founding;  // with witnesses: the founders' roles
+	// A test's own open at boot and after a close (a re-found's target): true when it opened one.
+	std::function<bool(node&)> opens;
 
 	// `witnesses`: founders that are witnesses (rf = 2 + witness, D9), the rest data voters.
-	world(unsigned n, std::uint64_t s, bool handing_off = false, const std::set<cs::NodeId>& witnesses = {}) : voters(n), seed(s), rng(s), hand_off(handing_off) {
+	world(unsigned n, std::uint64_t s, bool handing_off = false, const std::set<cs::NodeId>& witnesses = {}, bool one_disk = false) : voters(n), seed(s), rng(s), hand_off(handing_off) {
 		if (!witnesses.empty()) {
 			cs::Membership m;
 			for (cs::NodeId id = 1; id <= n; ++id) { m.members.push_back({id, id, witnesses.count(id) ? cs::MemberRole::Witness : cs::MemberRole::Voter}); }
@@ -205,6 +210,11 @@ struct world {
 			x->id = id;
 			x->witness = witnesses.count(id) > 0;
 			x->app.seen = &x->log;
+			if (one_disk) {
+				x->one_disk = true;
+				x->dir_disk.make_directory("journal");
+				x->dir_disk.make_directory("index");
+			}
 			nodes.emplace(id, std::move(x));
 		}
 		for (auto& [id, x] : nodes) { boot(*x); }
@@ -237,7 +247,7 @@ struct world {
 	void boot(node& x) {
 		auto p = std::make_unique<node::process>();
 		p->loop_s.advance(now * ms);
-		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.host_disk), j::Identity{'N', char('0' + x.id)}, j::HostOptions{1, turn_options});
+		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : ""), j::Identity{'N', char('0' + x.id)}, j::HostOptions{1, turn_options});
 		p->lp = std::make_unique<sg::loop>(p->loop_ref(), j::completion_ref::of(p->inline_io), *p->host, 0, seed * 31 + x.id);
 		const auto from = x.id;
 		p->lp->send = [this, from](cs::GroupId, cs::Send s) { net.push_back({from, s.peer, std::move(s.message), std::nullopt}); };
@@ -260,12 +270,16 @@ struct world {
 	// A new group object on the node's loop, opened: at boot, or after a close.
 	void attach(node& x) {
 		auto& p = *x.p;
+		if (!x.witness && opens && opens(x)) {
+			x.run();
+			return;
+		}
 		auto c = config(x.id, x.joiner ? 0 : voters, x.storage, x.joiner ? std::optional<cs::Membership>{} : founding);
 		if (x.witness) {
 			p.w = std::make_unique<sg::witness>(*p.lp, sg::witness::config{c.id, std::move(c.options), c.identity, std::nullopt});
 			p.opening = start(p.loop_ref(), p.w->open());
 		} else {
-			p.g.emplace(*p.lp, std::move(c), std::make_unique<fl::io>(x.dir_disk), x.storage, {'g', 'r', 'o', 'u', 'p', char('0' + x.id)}, x.app, task::scheduler_ref::of(p.chore_s));
+			p.g.emplace(*p.lp, std::move(c), x.index_io(), x.storage, {'g', 'r', 'o', 'u', 'p', char('0' + x.id)}, x.app, task::scheduler_ref::of(p.chore_s));
 			p.opening = start(p.loop_ref(), p.g->open());
 		}
 		x.run();

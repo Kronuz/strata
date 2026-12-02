@@ -184,7 +184,8 @@ void marked(std::uint64_t seed, bool equal_ids) {
 	check(*s->value == cs::LogBoundary{b.position, b.term}, "it answers the close checkpoint's (P_b, T_b)");
 	check(b.position >= committed, "the bundle covers every committed write: P_b " + std::to_string(b.position) + ", committed " + std::to_string(committed));
 	check(g.strata().applied().index == b.position && g.strata().applied_term() == b.term, "strata is at the bundle");
-	check(x.p->host->status(gid) == j::GroupStatus::closed, "the old group closed into the host's table");
+	const auto left = x.p->host->entry(gid);
+	check(x.p->host->status(gid) == j::GroupStatus::none, "the old group is left: the host no longer holds it");
 	fl::io io(x.dir_disk);
 	const auto m = sg::read_marker(io);
 	if (!check(m.has_value(), "the marker is written")) { return; }
@@ -396,12 +397,305 @@ void swap(std::uint64_t seed) {
 	other.close(w, x);
 }
 
+// --- the target's open, Xapiand's start, and C1 ---------------------------------------------------
+
+const std::array<char, 16> group_uuid{'g', 'r', 'o', 'u', 'p', '1'};
+
+group_type::config target_config(const sg::refound_target& t) { return {t.id, t.options, t.identity, std::nullopt}; }
+
+// The marker each boot found, for the checks after it.
+std::optional<sg::refound_marker> booted_marker;
+
+// Xapiand's start over the shard's directory: with a marker, refound_finish and the target's
+// open; without, the old group (world's own open) while the host holds its incarnation, else
+// the target, whose carry ended.
+void carry_on_boot(world& w, const sg::refound_target& target, std::uint64_t old_incarnation) {
+	w.opens = [target, old_incarnation](node& x) {
+		auto io = x.index_io();
+		booted_marker = sg::read_marker(*io);
+		if (!sg::refound_pending(*io)) {
+			const auto e = x.p->host->entry(gid);
+			if (x.p->host->status(gid) != j::GroupStatus::none && e && e->incarnation == old_incarnation) { return false; }
+		}
+		auto& p = *x.p;
+		p.g.emplace(*p.lp, target_config(target), x.index_io(), x.storage, group_uuid, x.app, task::scheduler_ref::of(p.chore_s));
+		auto work = [](std::unique_ptr<fl::io> dir, sg::loop& l, group_type& g) -> task::task<void> {
+			co_await sg::refound_finish(*dir, l);
+			co_await g.open();
+		};
+		p.opening = start(p.loop_ref(), work(std::move(io), *p.lp, *p.g));
+		return true;
+	};
+}
+
+bool opened(world& w, node& x) {
+	for (int i = 0; i < 400000 && !x.p->opening->done; ++i) { w.step(); }
+	return x.open();
+}
+
+// The re-found and the target's open, uncut: the node serves the target.
+bool carried(world& w, node& x, const sg::refound_target& target) {
+	auto s = refound_at(w, x, *x.p->g, target);
+	if (!check(s->done && !s->error, "the re-found completes: " + error_of(s))) { return false; }
+	x.p->g.reset();
+	w.attach(x);
+	return check(opened(w, x), "the target opens: " + error_of(x.p->opening)) && check(x.p->g->id() == target.id && x.p->g->identity() == target.identity, "the node serves the target");
+}
+
+// Serving new (design, Lifecycle): the target open with its identities, no marker, the old
+// incarnation gone, the base the marker's, the hard term past T_b + 2^32, and the records a
+// replay of what the node applied.
+bool serving_new(node& x, const sg::refound_target& target, cs::GroupId old_id, std::uint64_t old_incarnation, const sg::bundle& base) {
+	auto& g = *x.p->g;
+	const auto before = failures;
+	check(g.id() == target.id && g.identity() == target.identity, "the target serves");
+	check(!sg::read_marker(*x.index_io()), "the marker is gone");
+	const auto e = x.p->host->entry(old_id);
+	check(x.p->host->status(old_id) == j::GroupStatus::none || (e && e->incarnation != old_incarnation), "the old incarnation is gone");
+	check(g.recovered().position >= base.position, "the new group's checkpoint is at or past the base");
+	const auto st = x.p->lp->driver().state(target.id);
+	check(st && st->term > base.term + sg::refound_term_shift, "the hard term is past T_b + 2^32");
+	check(of(g, x.app) == replay(x.log, g.applied()), "the records equal a replay of what the node applied");
+	return failures == before;
+}
+
+struct c1 {
+	bool plain = false, one_disk = false, equal_ids = false, power = false;
+	sg::ack level = sg::ack::quorum;
+	std::string name() const {
+		return std::string(plain ? "plain" : "full") + (one_disk ? " one" : " two") + (power ? " power" : " kill") + (equal_ids ? " equal" : " distinct") +
+			(level == sg::ack::none ? " none" : " quorum");
+	}
+};
+
+// Mutations a run makes on each disk from the re-found's start to the marker's unlink.
+struct span_of {
+	std::uint64_t journal = 0, index = 0;
+};
+
+// One C1 run: a lone voter with a write in flight, the re-found and the target's open, `disk`
+// (1 the journal's, 2 the index's, 0 none) cut `k` mutations in, then the restart checked.
+// Returns false once the cut is past the run's last mutation.
+bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_of* span = nullptr) {
+	world w(1, seed, false, {}, c.one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	if (c.plain) {
+		x.host_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+		x.dir_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+	}
+	if (!prepared(w, gen, 4)) { return false; }
+	const auto target = fresh(c.equal_ids ? gid : 9);
+	const auto old_identity = x.p->g->identity();
+	const auto old_incarnation = x.p->host->entry(gid)->incarnation;
+	carry_on_boot(w, target, old_incarnation);
+	booted_marker.reset();
+	auto inflight = start(x.p->loop_ref(), x.p->g->propose("P|w|in flight", c.level));
+	x.run();
+	fl::filesystem* cut = disk == 1 ? &x.journal_disk() : disk == 2 ? &x.dir_disk : nullptr;
+	const auto journal_at = x.journal_disk().mutations(), index_at = x.dir_disk.mutations();
+	if (cut) { cut->power_off_after(k); }
+	const auto off = [&] { return cut && cut->powered_off(); };
+	std::optional<sg::bundle> base;
+	auto s = start(x.p->loop_ref(), sg::refound(*x.p->g, target));
+	x.run();
+	for (int i = 0; i < 400000 && !s->done && !off(); ++i) { w.step(); }
+	if (s->done && !s->error) {
+		base = x.p->g->recovered();
+		x.p->g.reset();
+		w.attach(x);
+		for (int i = 0; i < 400000 && !x.p->opening->done && !off(); ++i) { w.step(); }
+	}
+	if (!off()) {
+		if (span) {
+			span->journal = c.one_disk ? 0 : x.journal_disk().mutations() - journal_at;
+			span->index = x.dir_disk.mutations() - index_at;
+		}
+		if (!cut && check(s->done, "the uncut run ends")) {
+			if (s->error) {  // a `none` write past the close's checkpoint: refused, Serving old
+				check(refused_error(s->error), "an uncut re-found completes or is refused: " + what(s->error));
+			} else {
+				check(x.open() && serving_new(x, target, gid, old_incarnation, *base), "the uncut run serves the target");
+			}
+		}
+		return false;
+	}
+	const bool acked = c.level == sg::ack::quorum && inflight->done && !inflight->error;
+	w.shut(x, c.power);
+	if (!c.power) {
+		x.host_disk.power_on();
+		x.dir_disk.power_on();
+	}
+	w.boot(x);
+	if (!check(opened(w, x), "the restart opens: " + error_of(x.p->opening))) { return true; }
+	if (!c.plain && acked) {
+		bool kept = false;
+		for (const auto& [i, e] : x.log) { kept = kept || (e.command == "P|w|in flight" && i <= x.p->g->applied()); }
+		check(kept, "the acknowledged write survives");
+	}
+	if (x.p->g->identity() == old_identity) {  // Serving old: a second re-found completes
+		check(!booted_marker, "the old group opens only without a marker");
+		check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "the old group's records equal a replay");
+		if (!check(w.settle(false), "the old group settles")) { return true; }
+		const auto again = x.p->host->entry(gid)->incarnation;
+		carry_on_boot(w, target, again);
+		if (!carried(w, x, target)) { return true; }
+		serving_new(x, target, gid, again, x.p->g->recovered());
+		return true;
+	}
+	if (!check(booted_marker.has_value() || base.has_value(), "the target opens from a marker")) { return true; }
+	serving_new(x, target, gid, old_incarnation, booted_marker ? sg::decode(booted_marker->bundle) : *base);
+	return true;
+}
+
+// C1: every write of the re-found and the target's open, on each disk, cut; `only` filters the
+// configurations by the words of their names.
+void crash(std::uint64_t seed, const std::vector<std::string>& only) {
+	for (const bool plain : {false, true}) {
+		for (const bool one_disk : {false, true}) {
+			for (const bool power : {false, true}) {
+				for (const bool equal_ids : {false, true}) {
+					for (const auto level : {sg::ack::none, sg::ack::quorum}) {
+						const c1 c{plain, one_disk, equal_ids, power, level};
+						const auto name = " " + c.name() + " ";
+						bool wanted = true;
+						for (const auto& word : only) { wanted = wanted && name.find(" " + word + " ") != std::string::npos; }
+						if (!wanted) { continue; }
+						context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", uncut";
+						span_of span;
+						crash_run(c, seed, 0, 0, &span);
+						std::uint64_t runs = 0;
+						for (const int disk : {1, 2}) {
+							if (disk == 1 && one_disk) { continue; }
+							const auto end = disk == 1 ? span.journal : span.index;
+							for (std::uint64_t k = 0; k <= end + 1; ++k) {
+								context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", " + (disk == 1 ? "journal" : "index") + " cut at " + std::to_string(k);
+								if (!crash_run(c, seed, disk, k)) { break; }
+								++runs;
+							}
+						}
+						std::printf("refound: crash %s, seed %llu: %llu journal and %llu index writes, %llu cuts\n", c.name().c_str(), ull(seed), ull(span.journal), ull(span.index), ull(runs));
+						++cases;
+					}
+				}
+			}
+		}
+	}
+}
+
+// Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
+// founded there, deletes nothing of it.
+void chained(std::uint64_t seed) {
+	context = "chained ids, seed " + std::to_string(seed);
+	world w(1, seed);
+	std::mt19937_64 gen(seed);
+	if (!prepared(w, gen, 6)) { return; }
+	auto& x = *w.nodes.at(1);
+	shard c(w, x, 7);
+	if (!c.g || c.g->fenced()) { return; }
+	auto a = refound_at(w, x, *x.p->g, fresh(9));  // A (gid) to 9: its id freed
+	if (!check(a->done && !a->error, "A's re-found completes: " + error_of(a))) { return; }
+	auto t = fresh(gid);
+	t.options.configuration.configuration[2] = 'C';
+	auto s = refound_at(w, x, *c.g, t);  // C (7) to A's freed id
+	if (!check(s->done && !s->error, "C's re-found to A's freed id completes: " + error_of(s))) { return; }
+	c.g.reset();
+	c.g.emplace(*x.p->lp, target_config(t), std::make_unique<fl::io>(c.dir), c.storage, {'s', 'h', 'a', 'r', 'd', '7'}, c.app, task::scheduler_ref::of(x.p->chore_s));
+	auto o = start(x.p->loop_ref(), c.g->open());
+	x.run();
+	for (int i = 0; i < 400000 && !o->done; ++i) { w.step(); }
+	if (!check(o->done && !o->error, "C's target opens at A's freed id: " + error_of(o))) { return; }
+	const auto founded = x.p->host->entry(gid)->incarnation;
+	const auto a_dir = x.index_io();
+	auto f = start(x.p->loop_ref(), sg::refound_finish(*a_dir, *x.p->lp));  // A's marker still names its old incarnation
+	x.run();
+	for (int i = 0; i < 400000 && !f->done; ++i) { w.step(); }
+	check(f->done && !f->error, "A's finish completes: " + error_of(f));
+	check(x.p->host->status(gid) != j::GroupStatus::none && x.p->host->entry(gid)->incarnation == founded, "C's new group at A's freed id stays");
+	written(w, x, *c.g, "P|c|after A's finish");
+	c.close(w, x);
+	++cases;
+}
+
+// C4, the open's rules: rule 1 (the old id's open), rule 2 (other identities) and rule 3 (H off
+// the bundle) refuse with the index, the set and the journal byte-equal.
+void open_refused(world& w, node& x, group_type::config c, const std::string& reason) {
+	std::vector<std::map<std::string, std::string>> before{bytes_of(x.dir_disk), bytes_of(x.host_disk)};
+	x.p->g.reset();
+	x.p->g.emplace(*x.p->lp, std::move(c), x.index_io(), x.storage, group_uuid, x.app, task::scheduler_ref::of(x.p->chore_s));
+	auto o = start(x.p->loop_ref(), x.p->g->open());
+	x.run();
+	for (int i = 0; i < 400000 && !o->done; ++i) { w.step(); }
+	check(o->done && o->error && what(o->error).find(reason) != std::string::npos, "the open is refused naming '" + reason + "': " + error_of(o));
+	if (o->done && o->error) { std::printf("refound: %s: %s\n", context.c_str(), what(o->error).c_str()); }
+	check(bytes_of(x.dir_disk) == before[0], "the index and the set are byte-equal");
+	check(bytes_of(x.host_disk) == before[1], "the journal is byte-equal");
+	++cases;
+}
+
+void open_rules(std::uint64_t seed) {
+	for (int rule = 1; rule <= 3; ++rule) {
+		context = "the open's rule " + std::to_string(rule) + ", seed " + std::to_string(seed);
+		world w(1, seed);
+		std::mt19937_64 gen(seed);
+		if (!prepared(w, gen, 6)) { return; }
+		auto& x = *w.nodes.at(1);
+		const auto target = fresh(9);
+		auto s = refound_at(w, x, *x.p->g, target);
+		if (!check(s->done && !s->error, "the re-found completes: " + error_of(s))) { return; }
+		if (rule == 1) {
+			strata::byte_budget unused{1};
+			open_refused(w, x, config(1, 1, unused), "was re-founded as group 9");
+		} else if (rule == 2) {
+			auto c = target_config(target);
+			c.identity = j::Identity{'X'};
+			open_refused(w, x, std::move(c), "differ from the re-found marker's");
+		} else {
+			auto m = *sg::read_marker(*x.index_io());
+			auto b = sg::decode(m.bundle);
+			b.position += 1;
+			m.bundle = sg::encode(b);
+			sg::write_marker(*x.index_io(), m);
+			open_refused(w, x, target_config(target), "is not the re-found's base");
+		}
+	}
+}
+
+// C2 (c): the old group's open over the directory after the carry: refused, ids distinct
+// (the journal holds no group under strata's head, D4) and equal (Recovery's configuration check).
+void old_open(std::uint64_t seed) {
+	for (const bool equal_ids : {false, true}) {
+		context = std::string("the old group's open after the carry, ") + (equal_ids ? "equal ids" : "distinct ids") + ", seed " + std::to_string(seed);
+		world w(1, seed);
+		std::mt19937_64 gen(seed);
+		if (!prepared(w, gen, 6)) { return; }
+		auto& x = *w.nodes.at(1);
+		const auto target = fresh(equal_ids ? gid : 9);
+		carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+		if (!carried(w, x, target)) { return; }
+		written(w, x, *x.p->g, "P|n|new group's");
+		// The target closes before the old configuration's open replaces it (~group's contract).
+		auto s = start(x.p->loop_ref(), x.p->g->close());
+		x.run();
+		for (int i = 0; i < 400000 && !s->done; ++i) { w.step(); }
+		if (!check(s->done && !s->error, "the target closes: " + error_of(s))) { return; }
+		w.opens = nullptr;
+		strata::byte_budget unused{1};
+		open_refused(w, x, config(1, 1, unused), equal_ids ? "fixed configuration mismatch" : "holds no group");
+	}
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	auto wants = [&](const char* c) { return only.empty() || only == c; };
 	if (wants("codec")) { codec(); }
+	if (only == "crash") {  // `crash [word...]`: the configurations whose names hold every word
+		crash(1, std::vector<std::string>(argv + 2, argv + argc));
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
 	for (std::uint64_t seed : {1, 2}) {
 		if (wants("marked")) {
 			marked(seed, false);
@@ -417,6 +711,9 @@ int main(int argc, char** argv) {
 		if (wants("target-voters")) { target_voters(seed); }
 		if (wants("held")) { held(seed); }
 		if (wants("swap")) { swap(seed); }
+		if (wants("chained")) { chained(seed); }
+		if (wants("open-rules")) { open_rules(seed); }
+		if (wants("old-open")) { old_open(seed); }
 	}
 	std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 	return failures || !cases ? 1 : 0;
