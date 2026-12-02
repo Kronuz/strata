@@ -2,8 +2,9 @@
 // lone voters on one loop and one chore (inline schedulers, one thread), each with one PosixIO
 // directory holding its strata index and its file set under the set's prefix, one journal host for
 // all. Phases: bare indexes (the index's own cost, as the group's holds it: one document, created
-// deferred, not committed); the host warmed to the run's peak of live rows and groups (rows opened,
-// written, closed and destroyed, what it keeps printed per peak group); bare consensus rows (Driver open, create, one write applied:
+// deferred, not committed); the host warmed to the run's peak (as many groups as its live rows and
+// groups, opened, written, closed and destroyed, what it keeps printed per warmed group), then a
+// sentinel row opened, kept to the end; bare consensus rows (Driver open, create, one write applied:
 // consensus's and the journal's cost); COUNT groups open and idle after one write; the clock
 // advanced an idle minute; closes; the closed groups destroyed, then the open ones fenced and
 // destroyed; the bare rows checkpointed and closed (consensus's and the journal's part of a closed
@@ -59,7 +60,8 @@
 #endif
 #endif
 
-// GROUP_FOOTPRINT_TRACE=SIZE: the stacks of live blocks of that size, by the window they came in.
+// GROUP_FOOTPRINT_TRACE=SIZE: the stacks of live blocks of that size, by the window they came in
+// (from rows-before on: the warm-up's would fill the table).
 struct traced {
 	void* at = nullptr;
 	int window = 0, depth = 0;
@@ -83,7 +85,7 @@ void* operator new(std::size_t n) {
 	p[0] = n;
 	live_bytes.fetch_add(std::int64_t(n), std::memory_order_relaxed);
 	live_sizes[std::min(n, size_slots)].fetch_add(1, std::memory_order_relaxed);
-	if (n == trace_size()) {
+	if (n == trace_size() && trace_window > 0) {
 		for (auto& t : traces) {
 			if (!t.at) {
 				t = {p + 2, trace_window, 0, {}};
@@ -432,39 +434,63 @@ int main(int argc, char** argv) {
 	settle();
 	const std::size_t wave = std::getenv("GROUP_FOOTPRINT_WAVE") ? std::stoull(std::getenv("GROUP_FOOTPRINT_WAVE")) : 1;
 
-	// The host warmed to the run's peak of live rows and groups first, as the schedulers are: the
-	// journal's turn-log pools and the loop's and Driver's tables keep their high-water capacity.
-	// Rows opened, written, closed and destroyed; what stays is printed per peak group below.
-	const std::size_t peak = std::min<std::size_t>(count, sampled) + count;
+	// The host warmed to the run's peak first, as the schedulers are: the journal's turn-log pools
+	// (spare map nodes, TurnLog::Nodes, never shrunk; reclaimed segment files, TurnLog::reclaim) and
+	// the loop's and Driver's tables keep their high-water capacity. Groups, which hold at least a
+	// bare row's live records and turn-log writes, as many as the run's live rows and groups,
+	// rounded to a power of two (the tables grow at powers of two; journal's sweep floor is 64):
+	// opened with one write, closed with their indexes and destroyed.
+	std::size_t peak = 64;
+	while (peak < std::min<std::size_t>(count, sampled) + count) { peak *= 2; }
 	std::int64_t warm_heap = 0;
+	// The journal host's view table keeps a closed group's range until it doubles since its last
+	// sweep (journal Host::group_io): with `peak` live at once its threshold is `peak`, so the
+	// sentinel row's open sweeps every warming group's, and no window below holds another's.
+	std::unique_ptr<row> sentinel;
 	{
 		const meter before_warm;
-		std::vector<std::unique_ptr<row>> warm;
-		warm.reserve(peak);
+		std::vector<group_test::borrowed<group_type>> warm(peak);
 		for (std::size_t first = 0; first < peak; first += wave) {
 			const std::size_t last = std::min(peak, first + wave);
-			std::size_t written = 0;
+			std::size_t opened = 0, written = 0;
 			for (std::size_t i = first; i < last; ++i) {
-				const auto id = cs::GroupId(2'000'000'000 + i);
-				warm.push_back(std::make_unique<row>(*lp, id));
-				auto c = config(id, storage);
-				task::spawn(loop_ref, open_row(*lp, id, c.options, c.identity), [&](std::exception_ptr e) {
-					check(!e, "a warming row: " + why(e));
+				warm[i].emplace(*lp, config(cs::GroupId(2'000'000'000 + i), storage), directory(root / "warm" / std::to_string(i)), storage, {'w', 'a', 'r', 'm'}, app, chore_ref);
+				task::spawn(loop_ref, warm[i]->open(), [&](std::exception_ptr e) {
+					check(!e, "a warming group's open: " + why(e));
+					++opened;
+				});
+			}
+			wait([&] { return opened == last - first; }, "warming open");
+			for (std::size_t i = first; i < last; ++i) {
+				task::spawn(loop_ref, warm[i]->propose("P|a|alpha"), [&](std::exception_ptr e, std::optional<sg::answer>) {
+					check(!e, "a warming group's write: " + why(e));
 					++written;
 				});
 			}
-			wait([&] { return written == last - first && std::all_of(warm.begin() + std::ptrdiff_t(first), warm.end(), [](const auto& r) { return r->applied >= 1; }); }, "warming rows");
+			wait([&] { return written == last - first; }, "warming write");
 		}
-		for (auto& r : warm) {
-			bool done = false;
-			task::spawn(loop_ref, close_row(*lp, *r), [&](std::exception_ptr e) {
-				check(!e, "a warming row's close: " + why(e));
-				done = true;
+		for (auto& g : warm) {
+			bool closed = false;
+			task::spawn(loop_ref, g->close(), [&](std::exception_ptr e) {
+				check(!e, "a warming group's close: " + why(e));
+				closed = true;
 			});
-			wait([&] { return done; }, "warming row close");
-			r.reset();
+			wait([&] { return closed; }, "warming close");
+			g.close_index();
+			g.reset();
 		}
 		decltype(warm)().swap(warm);
+		settle();
+		fs::remove_all(root / "warm");
+		const auto id = cs::GroupId(2'000'000'000 + peak);
+		sentinel = std::make_unique<row>(*lp, id);
+		auto c = config(id, storage);
+		bool opened = false;
+		task::spawn(loop_ref, open_row(*lp, id, c.options, c.identity), [&](std::exception_ptr e) {
+			check(!e, "the sentinel row: " + why(e));
+			opened = true;
+		});
+		wait([&] { return opened && sentinel->applied >= 1; }, "the sentinel row");
 		settle();
 		warm_heap = meter().heap - before_warm.heap;
 	}
@@ -649,14 +675,16 @@ int main(int argc, char** argv) {
 		check(ours_closed <= double(sizeof(group_type) + own_heap), "a closed group holds at most its object and own heap: " + std::to_string(ours_closed));
 		check(ours_gone <= 0, "a destroyed group leaves nothing of ours: " + std::to_string(ours_gone) + " B");
 		// The host's high-water capacity, kept past its rows: a closed row's part and the pools'.
-		const double retained = double(warm_heap) / double(peak);
-		std::printf("host warmed to %zu live groups: retains %.0f B per peak group = closed row %.0f + the host's pools and tables %.0f\n", peak, retained, row_closed, retained - row_closed);
+		const double retained = (double(warm_heap) - double(row_heap)) / double(peak);
+		std::printf("host warmed to %zu live groups: retains %.0f B per warmed group (the sentinel's open row apart) = closed row %.0f + the host's pools and tables %.0f\n", peak, retained,
+			row_closed, retained - row_closed);
 	}
 
 	sizes(closes);
 	stop.request(task::cancel_reason::shutdown);
 	for (int i = 0; i < 1000 && !(turns_done && driver_done); ++i) { settle(); }
 	rows.clear();
+	sentinel.reset();
 	lp.reset();
 	host.reset();
 	fs::remove_all(root);
