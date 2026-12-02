@@ -218,8 +218,8 @@ Group tests in `test/group/`, each run as a job; each mutant fails only its case
 - C6, the cost: 1,000 lone voters re-founded on one host under `quiet exclusive`, on APFS and
   ext4, flushes per group and batched per phase: wall time and flushes, reported as measured.
 
-Model: the quest's `refound_model.py` (the review's switch model, extended; its job is in the
-quest's journal) passes the design in plain and
+Model: `docs/design/refound/refound_model.py` (the review's `switch_crash_model.py` beside it,
+extended; its job is in the build quest's journal) passes the design in plain and
 full modes on one and two devices, and kills `close-unbarriered`, `close-flush-early`, `unlink-unbarriered`,
 `marker-unsynced`, `marker-after-delete`, `unlink-before-found`, `marker-on-released`,
 `target-unchecked` and `id-only`. Its ids part models kills only, not power cuts.
