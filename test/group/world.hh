@@ -251,7 +251,7 @@ struct world {
 	void boot(node& x) {
 		auto p = std::make_unique<node::process>();
 		p->loop_s.advance(now * ms);
-		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : ""), j::Identity{'N', char('0' + x.id)}, j::HostOptions{1, turn_options});
+		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : ""), j::Identity{'N', char('0' + (x.speaks_as ? x.speaks_as : x.id))}, j::HostOptions{1, turn_options});  // an outsider is its node's copy
 		p->lp = std::make_unique<sg::loop>(p->loop_ref(), j::completion_ref::of(p->inline_io), *p->host, 0, seed * 31 + x.id);
 		const auto from = x.speaks_as ? x.speaks_as : x.id, sender = x.id;
 		p->lp->send = [this, from, sender](cs::GroupId, cs::Send s) { net.push_back({from, s.peer, std::move(s.message), std::nullopt, sender}); };

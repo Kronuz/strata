@@ -723,6 +723,9 @@ void records(std::uint64_t seed) {
 			auto& x = *w.nodes.at(1);
 			const auto target = fresh(equal_ids ? gid : 9);
 			carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+			const auto applied_before = x.p->g->applied();
+			const digest before = of(*x.p->g, x.app);
+			check(before == replay(x.log, applied_before), "before the re-found, the records are a replay");
 			auto inflight = start(x.p->loop_ref(), x.p->g->propose("P|w|in flight", level));
 			x.run();
 			auto s = refound_at(w, x, *x.p->g, target);
@@ -735,18 +738,16 @@ void records(std::uint64_t seed) {
 			}
 			if (!check(s->done && !s->error, "the re-found completes: " + error_of(s))) { return; }
 			const sg::bundle base = x.p->g->recovered();
-			const digest before = of(*x.p->g, x.app);
-			check(before == replay(x.log, base.position), "the closed group's records are a replay through P_b");
+			// The closed group's file set has let its directory go: its records are the replay
+			// through P_b, which is `before` unless the write in flight landed under the bundle.
+			const digest at_base = replay(x.log, base.position);
+			check(base.position >= applied_before, "the bundle covers the records before the re-found");
+			if (base.position == applied_before) { check(at_base == before, "the bundle holds the records before the re-found"); }
 			if (inflight->done && !inflight->error) { check(inflight->value->placement.index <= base.position, "the write in flight is under the bundle"); }
 			x.p->g.reset();
 			w.attach(x);
 			if (!check(opened(w, x), "the target opens: " + error_of(x.p->opening))) { return; }
-			check(of(*x.p->g, x.app) == before, "the target's records equal the old group's at its close");
-			w.shut(x, false);
-			w.boot(x);
-			if (!check(opened(w, x), "the target reopens: " + error_of(x.p->opening))) { return; }
-			check(x.p->g->id() == target.id && x.p->g->identity() == target.identity, "the restart serves the target");
-			check(x.p->g->recovered().position == base.position && of(*x.p->g, x.app) == before, "after a restart, the records equal the old group's at its close");
+			check(of(*x.p->g, x.app) == at_base, "the target's records equal the old group's at its close");
 			for (int i = 0; i < 400000 && !x.p->lp->driver().state(target.id)->leader; ++i) { w.step(); }
 			auto after = start(x.p->loop_ref(), x.p->g->propose("P|y|after the re-found"));
 			x.run();
@@ -756,6 +757,14 @@ void records(std::uint64_t seed) {
 			check(at.index == base.position + 2 && at.term == base.term + sg::refound_term_shift + 1,
 				"it lands at P_b + 2, term T_b + 2^32 + 1: " + std::to_string(at.index) + ", term " + std::to_string(at.term));
 			check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "the records past the write are a replay");
+			w.shut(x, false);
+			w.boot(x);
+			if (!check(opened(w, x), "the target reopens: " + error_of(x.p->opening))) { return; }
+			check(x.p->g->id() == target.id && x.p->g->identity() == target.identity, "the restart serves the target");
+			check(x.p->g->recovered().position == base.position, "the restart recovers the founded base");
+			for (int i = 0; i < 400000 && x.p->g->applied() < at.index; ++i) { w.step(); }
+			check(x.p->g->applied() >= at.index, "after a restart, the write is applied: " + std::to_string(x.p->g->applied()) + " of " + std::to_string(at.index));
+			check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "after a restart, the records are a replay through " + std::to_string(x.p->g->applied()));
 			if (equal_ids) {  // learners in the world's group: they install from the founded base
 				auto boots = w.opens;
 				w.opens = [boots, target](node& y) {
