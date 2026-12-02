@@ -2,9 +2,9 @@
 // lone voters on one loop and one chore (inline schedulers, one thread), each with one PosixIO
 // directory holding its strata index and its file set under the set's prefix, one journal host for
 // all. Phases: bare indexes (the index's own cost, as the group's holds it: one document, created
-// deferred, not committed); the host warmed to the run's peak (as many groups as its live rows and
-// groups, opened, written, closed and destroyed, what it keeps printed per warmed group), then a
-// sentinel row opened, kept to the end; bare consensus rows (Driver open, create, one write applied:
+// deferred, not committed); the host warmed by cycles of the run's peak of groups opened, written,
+// closed and destroyed until one adds no bytes (at most 8; a pool settles, a leak grows), the cycles and
+// what the host keeps printed; bare consensus rows (Driver open, create, one write applied:
 // consensus's and the journal's cost); COUNT groups open and idle after one write; the clock
 // advanced an idle minute; closes; the closed groups destroyed, then the open ones fenced and
 // destroyed; the bare rows checkpointed and closed (consensus's and the journal's part of a closed
@@ -434,65 +434,61 @@ int main(int argc, char** argv) {
 	settle();
 	const std::size_t wave = std::getenv("GROUP_FOOTPRINT_WAVE") ? std::stoull(std::getenv("GROUP_FOOTPRINT_WAVE")) : 1;
 
-	// The host warmed to the run's peak first, as the schedulers are: the journal's turn-log pools
-	// (spare map nodes, TurnLog::Nodes, never shrunk; reclaimed segment files, TurnLog::reclaim) and
-	// the loop's and Driver's tables keep their high-water capacity. Groups, which hold at least a
-	// bare row's live records and turn-log writes, as many as the run's live rows and groups,
-	// rounded to a power of two (the tables grow at powers of two; journal's sweep floor is 64):
-	// opened with one write, closed with their indexes and destroyed.
-	std::size_t peak = 64;
-	while (peak < std::min<std::size_t>(count, sampled) + count) { peak *= 2; }
+	// The host warmed first, as the schedulers are: the journal's turn-log pools (TurnLog::Nodes,
+	// TurnLog::reclaim), its view table and the loop's and Driver's tables keep capacity once grown.
+	// A cycle opens the same groups over the same directories, as many as the run's live rows and
+	// groups (its peak), writes, closes them with their indexes and destroys them; cycles run until
+	// one adds no bytes. A pool settles; a leak grows, so 8 cycles without settling fail.
+	constexpr int warm_cycles = 8;
+	const std::size_t peak = std::min<std::size_t>(count, sampled) + count;
 	std::int64_t warm_heap = 0;
-	// The journal host's view table keeps a closed group's range until it doubles since its last
-	// sweep (journal Host::group_io): with `peak` live at once its threshold is `peak`, so the
-	// sentinel row's open sweeps every warming group's, and no window below holds another's.
-	std::unique_ptr<row> sentinel;
+	int cycles = 0;
 	{
 		const meter before_warm;
-		std::vector<group_test::borrowed<group_type>> warm(peak);
-		for (std::size_t first = 0; first < peak; first += wave) {
-			const std::size_t last = std::min(peak, first + wave);
-			std::size_t opened = 0, written = 0;
-			for (std::size_t i = first; i < last; ++i) {
-				warm[i].emplace(*lp, config(cs::GroupId(2'000'000'000 + i), storage), directory(root / "warm" / std::to_string(i)), storage, {'w', 'a', 'r', 'm'}, app, chore_ref);
-				task::spawn(loop_ref, warm[i]->open(), [&](std::exception_ptr e) {
-					check(!e, "a warming group's open: " + why(e));
-					++opened;
-				});
+		std::vector<std::int64_t> growth;
+		for (bool settled = false; !settled && cycles < warm_cycles; ++cycles) {
+			const auto at = meter().heap;
+			std::vector<group_test::borrowed<group_type>> warm(peak);
+			for (std::size_t first = 0; first < peak; first += wave) {
+				const std::size_t last = std::min(peak, first + wave);
+				std::size_t opened = 0, written = 0;
+				for (std::size_t i = first; i < last; ++i) {
+					warm[i].emplace(*lp, config(cs::GroupId(2'000'000'000 + i), storage), directory(root / "warm" / std::to_string(i)), storage, {'w', 'a', 'r', 'm'}, app, chore_ref);
+					task::spawn(loop_ref, warm[i]->open(), [&](std::exception_ptr e) {
+						check(!e, "a warming group's open: " + why(e));
+						++opened;
+					});
+				}
+				wait([&] { return opened == last - first; }, "warming open");
+				for (std::size_t i = first; i < last; ++i) {
+					task::spawn(loop_ref, warm[i]->propose("P|a|alpha"), [&](std::exception_ptr e, std::optional<sg::answer>) {
+						check(!e, "a warming group's write: " + why(e));
+						++written;
+					});
+				}
+				wait([&] { return written == last - first; }, "warming write");
 			}
-			wait([&] { return opened == last - first; }, "warming open");
-			for (std::size_t i = first; i < last; ++i) {
-				task::spawn(loop_ref, warm[i]->propose("P|a|alpha"), [&](std::exception_ptr e, std::optional<sg::answer>) {
-					check(!e, "a warming group's write: " + why(e));
-					++written;
+			for (auto& g : warm) {
+				bool closed = false;
+				task::spawn(loop_ref, g->close(), [&](std::exception_ptr e) {
+					check(!e, "a warming group's close: " + why(e));
+					closed = true;
 				});
+				wait([&] { return closed; }, "warming close");
+				g.close_index();
+				g.reset();
 			}
-			wait([&] { return written == last - first; }, "warming write");
+			decltype(warm)().swap(warm);
+			settle();
+			growth.push_back(meter().heap - at);
+			settled = growth.back() <= 0;
 		}
-		for (auto& g : warm) {
-			bool closed = false;
-			task::spawn(loop_ref, g->close(), [&](std::exception_ptr e) {
-				check(!e, "a warming group's close: " + why(e));
-				closed = true;
-			});
-			wait([&] { return closed; }, "warming close");
-			g.close_index();
-			g.reset();
-		}
-		decltype(warm)().swap(warm);
-		settle();
 		fs::remove_all(root / "warm");
-		const auto id = cs::GroupId(2'000'000'000 + peak);
-		sentinel = std::make_unique<row>(*lp, id);
-		auto c = config(id, storage);
-		bool opened = false;
-		task::spawn(loop_ref, open_row(*lp, id, c.options, c.identity), [&](std::exception_ptr e) {
-			check(!e, "the sentinel row: " + why(e));
-			opened = true;
-		});
-		wait([&] { return opened && sentinel->applied >= 1; }, "the sentinel row");
-		settle();
 		warm_heap = meter().heap - before_warm.heap;
+		std::string grew;
+		for (const auto g : growth) { grew += " " + std::to_string(g); }
+		std::printf("host warm-up: %d cycles of %zu groups, growth per cycle (B):%s\n", cycles, peak, grew.c_str());
+		check(growth.back() <= 0, "the host settles within " + std::to_string(warm_cycles) + " warm-up cycles (a leak grows):" + grew);
 	}
 
 	// Bare consensus rows, as the groups' (their own ids), in the groups' waves: consensus's and the
@@ -675,16 +671,14 @@ int main(int argc, char** argv) {
 		check(ours_closed <= double(sizeof(group_type) + own_heap), "a closed group holds at most its object and own heap: " + std::to_string(ours_closed));
 		check(ours_gone <= 0, "a destroyed group leaves nothing of ours: " + std::to_string(ours_gone) + " B");
 		// The host's high-water capacity, kept past its rows: a closed row's part and the pools'.
-		const double retained = (double(warm_heap) - double(row_heap)) / double(peak);
-		std::printf("host warmed to %zu live groups: retains %.0f B per warmed group (the sentinel's open row apart) = closed row %.0f + the host's pools and tables %.0f\n", peak, retained,
-			row_closed, retained - row_closed);
+		const double retained = double(warm_heap) / double(peak);
+		std::printf("host warm-up: %d cycles, retains %.0f B per peak group (%zu live rows and groups)\n", cycles, retained, peak);
 	}
 
 	sizes(closes);
 	stop.request(task::cancel_reason::shutdown);
 	for (int i = 0; i < 1000 && !(turns_done && driver_done); ++i) { settle(); }
 	rows.clear();
-	sentinel.reset();
 	lp.reset();
 	host.reset();
 	fs::remove_all(root);
