@@ -7,7 +7,10 @@
 
 #include "strata/group/refound.hh"
 
+#include "consensus/transport/hello.h"
+
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -706,6 +709,202 @@ void old_open(std::uint64_t seed) {
 	}
 }
 
+// C3, the records identical: oracle's digest (every document, every set file's bytes, the state)
+// at the old group's close, after the target's open, after a restart, and, ids equal, on two
+// learners installed from the founded base; a write in flight at each ack level. A write after
+// the re-found lands at P_b + 2 (the NoOp at P_b + 1), term T_b + 2^32 + 1.
+void records(std::uint64_t seed) {
+	for (const bool equal_ids : {false, true}) {
+		for (const auto level : {sg::ack::none, sg::ack::quorum}) {
+			context = std::string("records, ") + (equal_ids ? "equal ids" : "distinct ids") + (level == sg::ack::none ? ", none" : ", quorum") + " in flight, seed " + std::to_string(seed);
+			world w(1, seed);
+			std::mt19937_64 gen(seed);
+			if (!prepared(w, gen, 12)) { return; }
+			auto& x = *w.nodes.at(1);
+			const auto target = fresh(equal_ids ? gid : 9);
+			carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+			auto inflight = start(x.p->loop_ref(), x.p->g->propose("P|w|in flight", level));
+			x.run();
+			auto s = refound_at(w, x, *x.p->g, target);
+			if (s->done && refused_error(s->error)) {  // the write landed past the close's checkpoint (D2)
+				x.p->g.reset();
+				w.attach(x);
+				if (!check(opened(w, x) && w.settle(false), "the old group reopens after the refusal")) { return; }
+				carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+				s = refound_at(w, x, *x.p->g, target);
+			}
+			if (!check(s->done && !s->error, "the re-found completes: " + error_of(s))) { return; }
+			const sg::bundle base = x.p->g->recovered();
+			const digest before = of(*x.p->g, x.app);
+			check(before == replay(x.log, base.position), "the closed group's records are a replay through P_b");
+			if (inflight->done && !inflight->error) { check(inflight->value->placement.index <= base.position, "the write in flight is under the bundle"); }
+			x.p->g.reset();
+			w.attach(x);
+			if (!check(opened(w, x), "the target opens: " + error_of(x.p->opening))) { return; }
+			check(of(*x.p->g, x.app) == before, "the target's records equal the old group's at its close");
+			w.shut(x, false);
+			w.boot(x);
+			if (!check(opened(w, x), "the target reopens: " + error_of(x.p->opening))) { return; }
+			check(x.p->g->id() == target.id && x.p->g->identity() == target.identity, "the restart serves the target");
+			check(x.p->g->recovered().position == base.position && of(*x.p->g, x.app) == before, "after a restart, the records equal the old group's at its close");
+			for (int i = 0; i < 400000 && !x.p->lp->driver().state(target.id)->leader; ++i) { w.step(); }
+			auto after = start(x.p->loop_ref(), x.p->g->propose("P|y|after the re-found"));
+			x.run();
+			for (int i = 0; i < 400000 && !after->done; ++i) { w.step(); }
+			if (!check(after->done && !after->error, "a write after the re-found: " + error_of(after))) { return; }
+			const auto at = after->value->placement;
+			check(at.index == base.position + 2 && at.term == base.term + sg::refound_term_shift + 1,
+				"it lands at P_b + 2, term T_b + 2^32 + 1: " + std::to_string(at.index) + ", term " + std::to_string(at.term));
+			check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "the records past the write are a replay");
+			if (equal_ids) {  // learners in the world's group: they install from the founded base
+				auto boots = w.opens;
+				w.opens = [boots, target](node& y) {
+					if (!y.joiner) { return boots(y); }
+					auto c = target_config(target);
+					c.options.configuration.local = y.id;
+					c.options.configuration.voters.clear();
+					c.identity = j::Identity{'L', char('0' + y.id)};
+					y.p->g.emplace(*y.p->lp, std::move(c), y.index_io(), y.storage, group_uuid, y.app, task::scheduler_ref::of(y.p->chore_s));
+					y.p->opening = start(y.p->loop_ref(), y.p->g->open());
+					return true;
+				};
+				for (const cs::NodeId id : {2, 3}) {
+					auto& y = w.add_joiner(id);
+					if (!change(w, 1, [&](cs::Membership& m) {
+						m.members.push_back({y.id, y.id, cs::MemberRole::Learner});
+						m.next_incarnation = y.id + 1;
+					}, 1)) { return; }
+				}
+				if (!check(w.settle(), "the learners install and catch up")) { return; }
+				const auto leader = of(*x.p->g, x.app);
+				for (const cs::NodeId id : {2, 3}) {
+					auto& y = *w.nodes.at(id);
+					check(y.p->g->installs() > 0 || y.installs > 0, "learner " + std::to_string(id) + " installs from the founded base");
+					check(of(*y.p->g, y.app) == leader, "learner " + std::to_string(id) + "'s records equal the leader's");
+				}
+			}
+			std::printf("refound: %s: base (%llu, term %llu), the write after at (%llu, term %llu)\n", context.c_str(), ull(base.position), ull(base.term), ull(at.index), ull(at.term));
+			++cases;
+		}
+	}
+}
+
+// C2 (a), (b): an old copy never votes. Ids equal (the copy's group answers at the target's id),
+// a byte copy of node 1's disks taken before the re-found. (a) The copy's journal under the
+// target's configuration is refused at recovery. (b) The copy runs as its old solo group at node
+// 1's address beside the new group, grown to three voters; each frame crosses a hello of both
+// ends' identities (hello.h), and over 20 elections none between the copy and the new group
+// passes. Mutant `identity-kept` (R's identity check gone, the target given the old identities):
+// (b) dies.
+void old_copy(std::uint64_t seed) {
+	context = "an old copy, seed " + std::to_string(seed);
+	world w(1, seed);
+	std::mt19937_64 gen(seed);
+	if (!prepared(w, gen, 12)) { return; }
+	auto& x = *w.nodes.at(1);
+	auto target = fresh(gid);
+	w.shut(x, false);
+	auto copy = std::make_unique<node>();
+	copy->id = 101;
+	copy->speaks_as = 1;
+	copy->app.seen = &copy->log;
+	for (auto [to, from] : {std::pair{&copy->host_disk, &x.host_disk}, std::pair{&copy->dir_disk, &x.dir_disk}}) {
+		std::destroy_at(to);
+		std::construct_at(to, from->snapshot());
+	}
+	w.boot(x);
+	if (!check(opened(w, x) && w.settle(false), "node 1 reopens after the copy")) { return; }
+	carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+	if (!carried(w, x, target)) { return; }
+	written(w, x, *x.p->g, "P|n|new group's");
+
+	// (a) The copy's journal opened under the target's configuration.
+	auto boots = w.opens;
+	bool old_group = false;
+	w.opens = [&, boots, target](node& y) {
+		if (y.speaks_as) {
+			auto c = old_group ? config(1, 1, y.storage) : target_config(target);
+			y.p->g.emplace(*y.p->lp, std::move(c), y.index_io(), y.storage, group_uuid, y.app, task::scheduler_ref::of(y.p->chore_s));
+			y.p->opening = start(y.p->loop_ref(), y.p->g->open());
+			return true;
+		}
+		if (!y.joiner) { return boots(y); }
+		auto c = target_config(target);
+		c.options.configuration.local = y.id;
+		c.options.configuration.voters.clear();
+		c.identity = j::Identity{'L', char('0' + y.id)};
+		y.p->g.emplace(*y.p->lp, std::move(c), y.index_io(), y.storage, group_uuid, y.app, task::scheduler_ref::of(y.p->chore_s));
+		y.p->opening = start(y.p->loop_ref(), y.p->g->open());
+		return true;
+	};
+	auto& c = *copy;
+	w.nodes.emplace(c.id, std::move(copy));
+	w.boot(c);
+	for (int i = 0; i < 400000 && !c.p->opening->done; ++i) { w.step(); }
+	check(c.p->opening->done && c.p->opening->error, "(a) the copy's journal under the target's configuration is refused: " + error_of(c.p->opening));
+	if (c.p->opening->done && c.p->opening->error) { std::printf("refound: %s: (a) %s\n", context.c_str(), what(c.p->opening->error).c_str()); }
+	w.shut(c, false);
+
+	// (b) The copy as its old solo group at node 1's address; the new group grows to three voters.
+	std::uint64_t admitted = 0, refused = 0;
+	w.admits = [&](const envelope& e, node& to) {
+		auto& from = *w.nodes.at(e.sender ? e.sender : e.from);
+		if (!from.p || !from.p->g || !to.p->g) { return false; }
+		const auto hello = [](node& n, cs::NodeId as) {
+			cs::transport::Hello h;
+			h.cluster = n.p->g->configuration().cluster;
+			h.group = n.p->g->configuration().configuration;
+			h.epoch = cs::Identity{'E'};
+			h.connection = cs::Identity{'C', char('0' + n.id % 64)};
+			h.node = as;
+			return h;
+		};
+		try {
+			cs::transport::validate_hello(hello(from, e.from), hello(to, e.to), e.from, cs::transport::Lane::Control);
+		} catch (const std::invalid_argument&) {
+			refused += (from.speaks_as || to.speaks_as);
+			return false;
+		}
+		admitted += (from.speaks_as || to.speaks_as);
+		return true;
+	};
+	old_group = true;
+	w.boot(c);
+	for (int i = 0; i < 400000 && !c.p->opening->done; ++i) { w.step(); }
+	if (!check(c.open(), "(b) the copy opens as its old group: " + error_of(c.p->opening))) { return; }
+	for (const cs::NodeId id : {2, 3}) {
+		auto& y = w.add_joiner(id);
+		if (!change(w, 1, [&](cs::Membership& m) {
+			m.members.push_back({y.id, y.id, cs::MemberRole::Learner});
+			m.next_incarnation = y.id + 1;
+		}, 1)) { return; }
+		if (!check(w.settle(), "learner " + std::to_string(id) + " catches up")) { return; }
+		if (!change(w, 1, [&](cs::Membership& m) {
+			for (auto& member : m.members) {
+				if (member.node == y.id) { member.role = cs::MemberRole::Voter; }
+			}
+		}, 1)) { return; }
+		if (!check(w.settle(), "voter " + std::to_string(id) + " settles")) { return; }
+	}
+	const auto voters = w.leader()->p->lp->driver().state(gid)->membership;
+	check(std::count_if(voters.members.begin(), voters.members.end(), [](const cs::Member& m) { return m.role == cs::MemberRole::Voter; }) == 3, "the new group has three voters");
+	std::uint64_t elections = 0;
+	for (int k = 0; k < 20; ++k) {
+		const auto before = failures;
+		depose(w);
+		if (failures != before) { break; }
+		++elections;
+	}
+	check(elections == 20, "20 elections: " + std::to_string(elections));
+	check(refused > 0, "the copy and the new group meet: " + std::to_string(refused) + " frames refused");
+	check(admitted == 0, "no frame between the copy and the new group passes the hello: " + std::to_string(admitted));
+	w.admits = nullptr;
+	w.retire(101);
+	same_digests(w);
+	std::printf("refound: %s: (b) %llu elections, %llu frames between the copy and the new group refused, %llu admitted\n", context.c_str(), ull(elections), ull(refused), ull(admitted));
+	++cases;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -735,6 +934,8 @@ int main(int argc, char** argv) {
 		if (wants("chained")) { chained(seed); }
 		if (wants("open-rules")) { open_rules(seed); }
 		if (wants("old-open")) { old_open(seed); }
+		if (wants("records")) { records(seed); }
+		if (wants("old-copy")) { old_copy(seed); }
 	}
 	std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 	return failures || !cases ? 1 : 0;

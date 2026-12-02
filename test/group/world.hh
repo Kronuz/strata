@@ -114,6 +114,7 @@ struct envelope {
 	cs::NodeId from, to;
 	cs::Message message;
 	std::optional<std::string> frame;  // a transfer frame (RFTXFR01) instead of a message
+	cs::NodeId sender = 0;             // the world's node that sent it: `from` unless it speaks as another
 };
 // A fetch on the fetch lane, answered from the source's serve when both are up and connected.
 struct fetch_request {
@@ -128,6 +129,7 @@ struct node {
 	cs::NodeId id = 0;
 	bool joiner = false;  // created with no voters: a learner once added
 	bool witness = false;  // a witness member: the log and no application state
+	cs::NodeId speaks_as = 0;  // an outsider at that node's address (an old copy): outside settle and leader()
 	std::uint64_t installs = 0;  // activated by its processes that stopped
 	std::uint64_t witness_ranges = 0, witness_images = 0;  // a witness's Sink answered, by its processes that stopped
 	fl::filesystem host_disk, dir_disk;  // dir_disk: the group's, strata's names and the file set's under its prefix
@@ -196,6 +198,8 @@ struct world {
 	std::optional<cs::Membership> founding;  // with witnesses: the founders' roles
 	// A test's own open at boot and after a close (a re-found's target): true when it opened one.
 	std::function<bool(node&)> opens;
+	// A hello between the sender's node and the receiving one: false drops the frame.
+	std::function<bool(const envelope&, node&)> admits;
 
 	// `witnesses`: founders that are witnesses (rf = 2 + witness, D9), the rest data voters.
 	world(unsigned n, std::uint64_t s, bool handing_off = false, const std::set<cs::NodeId>& witnesses = {}, bool one_disk = false) : voters(n), seed(s), rng(s), hand_off(handing_off) {
@@ -249,9 +253,9 @@ struct world {
 		p->loop_s.advance(now * ms);
 		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : ""), j::Identity{'N', char('0' + x.id)}, j::HostOptions{1, turn_options});
 		p->lp = std::make_unique<sg::loop>(p->loop_ref(), j::completion_ref::of(p->inline_io), *p->host, 0, seed * 31 + x.id);
-		const auto from = x.id;
-		p->lp->send = [this, from](cs::GroupId, cs::Send s) { net.push_back({from, s.peer, std::move(s.message), std::nullopt}); };
-		p->lp->send_transfer = [this, from](cs::GroupId, cs::SendTransfer t) { net.push_back({from, t.peer, cs::Message{}, std::move(t.frame)}); };
+		const auto from = x.speaks_as ? x.speaks_as : x.id, sender = x.id;
+		p->lp->send = [this, from, sender](cs::GroupId, cs::Send s) { net.push_back({from, s.peer, std::move(s.message), std::nullopt, sender}); };
+		p->lp->send_transfer = [this, from, sender](cs::GroupId, cs::SendTransfer t) { net.push_back({from, t.peer, cs::Message{}, std::move(t.frame), sender}); };
 		p->lp->fetch = [this, from](cs::GroupId, cs::NodeId peer, std::string name, sg::fetch_done done) { fetches.push_back({from, peer, std::move(name), std::move(done)}); };
 		if (hand_off) {
 			p->lp->applied_past = [this, from](cs::GroupId, cs::Index index) -> std::optional<cs::NodeId> {
@@ -284,16 +288,19 @@ struct world {
 		}
 		x.run();
 	}
+	// To the node at `to`'s address and any outsider speaking as it.
 	void deliver(envelope e) {
-		auto it = nodes.find(e.to);
-		if (it == nodes.end() || !it->second->up() || isolated.count(e.from) || isolated.count(e.to)) { return; }
-		auto& to = *it->second;
-		if (e.frame) {
-			to.p->lp->driver().transfer(gid, e.from, std::move(*e.frame));
-		} else {
-			to.p->lp->driver().receive(gid, cs::Receive{e.from, std::move(e.message)});
+		if (isolated.count(e.from) || isolated.count(e.to)) { return; }
+		for (auto& [id, y] : nodes) {
+			auto& to = *y;
+			if (!to.up() || id == e.sender || (to.speaks_as ? to.speaks_as : id) != e.to || (admits && !admits(e, to))) { continue; }
+			if (e.frame) {
+				to.p->lp->driver().transfer(gid, e.from, *e.frame);
+			} else {
+				to.p->lp->driver().receive(gid, cs::Receive{e.from, e.message});
+			}
+			to.run();
 		}
-		to.run();
 	}
 	// The source answers from its pins; one down, cut off or not open fails the fetch as a lost
 	// connection would.
@@ -370,7 +377,7 @@ struct world {
 
 	node* leader() {
 		for (auto& [id, x] : nodes) {
-			if (!x->open()) { continue; }
+			if (!x->open() || x->speaks_as) { continue; }
 			auto s = x->p->lp->driver().state(gid);
 			if (s && s->role == cs::Role::Leader) { return x.get(); }
 		}
@@ -484,13 +491,14 @@ struct world {
 			cs::Index committed = 0;
 			bool same = true;
 			for (auto& [id, x] : nodes) {
+				if (x->speaks_as) { continue; }
 				if (!x->open()) {
 					same = false;
 					continue;
 				}
 				if (auto s = x->p->lp->driver().state(gid)) { committed = std::max(committed, s->committed); }
 			}
-			for (auto& [id, x] : nodes) { same = same && x->applied() == committed && !x->stalled(); }
+			for (auto& [id, x] : nodes) { same = same && (x->speaks_as || (x->applied() == committed && !x->stalled())); }
 			calm = same && leader() ? calm + 1 : 0;
 			if (calm >= 30) { return true; }
 		}

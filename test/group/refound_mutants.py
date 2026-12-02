@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutants for strata::group's re-found (docs/design/refound.md, C1 and C4).
+"""Mutants for strata::group's re-found (docs/design/refound.md, C1 to C4).
 
 Each mutant removes one check, flush or order; refound_test's case beside it must fail with it. Usage:
   test/group/refound_mutants.py BUILD_DIR NAME     the named case's status with the mutant
@@ -50,6 +50,22 @@ MUTANTS = {
     "id-only": ("chained", [(REFOUND,
         " && entry && entry->incarnation == m.old_incarnation) { co_await",
         " && entry) { co_await")]),
+    # C3: the found stores no artifact; the target opens from the marker, a restart from nothing.
+    "found-empty": ("records", [(GROUP,
+        "source{b.marker->bundle, 0, base.position, base.term, 0}",
+        "source{std::string(), 0, base.position, base.term, 0}")]),
+    # C3: the close-at-bundle check goes: a close that left a `none` write past it is marked.
+    "marker-on-released": ("released", [(REFOUND,
+        "\tif (l.host().status(old.id()) != jn::GroupStatus::closed || !entry || !old.closed_record() || old.strata().applied().index != b.position ||\n\t\told.strata().applied_term() != b.term) {\n",
+        "\tif (!entry) {\n")]),
+    # C2 (b): R's identity check gone and the target given the old identities: the old copy's
+    # hello matches the new group's.
+    "identity-kept": ("old-copy", [(REFOUND,
+        '\tif (theirs.configuration == mine.configuration) { return "the target\'s configuration identity is the old group\'s"; }\n',
+        ""), ("test/group/refound_test.cc",
+        "\tauto target = fresh(gid);\n\tw.shut(x, false);\n",
+        "\tauto target = fresh(gid);\n\ttarget.options.configuration.cluster = x.p->g->configuration().cluster;\n"
+        "\ttarget.options.configuration.configuration = x.p->g->configuration().configuration;\n\tw.shut(x, false);\n")]),
     # The old group's membership goes unchecked: a group of two voters closes and is marked.
     "voters-unchecked": ("two-voters", [(REFOUND,
         '\tif (!lone) { return "the group is not a lone voter of this node"; }\n',
