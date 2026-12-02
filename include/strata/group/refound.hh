@@ -79,6 +79,7 @@ task::task<cs::LogBoundary> refound(group<App>& old, refound_target target) {
 	if (task::current() != l.scheduler()) { co_await task::schedule_on{l.scheduler()}; }
 	if (auto why = refound_detail::refusal(old, target)) { throw refound_refused("strata::group: re-found of group " + std::to_string(old.id()) + " refused: " + *why); }
 	auto& directory = old.files().io();  // the host's: the close's teardown lets go of it
+	old.flush_journal_before_commits();
 	co_await old.close();
 	co_await task::schedule_on{l.scheduler()};
 	// Closed into the host's table at the bundle (D2): a `none` write durable past the close's
