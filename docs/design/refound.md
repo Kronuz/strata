@@ -121,7 +121,16 @@ Xapiand's carry (M3), per shard, after the root commits the reservation: `refoun
 target's open. At each start, per shard directory: `refound_pending`; with a target,
 `refound_finish` and the target's open, never the old group's.
 
-`consensus:create-from-capture` (consensus provides; strata consumes): the ask under Blocked on.
+`consensus:create-from-capture` (consensus provides; strata consumes), an ask for Detent's lead:
+
+```cpp
+// Founds the group as create does, its log's base at the capture's (through, term): hard state
+// {term, no vote, commit = through}, applied = through, the capture's bytes the base checkpoint's
+// application artifact. A crash leaves the host without the group or with it whole. Recover then
+// restores the base as from any checkpoint; Start campaigns at term + 1.
+template <capture Capture>
+task::task<void> create_from_capture(GroupId, journal::Identity, Capture source, task::cancel_token = {});
+```
 
 ## Alternatives
 
