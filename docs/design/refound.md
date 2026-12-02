@@ -35,8 +35,8 @@ T_b + 2^32 only after 2^32 elections, over a century at one a second; 64-bit ter
 `rf` in the index directory (beside install's `ip` and repair's `rd`) holds a magic and version
 (`STRF`, 1), the old id and its host-table incarnation, the target's id, cluster and configuration
 identities, local node and journal identity, the close checkpoint's bundle bytes, and a CRC32C.
-It is written as repair's marker is (repair.hh:62-76): `rf.tmp`, synced, renamed, the directory
-synced; an unknown version is refused, naming it.
+It is written as repair's marker is (repair.hh:62-76): `rf.tmp`, synced, renamed, then the
+directory synced with the index device's flush (D3); an unknown version is refused, naming it.
 
 It is written only when the old group closed into the host's table at the bundle: status
 `closed`, its checkpoint at (P_b, T_b), its closed record present, strata applied at P_b. A close
@@ -77,8 +77,8 @@ process dies in that state.
 | State | On disk | Leaves by | Restart finds |
 |---|---|---|---|
 | Serving old | old group stored; no marker | `refound(old, target)` passing R → Closing; refused by R: stays, nothing written | the old group; opens as today |
-| Closing | proposals refused; journal flush; checkpoints until one covers the commit index; the row closed | closed at the bundle (D2) → Marking. A checkpoint error, fence or ENOSPC: `refound` throws it; not at the bundle: `refound_refused`. Either way nothing is written and Xapiand reopens the old group | no marker: the old group, closed or released; it opens and replays; `refound` again |
-| Marking | `rf.tmp` | renamed, directory flushed → Marked | as Closing; the open sweeps `rf.tmp` |
+| Closing | proposals refused; checkpoints until one covers the commit index, the journal's device flushed just before that last checkpoint's strata commit (D3); the row closed | closed at the bundle (D2) → Marking. A checkpoint error, fence or ENOSPC: `refound` throws it; not at the bundle: `refound_refused`. Either way nothing is written and Xapiand reopens the old group | no marker: the old group, closed or released; it opens and replays; `refound` again |
+| Marking | `rf.tmp` | renamed, then the index's device flushed (D3) → Marked | as Closing; the open sweeps `rf.tmp` |
 | Marked | marker; old group closed, or released if a cut lost its close record | `Driver::leave` of the old id while the host holds the marker's incarnation there → Left | marker: `refound_finish` deletes it, then the target opens |
 | Left | marker; no group at the old incarnation | the target's open (rule 3) → Founded | marker: the target's open founds |
 | Founded | marker; the new group, durable on return | journal flush; the gate holds H = base → Opening | marker, the new group whole: the open recovers it |
@@ -185,9 +185,11 @@ Group tests in `test/group/`, each run as a job; each mutant fails only its case
 
 - C1, a crash at every step: kill and power cut (faultfs, full and plain modes, the world's
   `host_disk` and `dir_disk` and one disk) at each write from the first journal flush to the
-  unlink; ids distinct, equal, and two shards trading ids across a carry. Each restart ends
+  unlink; ids distinct, equal, and chained (shard C takes A's freed id; D4 refuses a swap); writes in
+  flight at both ack levels. Each restart ends
   Serving new with C3's digest, the old incarnation absent, the base (P_b, T_b); or, before the
-  marker, Serving old, and a second `refound` completes. Mutants: `close-unbarriered`,
+  marker, Serving old, and a second `refound` completes. Mutants: `close-unbarriered`, `close-flush-early` (the journal flush before the checkpoint
+  loop: a write placed during the loop is past it),
   `unlink-unbarriered` (each journal flush dropped), `marker-unsynced` (the marker without its
   device flush), `marker-after-delete`, `unlink-before-found` (the found answered before it is
   durable), `id-only` (`refound_finish` deletes by id: A's finish deletes C's new group at A's
@@ -205,8 +207,8 @@ Group tests in `test/group/`, each run as a job; each mutant fails only its case
   Mutants `found-empty` (the found without the artifact), `marker-on-released` (the marker over a
   close that left a `none` write past the bundle).
 - C4, refusals change nothing: two voters, a learner, damaged, a stage, a marker naming another
-  target, the old identity, the target id held by another group, two shards trading ids in one
-  host (both refused), the open with other identities than the marker's (rule 2), rule 3's
+  target, the old identity, the target id held by another group, two shards swapping ids (both
+  refused, D4), the open with other identities than the marker's (rule 2), rule 3's
   H off the bundle. The index, the set and the journal's recovered state byte-equal. Mutants
   `voters-unchecked`, `target-unchecked`.
 - C5, the asks' own (Detent's quests): `create_from_capture` cut at each write leaves the host
@@ -218,9 +220,9 @@ Group tests in `test/group/`, each run as a job; each mutant fails only its case
 
 Model: the quest's `refound_model.py` (the review's switch model, extended; its job is in the
 quest's journal) passes the design in plain and
-full modes on one and two devices, and kills `close-unbarriered`, `unlink-unbarriered`,
+full modes on one and two devices, and kills `close-unbarriered`, `close-flush-early`, `unlink-unbarriered`,
 `marker-unsynced`, `marker-after-delete`, `unlink-before-found`, `marker-on-released`,
-`target-unchecked` and `id-only`.
+`target-unchecked` and `id-only`. Its ids part models kills only, not power cuts.
 
 ## Open questions
 
