@@ -2,7 +2,8 @@
 // lone voters on one loop and one chore (inline schedulers, one thread), each with one PosixIO
 // directory holding its strata index and its file set under the set's prefix, one journal host for
 // all. Phases: bare indexes (the index's own cost, as the group's holds it: one document, created
-// deferred, not committed); bare consensus rows (Driver open, create, one write applied:
+// deferred, not committed); the host warmed to the run's peak of live rows and groups (rows opened,
+// written, closed and destroyed, what it keeps printed per peak group); bare consensus rows (Driver open, create, one write applied:
 // consensus's and the journal's cost); COUNT groups open and idle after one write; the clock
 // advanced an idle minute; closes; the closed groups destroyed, then the open ones fenced and
 // destroyed; the bare rows checkpointed and closed (consensus's and the journal's part of a closed
@@ -247,9 +248,6 @@ group_type::config config(cs::GroupId id, strata::byte_budget& storage) {
 constexpr std::int64_t own_heap = 1024;
 // Bare indexes and rows measured: their cost per unit is the same at any count.
 constexpr std::size_t sampled = 256;
-// What a destroyed group may leave of ours, per group: the loop's bucket array, grown for every
-// group and not shrunk. A member entry kept (32 B) exceeds it.
-constexpr std::int64_t gone_slack = 16;
 
 // A consensus row alone, as the group's: it reports each committed range applied.
 struct row final : sg::member {
@@ -432,10 +430,47 @@ int main(int argc, char** argv) {
 	task::spawn(loop_ref, host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done = true; });
 	task::spawn(loop_ref, lp->run(stop.token()), [&](std::exception_ptr) { driver_done = true; });
 	settle();
+	const std::size_t wave = std::getenv("GROUP_FOOTPRINT_WAVE") ? std::stoull(std::getenv("GROUP_FOOTPRINT_WAVE")) : 1;
+
+	// The host warmed to the run's peak of live rows and groups first, as the schedulers are: the
+	// journal's turn-log pools and the loop's and Driver's tables keep their high-water capacity.
+	// Rows opened, written, closed and destroyed; what stays is printed per peak group below.
+	const std::size_t peak = std::min<std::size_t>(count, sampled) + count;
+	std::int64_t warm_heap = 0;
+	{
+		const meter before_warm;
+		std::vector<std::unique_ptr<row>> warm;
+		warm.reserve(peak);
+		for (std::size_t first = 0; first < peak; first += wave) {
+			const std::size_t last = std::min(peak, first + wave);
+			std::size_t written = 0;
+			for (std::size_t i = first; i < last; ++i) {
+				const auto id = cs::GroupId(2'000'000'000 + i);
+				warm.push_back(std::make_unique<row>(*lp, id));
+				auto c = config(id, storage);
+				task::spawn(loop_ref, open_row(*lp, id, c.options, c.identity), [&](std::exception_ptr e) {
+					check(!e, "a warming row: " + why(e));
+					++written;
+				});
+			}
+			wait([&] { return written == last - first && std::all_of(warm.begin() + std::ptrdiff_t(first), warm.end(), [](const auto& r) { return r->applied >= 1; }); }, "warming rows");
+		}
+		for (auto& r : warm) {
+			bool done = false;
+			task::spawn(loop_ref, close_row(*lp, *r), [&](std::exception_ptr e) {
+				check(!e, "a warming row's close: " + why(e));
+				done = true;
+			});
+			wait([&] { return done; }, "warming row close");
+			r.reset();
+		}
+		decltype(warm)().swap(warm);
+		settle();
+		warm_heap = meter().heap - before_warm.heap;
+	}
 
 	// Bare consensus rows, as the groups' (their own ids), in the groups' waves: consensus's and the
 	// journal's cost per group, from at most `sampled`. They stay open, idle, to the end.
-	const std::size_t wave = std::getenv("GROUP_FOOTPRINT_WAVE") ? std::stoull(std::getenv("GROUP_FOOTPRINT_WAVE")) : 1;
 	std::int64_t row_heap = 0;
 	std::vector<std::unique_ptr<row>> rows;
 	{
@@ -612,7 +647,10 @@ int main(int argc, char** argv) {
 		std::printf("heap per closed group: %.0f B = consensus row and journal %.0f + index %lld + the group's own %.0f (the object, sizeof %zu); destroyed: %.0f B = consensus row and journal %.0f + index %lld + ours %.0f\n",
 			closed_heap, row_closed, (long long)index_closed_heap, ours_closed, sizeof(group_type), gone_heap, row_closed, (long long)index_closed_heap, ours_gone);
 		check(ours_closed <= double(sizeof(group_type) + own_heap), "a closed group holds at most its object and own heap: " + std::to_string(ours_closed));
-		check(ours_gone <= double(gone_slack), "a destroyed group leaves nothing of ours: " + std::to_string(ours_gone) + " B");
+		check(ours_gone <= 0, "a destroyed group leaves nothing of ours: " + std::to_string(ours_gone) + " B");
+		// The host's high-water capacity, kept past its rows: a closed row's part and the pools'.
+		const double retained = double(warm_heap) / double(peak);
+		std::printf("host warmed to %zu live groups: retains %.0f B per peak group = closed row %.0f + the host's pools and tables %.0f\n", peak, retained, row_closed, retained - row_closed);
 	}
 
 	sizes(closes);
