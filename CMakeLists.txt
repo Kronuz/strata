@@ -140,6 +140,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # A damaged segment found at open: eager_segments maps every segment there.
   add_test(NAME group_repair_eager COMMAND group_repair_test segment)
   set_tests_properties(group_repair_eager PROPERTIES TIMEOUT 300 ENVIRONMENT STRATA_EAGER_SEGMENTS=1)
+  # The re-found through its marker; R's refusals change nothing (docs/design/refound.md, C4).
+  add_executable(group_refound_test test/group/refound_test.cc)
+  target_link_libraries(group_refound_test PRIVATE strata::group)
+  add_test(NAME group_refound COMMAND group_refound_test)
+  set_tests_properties(group_refound PROPERTIES TIMEOUT 600)
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)

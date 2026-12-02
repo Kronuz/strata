@@ -219,7 +219,7 @@ public:
 	// file set shares under its prefix; the host closes both after the group's close. The chore
 	// runs apply, the capture, the checkpoint's syncs and commit, and recovery, one item at a time.
 	group(loop& l, config c, jn::IO& directory, index_type& index, App& app, task::scheduler_ref chore)
-		: loop_(&l), id_(c.id), log_bound_(cs::checkpoint_detail::maximum_size(c.options.limits)), replacement_pool_(c.options.admission.replacement_pool.logical_bytes),
+		: loop_(&l), id_(c.id), configuration_(c.options.configuration), identity_(c.identity), log_bound_(cs::checkpoint_detail::maximum_size(c.options.limits)), replacement_pool_(c.options.admission.replacement_pool.logical_bytes),
 		  handoff_after_(c.options.timing.election_max * 1'000'000), opening_(std::make_unique<config>(std::move(c))), files_(directory), app_(&app), chore_(chore), ix_(&index) {
 		handoff_.self = this;
 		handoff_.fire = &handoff_fired;
@@ -238,6 +238,10 @@ public:
 
 	cs::GroupId id() const noexcept { return id_; }
 	loop& owner() const noexcept { return *loop_; }
+	// The identities it opened with: the configuration's (cluster, configuration, local) and the
+	// journal group's.
+	const cs::FixedConfiguration& configuration() const noexcept { return configuration_; }
+	const jn::Identity& identity() const noexcept { return identity_; }
 
 	// Opens the group: joins the loop's table, then recovers it when the host's table holds it,
 	// else creates it. A bounded group (damage to its log) recovers too: the Store loses it and the
@@ -1886,6 +1890,8 @@ private:
 
 	loop* loop_;
 	cs::GroupId id_;
+	cs::FixedConfiguration configuration_;  // the open's: its identities and local member
+	jn::Identity identity_;
 	std::size_t log_bound_;            // the checkpoint's least reservation past its bundle
 	std::uint64_t replacement_pool_;   // the admission's pool that reservation comes from
 	std::uint64_t handoff_after_;      // one election timeout, ns: a stalled leader's hand-off
