@@ -196,7 +196,7 @@ int counted_writeback(int fd) {
 #endif
 std::unique_ptr<j::PosixIO> directory(const fs::path& p) {
 	fs::create_directories(p);
-	auto io = std::make_unique<j::PosixIO>(p, 0600, j::PosixIOOptions{true, true});
+	auto io = std::make_unique<j::PosixIO>(p, j::PosixIOOptions{j::FlushMode::full, true, true});
 #ifdef __APPLE__
 	io->replace_sync_calls(&counted_fsync, &counted_fcntl);
 #elif defined(__linux__)
