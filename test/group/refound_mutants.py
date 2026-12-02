@@ -23,19 +23,19 @@ TARGET = "group_refound_test"
 # name: (the case's arguments that kill it, [(file, old, new), ...])
 MUTANTS = {
     # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache.
-    "close-unbarriered": ("crash plain one kill equal", [(GROUP,
+    "close-unbarriered": ("crash plain one power equal", [(GROUP,
         "\t\tif (flush_journal_.load()) { loop_->host().flush_device(); }\n",
         "")]),
     # C1: the journal flushed before the close's checkpoints: a write placed during them is past it.
-    "close-flush-early": ("crash plain one kill equal", [(REFOUND,
+    "close-flush-early": ("crash plain one power equal", [(REFOUND,
         "\told.flush_journal_before_commits();\n",
         "\tl.host().flush_device();\n")]),
     # C1: the marker unlinked with the old group's delete and the found in the journal's cache.
-    "unlink-unbarriered": ("crash plain one kill equal", [(GROUP,
+    "unlink-unbarriered": ("crash plain one power equal", [(GROUP,
         "\t\t\t\t\t\t\tloop_->host().flush_device();\n",
         "")]),
     # C1: the marker written without its device flush, then the old group deleted.
-    "marker-unsynced": ("crash plain one kill equal", [(MARKER,
+    "marker-unsynced": ("crash plain one power equal", [(MARKER,
         "\tdir.sync_directory();\n\tdir.flush_device();\n",
         "\tdir.sync_directory();\n")]),
     # C1: the old group left before its marker is written.
