@@ -113,7 +113,7 @@ int build(const fs::path& root, std::uint64_t count, std::uint64_t docs, std::ui
 	fs::remove_all(tmpl);
 	fs::create_directories(tmpl);
 	{
-		kronuz::journal::PosixIO io(tmpl, 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(tmpl, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		auto o = base_options(nullptr, nullptr);
 		o.auto_merge = false;  // the fixture keeps its segments
 		kv_index ix = kv_index::create(io, o, std::array<char, 16>{'i', 'd', 'l', 'e'});
@@ -191,7 +191,7 @@ int open_many(const fs::path& root, std::uint64_t count, bool shared, bool query
 	for (std::uint64_t i = 0; i < count; ++i) {
 		const auto a = clk::now();
 		try {
-			slots[i].io = std::make_unique<kronuz::journal::PosixIO>(dir_of(root, i), 0600, kronuz::journal::PosixIOOptions{true, true});
+			slots[i].io = std::make_unique<kronuz::journal::PosixIO>(dir_of(root, i), kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 			slots[i].ix = std::make_unique<kv_index>(kv_index::open(*slots[i].io, base_options(&budget, shared ? &registry : nullptr)));
 			if (shared) { slots[i].rd = slots[i].ix->reader(); }
 			if (open_tier == tier::warm && !slots[i].ix->demote()) { ++refused; }
@@ -295,7 +295,7 @@ int open_sites(const fs::path& root, std::uint64_t count, bool shared) {
 	byte_budget budget(std::uint64_t(16) << 30);
 	reader_registry registry(64);
 	{  // one open first, so one-time statics are not charged
-		kronuz::journal::PosixIO io(dir_of(root, count), 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(dir_of(root, count), kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		kv_index ix = kv_index::open(io, base_options(&budget, shared ? &registry : nullptr));
 		if (shared) { (void)ix.reader(); }
 	}
@@ -304,7 +304,7 @@ int open_sites(const fs::path& root, std::uint64_t count, bool shared) {
 	const std::size_t b0 = live_bytes, c0 = live_count;
 	profile = true;
 	for (std::uint64_t i = 0; i < count; ++i) {
-		slots[i].io = std::make_unique<kronuz::journal::PosixIO>(dir_of(root, i), 0600, kronuz::journal::PosixIOOptions{true, true});
+		slots[i].io = std::make_unique<kronuz::journal::PosixIO>(dir_of(root, i), kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		slots[i].ix = std::make_unique<kv_index>(kv_index::open(*slots[i].io, base_options(&budget, shared ? &registry : nullptr)));
 		if (shared) { slots[i].rd = slots[i].ix->reader(); }
 	}
