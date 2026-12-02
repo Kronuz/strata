@@ -172,6 +172,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(group_checkpoint_latency_base BEFORE PRIVATE ${STRATA_GROUP_BENCH_BASE})
     target_link_libraries(group_checkpoint_latency_base PRIVATE strata::group)
   endif()
+  # The re-found's cost (docs/design/refound.md, C6): lone voters re-founded on real directories.
+  add_executable(refound_cost bench/refound/refound_cost.cc)
+  target_link_libraries(refound_cost PRIVATE strata::group)
   # What an idle open group holds, on real directories (A6); frames counted, the frame pool off
   # so a freed frame leaves the heap count (the pool's cache is per thread, not per group).
   add_executable(group_footprint_test test/group/footprint_test.cc)

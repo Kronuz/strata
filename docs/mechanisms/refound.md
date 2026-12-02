@@ -66,7 +66,11 @@ unlink (the delete and the found settle before the marker goes).
 - `crash [words]` (C1): a lone voter with a write in flight at `none` or `quorum`, re-founded to
   distinct or equal ids, its journal and index on two devices or one, in full or plain mode; the
   journal's and the index's mutations from the re-found's start to the marker's unlink are each
-  cut in turn, by a kill or a power cut. Each restart ends Serving new (the target's identities,
+  cut in turn, by a kill or a power cut. The history before the re-found is settled on both
+  devices first, so a cut tests the re-found's writes, not the ordinary checkpoint's. A write in
+  flight lands past the close's checkpoint, so the first re-found is refused (D2); the run then
+  reopens the old group and re-founds again, as the host does, inside the cut window, and the
+  uncut run must serve the target. Each restart ends Serving new (the target's identities,
   no marker, the old incarnation gone, the hard term past T_b + 2^32, the records a replay of what
   the node applied) or Serving old, where a second re-found completes.
 - `chained`: shard C re-founds to A's freed id; A's `refound_finish`, run after C's target
@@ -77,6 +81,9 @@ unlink (the delete and the found settle before the marker goes).
 `test/group/refound_mutants.py` names each mutant and the case that kills it:
 `close-unbarriered`, `close-flush-early`, `unlink-unbarriered`, `marker-unsynced`,
 `marker-after-delete`, `unlink-before-found`, `id-only`, `voters-unchecked`, `target-unchecked`.
+
+`bench/refound/refound_cost.cc` (C6) re-founds COUNT lone voters on real directories, one at a
+time or each phase at once, and prints wall time, file syncs and device flushes per phase.
 
 The model, `docs/design/refound/refound_model.py`, checks the crash order, the close and the ids
 over the design's steps in plain and full modes on one and two devices, and kills the same
