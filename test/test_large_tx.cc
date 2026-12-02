@@ -59,6 +59,7 @@ public:
 	std::optional<jr::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(path(n)); }
 	void order_files_and_directory(std::span<jr::File* const> files) override { io_.order_files_and_directory(files); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	std::unique_ptr<jr::DirectoryCursor> scan_directory() override {
 		std::vector<std::string> names;
 		for (auto c = io_.scan_directory(); auto n = c->next();) {

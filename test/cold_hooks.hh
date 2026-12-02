@@ -157,6 +157,7 @@ public:
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return in_->scan_directory(); }
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view n) override { return in_->entry_footprint(n); }
 	void sync_directory() override { in_->sync_directory(); }
+	void flush_device() override { in_->flush_device(); }
 
 private:
 	fl::io* in_;

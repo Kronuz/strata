@@ -222,6 +222,7 @@ public:
 	}
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view n) override { return in_->entry_footprint(n); }
 	void sync_directory() override { in_->sync_directory(); }
+	void flush_device() override { in_->flush_device(); }
 
 private:
 	probe_io(fl::io& in, kernel& k, kernel::fd_token t) : in_(&in), k_(&k), tok_(std::move(t)) {}

@@ -74,6 +74,7 @@ struct host_io : J::IO {
 	std::unique_ptr<J::DirectoryCursor> scan_directory() override { return in.scan_directory(); }
 	std::optional<J::EntryFootprint> entry_footprint(std::string_view n) override { return in.entry_footprint(n); }
 	void sync_directory() override { in.sync_directory(); }
+	void flush_device() override { in.flush_device(); }
 	void sync_files(std::span<J::File* const> f) override { in.sync_files(f); }
 };
 
