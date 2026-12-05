@@ -760,6 +760,8 @@ void stress_two(bool defer, int ops, int pinners) {
 		(unsigned long long)w.kern.refused.load(), (unsigned long long)over.load());
 	CHECK(over == 0 && w.kern.refused == 0);   // the caps hold and the kernel's limits never answer
 	if (c.failed.load() > 0) { std::printf("stress two catalogs %s: the first failed op: %s\n", defer ? "defer_io" : "plain", t.first_failure.c_str()); }
+	std::printf("PROBE two %s: failed %llu, merges %llu, first: %s\n", defer ? "defer_io" : "plain", (unsigned long long)c.failed.load(), (unsigned long long)t.merges.load(), t.first_failure.c_str());
+	CHECK(false);  // probe: always show this test's output
 	CHECK(sa.passes > 0 && sb.passes > 0 && t.merges > 0);
 	// The maps cap at its hard value whatever the run's timing: with the sweeps stopped nothing demotes, so
 	// request pins held on every key take maps until the budget refuses them. The kernel's peak is exact.
