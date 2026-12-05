@@ -485,21 +485,21 @@ struct process {
 	}
 
 	// Pins `key` from the test's thread, waiting for its open; a failed open is `failed`'s, if given.
+	// The pin waits as a request does, so its waiter gets the open's failure: a polling try_pin that
+	// wakes past the failed slot's backoff starts a second open.
 	cat_t::pin pin(strata::open_intent intent = strata::open_intent::open, const std::string& key = key_of(gid), std::exception_ptr* failed = nullptr) {
 		step("pin " + key);
-		for (;;) {
-			auto r = cat->try_pin(key, strata::pin_kind::request, true, intent);
-			if (r.status == cat_t::try_status::pinned) { return std::move(r.p); }
-			if (r.status == cat_t::try_status::failed) {
-				if (failed) {
-					*failed = r.error;
-					return {};
-				}
-				check(false, "the pin's open: " + what(r.error));
+		auto s = start(request_t.ref(), [](cat_t& c, std::string k, strata::open_intent i) -> task::task<cat_t::pin> { co_return co_await c.pin_request(k, true, i); }(*cat, key, intent));
+		while (!s->done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+		if (s->error) {
+			if (failed) {
+				*failed = s->error;
 				return {};
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			check(false, "the pin's open: " + what(s->error));
+			return {};
 		}
+		return std::move(*s->value);
 	}
 	// The catalog's commit chore, as its bound, shutdown and replace closes run it: a bare strata
 	// commit under the lease, which syncs no file-set byte (D169). False when it threw. The lease
