@@ -549,7 +549,14 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		x.dir_disk.power_on();
 	}
 	w.boot(x);
-	if (!check(opened(w, x), "the restart opens: " + error_of(x.p->opening))) { return true; }
+	if (!opened(w, x)) {
+		// Names what the restart found: the marker, and the host's status of both ids.
+		const auto e = x.p->host->entry(gid);
+		check(false, "the restart opens: " + error_of(x.p->opening) + " [marker " + (booted_marker ? "1" : "0") + ", old id status " +
+			std::to_string(static_cast<int>(x.p->host->status(gid))) + " incarnation " + (e ? std::to_string(e->incarnation) : std::string("none")) +
+			", target status " + std::to_string(static_cast<int>(x.p->host->status(target.id))) + "]");
+		return true;
+	}
 	if (!c.plain && acked) {
 		bool kept = false;
 		for (const auto& [i, e] : x.log) { kept = kept || (e.command == "P|w|in flight" && i <= x.p->g->applied()); }
@@ -605,6 +612,37 @@ void crash(std::uint64_t seed, const std::vector<std::string>& only) {
 			}
 		}
 	}
+}
+
+// The journal's close alone under a plain-mode power cut (msg-684): a lone voter closes, no
+// re-found, and the node loses power with the close's writes in the drives' caches. The restart
+// must open the group (closed, or stored when the cut lost the close). `settled` flushes both
+// devices after the close, as a re-found's marker flush would if it flushed every device.
+void close_cut(std::uint64_t seed, bool one_disk, bool settled) {
+	context = std::string("close cut, ") + (one_disk ? "one" : "two") + " disk" + (settled ? ", settled" : "") + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	x.host_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+	x.dir_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+	if (!prepared(w, gen, 4)) { return; }
+	fl::io(x.host_disk).flush_device();
+	fl::io(x.dir_disk).flush_device();
+	auto s = start(x.p->loop_ref(), x.p->g->close());
+	x.run();
+	for (int i = 0; i < 400000 && !s->done; ++i) { w.step(); }
+	if (!check(s->done && !s->error, "the close completes: " + error_of(s))) { return; }
+	if (!check(x.p->host->status(gid) == j::GroupStatus::closed, "the host holds the group closed")) { return; }
+	if (settled) {
+		fl::io(x.host_disk).flush_device();
+		fl::io(x.dir_disk).flush_device();
+	}
+	w.shut(x, true);
+	w.boot(x);
+	const auto status = x.p->host->status(gid);
+	check(status == j::GroupStatus::closed || status == j::GroupStatus::stored, "the power cut leaves the group closed or stored, not lost: status " + std::to_string(static_cast<int>(status)));
+	check(opened(w, x), "the group opens after the power cut: " + error_of(x.p->opening));
+	++cases;
 }
 
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
@@ -920,8 +958,27 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	auto wants = [&](const char* c) { return only.empty() || only == c; };
 	if (wants("codec")) { codec(); }
-	if (only == "crash") {  // `crash [word...]`: the configurations whose names hold every word
-		crash(1, std::vector<std::string>(argv + 2, argv + argc));
+	if (only == "crash") {  // `crash [seed=N[-M]] [word...]`: the configurations whose names hold every word
+		std::vector<std::string> words(argv + 2, argv + argc);
+		std::uint64_t first = 1, last = 1;
+		if (!words.empty() && words.front().rfind("seed=", 0) == 0) {
+			const auto range = words.front().substr(5);
+			const auto dash = range.find('-');
+			first = std::stoull(range.substr(0, dash));
+			last = dash == std::string::npos ? first : std::stoull(range.substr(dash + 1));
+			words.erase(words.begin());
+		}
+		for (auto seed = first; seed <= last; ++seed) { crash(seed, words); }
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	if (only == "close-cut") {  // `close-cut [N]`: seeds 1 to N (default 16), each disk layout, unsettled and settled
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 16;
+		for (std::uint64_t seed = 1; seed <= n; ++seed) {
+			for (const bool one_disk : {false, true}) {
+				for (const bool settled : {false, true}) { close_cut(seed, one_disk, settled); }
+			}
+		}
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;
 	}
