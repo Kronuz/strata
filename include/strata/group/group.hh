@@ -524,8 +524,9 @@ public:
 	// reopen's config.closed, so the reopened replica resumes its term (quiescence.md).
 	const std::optional<std::string>& closed_record() const noexcept { return closed_record_; }
 	// From here each checkpoint flushes the journal's device before its strata commit, so the log
-	// through P_b settles before the index names it (the re-found's close, refound.md D3).
-	void flush_journal_before_commits() noexcept { flush_journal_.store(true); }
+	// through P_b settles before the index names it, and the index's device after it, so the
+	// close's table record never forgets a log the index lacks (the re-found's close, refound.md D3).
+	void flush_around_commits() noexcept { flush_around_.store(true); }
 	files::position durable_head() const noexcept { return head_; }
 
 	// --- the loop's notices ---------------------------------------------------------------
@@ -1258,9 +1259,10 @@ private:
 	// of the bundle (make_pin's checkpoint commits and pins it).
 	void sync_and_commit(const bundle& b) {
 		files_.sync(b.files);
-		if (flush_journal_.load()) { loop_->host().flush_device(); }
+		if (flush_around_.load()) { loop_->host().flush_device(); }
 		if (!pin_wanted(b)) {
 			ix_->commit();
+			if (flush_around_.load()) { files_.io().flush_device(); }
 			return;
 		}
 		std::shared_ptr<pinned> p;
@@ -1273,6 +1275,7 @@ private:
 			if (damage(e) && become_damaged("strata::group: the checkpoint's pin met damage: " + error_text(e))) { throw replica_damaged(error_text(e)); }
 			throw;
 		}
+		if (flush_around_.load()) { files_.io().flush_device(); }
 		std::lock_guard lock(mu_);
 		made_sources().pins.emplace(b.position, std::move(p));
 	}
@@ -1977,7 +1980,7 @@ private:
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
 	bool running_ = false, stalled_ = false, closed_ = false;  // closed_: torn down, chore items refused
-	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false}, flush_journal_{false};
+	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false}, flush_around_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer

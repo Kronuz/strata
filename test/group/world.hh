@@ -37,10 +37,11 @@ namespace fl = kronuz::faultlab;
 namespace sg = strata::group;
 
 inline int failures = 0;
+inline int failures_shown = 30, failures_fatal = 300;  // a seed sweep raises both, to tally every failure
 inline std::string context;
 inline bool check(bool ok, const std::string& what) {
-	if (!ok && ++failures <= 30) { std::cerr << "FAIL [" << context << "]: " << what << '\n'; }
-	if (failures > 300) { std::exit(1); }
+	if (!ok && ++failures <= failures_shown) { std::cerr << "FAIL [" << context << "]: " << what << '\n'; }
+	if (failures > failures_fatal) { std::exit(1); }
 	return ok;
 }
 inline std::string what(std::exception_ptr e) {

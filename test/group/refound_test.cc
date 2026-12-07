@@ -515,12 +515,15 @@ bool serving_new(node& x, const sg::refound_target& target, cs::GroupId old_id, 
 	return failures == before;
 }
 
+// `split`: two devices, and only the cut one loses its cache; the other drive wrote its cache
+// out, as a kill keeps it (each drive orders its own cache, never one against the other).
 struct c1 {
 	bool plain = false, one_disk = false, equal_ids = false, power = false;
 	sg::ack level = sg::ack::quorum;
+	bool split = false;
 	std::string name() const {
 		return std::string(plain ? "plain" : "full") + (one_disk ? " one" : " two") + (power ? " power" : " kill") + (equal_ids ? " equal" : " distinct") +
-			(level == sg::ack::none ? " none" : " quorum");
+			(level == sg::ack::none ? " none" : " quorum") + (split ? " split" : "");
 	}
 };
 
@@ -596,10 +599,16 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		return false;
 	}
 	const bool acked = c.level == sg::ack::quorum && inflight->done && !inflight->error;
-	w.shut(x, c.power);
-	if (!c.power) {
-		x.host_disk.power_on();
-		x.dir_disk.power_on();
+	if (c.split) {
+		w.shut(x, false);
+		(cut == &x.dir_disk ? x.journal_disk() : x.dir_disk).power_on();
+		cut->crash(seed * 7 + k);
+	} else {
+		w.shut(x, c.power);
+		if (!c.power) {
+			x.host_disk.power_on();
+			x.dir_disk.power_on();
+		}
 	}
 	w.boot(x);
 	if (!opened(w, x)) {
@@ -631,35 +640,45 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 }
 
 // C1: every write of the re-found and the target's open, on each disk, cut; `only` filters the
-// configurations by the words of their names.
-void crash(std::uint64_t seed, const std::vector<std::string>& only) {
+// configurations by the words of their names, and `journal` or `index` the disk cut.
+void crash(std::uint64_t seed, std::vector<std::string> only) {
+	int disks = 3;  // bit 1 the journal's, bit 2 the index's
+	for (const auto* word : {"journal", "index"}) {
+		if (const auto at = std::find(only.begin(), only.end(), word); at != only.end()) {
+			disks = std::string(word) == "journal" ? 1 : 2;
+			only.erase(at);
+		}
+	}
 	for (const bool plain : {false, true}) {
 		for (const bool one_disk : {false, true}) {
 			for (const bool power : {false, true}) {
 				for (const bool equal_ids : {false, true}) {
 					for (const auto level : {sg::ack::none, sg::ack::quorum}) {
-						const c1 c{plain, one_disk, equal_ids, power, level};
-						const auto name = " " + c.name() + " ";
-						bool wanted = true;
-						for (const auto& word : only) { wanted = wanted && name.find(" " + word + " ") != std::string::npos; }
-						if (!wanted) { continue; }
-						context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", uncut";
-						span_of span;
-						crash_run(c, seed, 0, 0, &span);
-						if (!check(span.index > 0, "the uncut run writes the index (the marker)")) { continue; }
-						std::uint64_t runs = 0;
-						for (const int disk : {1, 2}) {
-							if (disk == 1 && one_disk) { continue; }
-							const auto end = disk == 1 ? span.journal : span.index;
-							for (std::uint64_t k = 0; k <= end + 1; ++k) {
-								context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", " + (disk == 1 ? "journal" : "index") + " cut at " + std::to_string(k);
-								if (!crash_run(c, seed, disk, k)) { break; }
-								++runs;
+						for (const bool split : {false, true}) {
+							if (split && (one_disk || !power || !plain)) { continue; }
+							const c1 c{plain, one_disk, equal_ids, power, level, split};
+							const auto name = " " + c.name() + " ";
+							bool wanted = true;
+							for (const auto& word : only) { wanted = wanted && name.find(" " + word + " ") != std::string::npos; }
+							if (!wanted) { continue; }
+							context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", uncut";
+							span_of span;
+							crash_run(c, seed, 0, 0, &span);
+							if (!check(span.index > 0, "the uncut run writes the index (the marker)")) { continue; }
+							std::uint64_t runs = 0;
+							for (const int disk : {1, 2}) {
+								if ((disk == 1 && one_disk) || !(disks & disk)) { continue; }
+								const auto end = disk == 1 ? span.journal : span.index;
+								for (std::uint64_t k = 0; k <= end + 1; ++k) {
+									context = "crash " + c.name() + ", seed " + std::to_string(seed) + ", " + (disk == 1 ? "journal" : "index") + " cut at " + std::to_string(k);
+									if (!crash_run(c, seed, disk, k)) { break; }
+									++runs;
+								}
 							}
+							std::printf("refound: crash %s, seed %llu: %llu journal and %llu index writes%s, %llu cuts\n", c.name().c_str(), ull(seed), ull(span.journal), ull(span.index),
+								span.retried ? " (the first re-found refused, then again)" : "", ull(runs));
+							++cases;
 						}
-						std::printf("refound: crash %s, seed %llu: %llu journal and %llu index writes%s, %llu cuts\n", c.name().c_str(), ull(seed), ull(span.journal), ull(span.index),
-							span.retried ? " (the first re-found refused, then again)" : "", ull(runs));
-						++cases;
 					}
 				}
 			}
@@ -667,12 +686,87 @@ void crash(std::uint64_t seed, const std::vector<std::string>& only) {
 	}
 }
 
+// C3 at every event (lifetime's `points`, in the world): writes at alternating ack levels start
+// at event 0 and the re-found at event `at`, for each event until the writes alone end. Each run
+// ends serving the target with the records a replay through the bundle, every acknowledged write
+// under it, and the same after a restart; a re-found refused (a write past the close's checkpoint,
+// D2) reopens the old group and re-founds again. Returns the writes' event count when `at` is never.
+constexpr std::uint64_t never = ~std::uint64_t(0);
+const std::vector<std::string> point_writes = {"P|b|bb", "P|c|cccc", "D|c", "P|e|eeeeeeee", "P|f|ff"};
+
+std::uint64_t point_run(bool equal_ids, std::uint64_t at, std::uint64_t seed, std::uint64_t& refused, std::uint64_t& marked) {
+	world w(1, seed);
+	std::mt19937_64 gen(seed);
+	if (!prepared(w, gen, 4)) { return 0; }
+	auto& x = *w.nodes.at(1);
+	const auto target = fresh(equal_ids ? gid : 9);
+	carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+	std::vector<std::shared_ptr<started<sg::answer>>> ws;
+	for (std::size_t i = 0; i < point_writes.size(); ++i) { ws.push_back(start(x.p->loop_ref(), x.p->g->propose(point_writes[i], i % 2 ? sg::ack::none : sg::ack::quorum))); }
+	x.run();
+	const auto writes_done = [&] { return std::all_of(ws.begin(), ws.end(), [](const auto& s) { return s->done; }); };
+	std::uint64_t events = 0;
+	for (; events < 400000 && events != at && !(at == never && writes_done()); ++events) { w.step(); }
+	if (at == never) { return events; }
+	auto s = start(x.p->loop_ref(), sg::refound(*x.p->g, target));
+	x.run();
+	for (int i = 0; i < 400000 && !s->done; ++i) { w.step(); }
+	if (s->done && refused_error(s->error)) {
+		++refused;
+		for (int i = 0; i < 400000 && !writes_done(); ++i) { w.step(); }
+		x.p->g.reset();
+		w.attach(x);
+		if (!check(opened(w, x) && w.settle(false), "the old group reopens after the refusal")) { return events; }
+		check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "the reopened old group's records are a replay");
+		carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+		s = refound_at(w, x, *x.p->g, target);
+	} else {
+		++marked;
+	}
+	if (!check(s->done && !s->error, "the re-found completes: " + error_of(s))) { return events; }
+	const sg::bundle base = x.p->g->recovered();
+	for (std::size_t i = 0; i < ws.size(); ++i) {
+		if (i % 2 == 0 && ws[i]->done && !ws[i]->error && ws[i]->value) {
+			check(ws[i]->value->placement.index <= base.position, "an acknowledged write is under the bundle: " + point_writes[i]);
+		}
+	}
+	x.p->g.reset();
+	w.attach(x);
+	if (!check(opened(w, x), "the target opens: " + error_of(x.p->opening))) { return events; }
+	check(x.p->g->id() == target.id && x.p->g->identity() == target.identity, "the target serves");
+	check(of(*x.p->g, x.app) == replay(x.log, base.position), "the target's records are a replay through the bundle");
+	w.shut(x, false);
+	w.boot(x);
+	if (!check(opened(w, x), "the target reopens: " + error_of(x.p->opening))) { return events; }
+	check(x.p->g->id() == target.id && x.p->g->recovered().position == base.position, "the restart serves the target at the founded base");
+	check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "after a restart, the records are a replay");
+	return events;
+}
+
+void points(std::uint64_t seed) {
+	for (const bool equal_ids : {false, true}) {
+		context = std::string("points, ") + (equal_ids ? "equal" : "distinct") + " ids, seed " + std::to_string(seed) + ", writes alone";
+		std::uint64_t refused = 0, marked = 0;
+		const auto total = point_run(equal_ids, never, seed, refused, marked);
+		if (!check(total > 0, "the writes take events")) { return; }
+		for (std::uint64_t at = 0; at <= total; ++at) {
+			context = std::string("points, ") + (equal_ids ? "equal" : "distinct") + " ids, seed " + std::to_string(seed) + ", re-found at event " + std::to_string(at);
+			point_run(equal_ids, at, seed, refused, marked);
+		}
+		context = std::string("points, ") + (equal_ids ? "equal" : "distinct") + " ids, seed " + std::to_string(seed);
+		check(refused > 0 && marked > 0, "both ends are reached: " + std::to_string(refused) + " refused first, " + std::to_string(marked) + " marked at once");
+		std::printf("refound: %s: started at each of %llu events: %llu marked at once, %llu refused then again\n", context.c_str(), ull(total + 1), ull(marked), ull(refused));
+		++cases;
+	}
+}
+
 // The journal's close alone under a plain-mode power cut (msg-684): a lone voter closes, no
 // re-found, and the node loses power with the close's writes in the drives' caches. The restart
 // must open the group (closed, or stored when the cut lost the close). `settled` flushes both
 // devices after the close, as a re-found's marker flush would if it flushed every device.
-void close_cut(std::uint64_t seed, bool one_disk, bool settled) {
-	context = std::string("close cut, ") + (one_disk ? "one" : "two") + " disk" + (settled ? ", settled" : "") + ", seed " + std::to_string(seed);
+// `wrote`: a write after the settled history, so the close checkpoints it (a new artifact).
+void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote) {
+	context = std::string("close cut, ") + (one_disk ? "one" : "two") + " disk" + (settled ? ", settled" : "") + (wrote ? ", a write" : "") + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
@@ -681,6 +775,7 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled) {
 	if (!prepared(w, gen, 4)) { return; }
 	fl::io(x.host_disk).flush_device();
 	fl::io(x.dir_disk).flush_device();
+	if (wrote && !written(w, x, *x.p->g, "P|w|before the close")) { return; }
 	auto s = start(x.p->loop_ref(), x.p->g->close());
 	x.run();
 	for (int i = 0; i < 400000 && !s->done; ++i) { w.step(); }
@@ -1021,6 +1116,7 @@ int main(int argc, char** argv) {
 			first = std::stoull(range.substr(0, dash));
 			last = dash == std::string::npos ? first : std::stoull(range.substr(dash + 1));
 			words.erase(words.begin());
+			failures_shown = failures_fatal = 1000000;  // a sweep over seeds tallies every failure
 		}
 		for (auto seed = first; seed <= last; ++seed) { crash(seed, words); }
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
@@ -1030,7 +1126,9 @@ int main(int argc, char** argv) {
 		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 16;
 		for (std::uint64_t seed = 1; seed <= n; ++seed) {
 			for (const bool one_disk : {false, true}) {
-				for (const bool settled : {false, true}) { close_cut(seed, one_disk, settled); }
+				for (const bool settled : {false, true}) {
+					for (const bool wrote : {false, true}) { close_cut(seed, one_disk, settled, wrote); }
+				}
 			}
 		}
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
@@ -1055,6 +1153,7 @@ int main(int argc, char** argv) {
 		if (wants("open-rules")) { open_rules(seed); }
 		if (wants("old-open")) { old_open(seed); }
 		if (wants("records")) { records(seed); }
+		if (wants("points")) { points(seed); }
 		if (wants("old-copy")) { old_copy(seed); }
 	}
 	std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");

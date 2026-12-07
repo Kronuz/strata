@@ -35,8 +35,9 @@ T_b + 2^32 only after 2^32 elections, over a century at one a second; 64-bit ter
 `rf` in the index directory (beside install's `ip` and repair's `rd`) holds a magic and version
 (`STRF`, 1), the old id and its host-table incarnation, the target's id, cluster and configuration
 identities, local node and journal identity, the close checkpoint's bundle bytes, and a CRC32C.
-It is written as repair's marker is (repair.hh:62-76): `rf.tmp`, synced, renamed, then the
-directory synced with the index device's flush (D3); an unknown version is refused, naming it.
+It is written as `rf.tmp`, made an ordering point ahead of its rename (a plain sync orders
+nothing, so a cut could keep the rename without the bytes), renamed, then the directory synced
+with the index device's flush (D3); an unknown version is refused, naming it.
 
 It is written only when the old group closed into the host's table at the bundle: status
 `closed`, its checkpoint at (P_b, T_b), its closed record present, strata applied at P_b. A close
@@ -55,8 +56,15 @@ index; the re-found is rare, so it flushes the devices itself, whatever the mode
 | When | Device | Settles |
 |---|---|---|
 | before the close checkpoint's strata commit | the journal's | the old log through P_b: else a cut keeps strata's commit and loses the log's tail, and the old group is refused (journal older) |
-| the marker's sync | the index's | the marker and strata's earlier commit on the same device |
+| after that strata commit, before the close's table record | the index's | strata's head at P_b: else the journal's drive writes out the close's record, which forgets the log through P_b, while the index's drive loses the commit, and the old group is refused (index older) |
+| the marker's sync | the index's | the marker |
 | after `create_from_capture` returns, before the marker's unlink | the journal's | the old group's delete and the found: else a cut keeps the unlink and loses both groups' state |
+
+Each drive orders only its own cache, so every write a later one depends on is flushed on its own
+device first. The marker needs no journal flush: what follows it reads the old group closed or,
+when a cut lost the close's record, released (stored), and either leaves forward; that holds only
+while the journal's table commit keeps its shard whole, old or new, under a plain power cut, which
+the close's commit must do (journal: an ordered commit), not only the delete's.
 
 A carry of many groups may batch each row once per device per phase (stop every shard's writes,
 one flush, every close; every marker, one flush; every found, one flush, every unlink).
@@ -77,7 +85,7 @@ process dies in that state.
 | State | On disk | Leaves by | Restart finds |
 |---|---|---|---|
 | Serving old | old group stored; no marker | `refound(old, target)` passing R → Closing; refused by R: stays, nothing written | the old group; opens as today |
-| Closing | proposals refused; checkpoints until one covers the commit index, the journal's device flushed just before that last checkpoint's strata commit (D3); the row closed | closed at the bundle (D2) → Marking. A checkpoint error, fence or ENOSPC: `refound` throws it; not at the bundle: `refound_refused`. Either way nothing is written and Xapiand reopens the old group | no marker: the old group, closed or released; it opens and replays; `refound` again |
+| Closing | proposals refused; checkpoints until one covers the commit index, the journal's device flushed just before each checkpoint's strata commit and the index's just after it (D3); the row closed | closed at the bundle (D2) → Marking. A checkpoint error, fence or ENOSPC: `refound` throws it; not at the bundle: `refound_refused`. Either way nothing is written and Xapiand reopens the old group | no marker: the old group, closed or released; it opens and replays; `refound` again |
 | Marking | `rf.tmp` | renamed, then the index's device flushed (D3) → Marked | as Closing; the open sweeps `rf.tmp` |
 | Marked | marker; old group closed, or released if a cut lost its close record | `Driver::leave` of the old id while the host holds the marker's incarnation there → Left | marker: `refound_finish` deletes it, then the target opens |
 | Left | marker; no group at the old incarnation | the target's open (rule 3) → Founded | marker: the target's open founds |
