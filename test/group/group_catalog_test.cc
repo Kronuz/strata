@@ -48,6 +48,8 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <typeindex>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -63,15 +65,6 @@ int failures = 0;  // the main thread's
 bool check(bool ok, const std::string& what) {
 	if (!ok && ++failures <= 30) { std::cerr << "FAIL: " << what << '\n'; }
 	return ok;
-}
-std::string what(std::exception_ptr e) {
-	if (!e) { return "no error"; }
-	try {
-		std::rethrow_exception(e);
-	} catch (const std::exception& x) {
-		return x.what();
-	} catch (...) {}
-	return "unknown";
 }
 
 // Every step has a deadline: past it the process exits failed, since a deadlocked thread
@@ -356,23 +349,48 @@ struct hosted {
 };
 using cat_t = strata::catalog<blob::index_type, hosted>;
 
-// A call's result, written where it finishes, read once `done` is.
+// A call's failure as plain values, taken on the thread that ran the call.
+struct failure {
+	std::type_index type;
+	std::string what;
+};
+// The exception being handled, as a failure; called only inside a handler.
+failure caught() {
+	try {
+		throw;
+	} catch (const std::exception& x) {
+		return {typeid(x), x.what()};
+	} catch (...) {
+		return {typeid(void), "unknown"};
+	}
+}
+// A call's result, written where it finishes, read once `done` is. The caller shares no exception
+// object with the driver: the driver turns a failure into values and destroys the call's frames,
+// and every exception they hold, before it sets `done`.
 template <class T>
 struct started {
 	std::atomic<bool> done{false};
-	std::exception_ptr error;
+	std::optional<failure> error;
 	std::optional<T> value;
 };
 template <class T>
 std::shared_ptr<started<T>> start(task::scheduler_ref on, task::task<T> work) {
 	auto s = std::make_shared<started<T>>();
-	task::spawn(on, std::move(work), [s](std::exception_ptr e, std::optional<T> v) {
-		s->error = e;
-		s->value = std::move(v);
-		s->done.store(true, std::memory_order_release);
-	});
+	auto run = [](task::task<T> w, std::shared_ptr<started<T>> to) -> task::task<void> {
+		{
+			auto call = std::move(w);
+			try {
+				to->value.emplace(co_await std::move(call));
+			} catch (...) {
+				to->error = caught();
+			}
+		}
+		to->done.store(true, std::memory_order_release);
+	};
+	task::spawn(on, run(std::move(work), s), [](std::exception_ptr) {});
 	return s;
 }
+std::string what(const std::optional<failure>& e) { return e ? e->what : "no error"; }
 template <class T>
 bool await(const std::shared_ptr<started<T>>& s, const std::string& what_for) {
 	step(what_for);
@@ -443,7 +461,7 @@ struct process {
 				failed_opens.fetch_add(1);
 				if (in_table(id)) { failed_stays.fetch_add(1); }
 				std::lock_guard l(record_mu);
-				open_error = what(std::current_exception());
+				open_error = caught().what;
 				throw;
 			}
 		};
@@ -455,7 +473,7 @@ struct process {
 				closed_applied.store(p.g->applied());
 			} catch (...) {
 				std::lock_guard l(record_mu);
-				payload_error = what(std::current_exception());
+				payload_error = caught().what;
 				throw;
 			}
 			payload_closes.fetch_add(1);
@@ -488,7 +506,7 @@ struct process {
 	// Pins `key` from the test's thread, waiting for its open; a failed open is `failed`'s, if given.
 	// The pin waits as a request does, so its waiter gets the open's failure: a polling try_pin that
 	// wakes past the failed slot's backoff starts a second open.
-	cat_t::pin pin(strata::open_intent intent = strata::open_intent::open, const std::string& key = key_of(gid), std::exception_ptr* failed = nullptr) {
+	cat_t::pin pin(strata::open_intent intent = strata::open_intent::open, const std::string& key = key_of(gid), std::optional<failure>* failed = nullptr) {
 		step("pin " + key);
 		auto s = start(request_t.ref(), [](cat_t& c, std::string k, strata::open_intent i) -> task::task<cat_t::pin> { co_return co_await c.pin_request(k, true, i); }(*cat, key, intent));
 		while (!s->done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
@@ -725,7 +743,7 @@ void failed_open() {
 	writer w(p, *busy.payload().g);
 	for (int i = 0; i < 2; ++i) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));  // past the failed slot's backoff
-		std::exception_ptr e;
+		std::optional<failure> e;
 		auto pin = p.pin(strata::open_intent::open, k, &e);
 		if (!check(!pin, "the open over a lost index failed")) { break; }
 		check(what(e).find("P_H = 0 (term 0) is below the recovered log's base (") != std::string::npos && what(e).find("the index is older than the journal") != std::string::npos,

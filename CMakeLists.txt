@@ -201,6 +201,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME group_lifetime COMMAND group_lifetime_test)
   set_tests_properties(group_lifetime PROPERTIES TIMEOUT 1500)
   add_test(NAME group_lifetime_reopen_turn COMMAND group_lifetime_test reopen-turn)
+  # A group's close in the mode its caller names (docs/mechanisms/group-close.md).
+  add_executable(group_close_mode_test test/group/group_close_mode_test.cc)
+  target_link_libraries(group_close_mode_test PRIVATE strata::group)
+  foreach(case modes created)
+    add_test(NAME group_close_mode_${case} COMMAND group_close_mode_test ${case})
+    set_tests_properties(group_close_mode_${case} PROPERTIES TIMEOUT 300)
+  endforeach()
   # A group on its catalog slot's index: the borrow, close_payload outside the lease, and each
   # close and failed open through the catalog (D169), one test per case.
   add_executable(group_catalog_test test/group/group_catalog_test.cc)

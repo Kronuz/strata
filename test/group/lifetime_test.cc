@@ -45,6 +45,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <typeindex>
+#include <typeinfo>
 #include <vector>
 
 namespace {
@@ -61,15 +63,6 @@ std::string context;
 bool check(bool ok, const std::string& what) {
 	if (!ok && ++failures <= 30) { std::cerr << "FAIL [" << context << "]: " << what << '\n'; }
 	return ok;
-}
-std::string what(std::exception_ptr e) {
-	if (!e) { return "no error"; }
-	try {
-		std::rethrow_exception(e);
-	} catch (const std::exception& x) {
-		return x.what();
-	} catch (...) {}
-	return "unknown";
 }
 
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
@@ -97,23 +90,48 @@ group_type::config config(cs::GroupId id, strata::byte_budget& storage) {
 	return c;
 }
 
-// A call's result, written where it finishes, read once `done` is.
+// A call's failure as plain values, taken on the thread that ran the call.
+struct failure {
+	std::type_index type;
+	std::string what;
+};
+// The exception being handled, as a failure; called only inside a handler.
+failure caught() {
+	try {
+		throw;
+	} catch (const std::exception& x) {
+		return {typeid(x), x.what()};
+	} catch (...) {
+		return {typeid(void), "unknown"};
+	}
+}
+// A call's result, written where it finishes, read once `done` is. The caller shares no exception
+// object with the driver: the driver turns a failure into values and destroys the call's frames,
+// and every exception they hold, before it sets `done`.
 template <class T>
 struct started {
 	std::atomic<bool> done{false};
-	std::exception_ptr error;
+	std::optional<failure> error;
 	std::optional<T> value;
 };
 template <class T>
 std::shared_ptr<started<T>> start(task::scheduler_ref on, task::task<T> work) {
 	auto s = std::make_shared<started<T>>();
-	task::spawn(on, std::move(work), [s](std::exception_ptr e, std::optional<T> v) {
-		s->error = e;
-		s->value = std::move(v);
-		s->done.store(true, std::memory_order_release);
-	});
+	auto run = [](task::task<T> w, std::shared_ptr<started<T>> to) -> task::task<void> {
+		{
+			auto call = std::move(w);
+			try {
+				to->value.emplace(co_await std::move(call));
+			} catch (...) {
+				to->error = caught();
+			}
+		}
+		to->done.store(true, std::memory_order_release);
+	};
+	task::spawn(on, run(std::move(work), s), [](std::exception_ptr) {});
 	return s;
 }
+std::string what(const std::optional<failure>& e) { return e ? e->what : "no error"; }
 std::shared_ptr<started<bool>> start(task::scheduler_ref on, task::task<void> work) {
 	auto wrap = [](task::task<void> w) -> task::task<bool> {
 		co_await std::move(w);
@@ -243,7 +261,7 @@ void held() {
 	std::size_t errors = 0;
 	std::uint64_t last = 0;
 	bool ordered = true;
-	const auto note = [&](const std::exception_ptr& e) {
+	const auto note = [&](const std::optional<failure>& e) {
 		if (e) {
 			++errors;
 			std::cerr << "  burst call failed: " << what(e) << '\n';
@@ -352,14 +370,7 @@ const char* name(call c) {
 	default: return "close, then a checkpoint and a read";
 	}
 }
-bool is_closed(std::exception_ptr e) {
-	try {
-		if (e) { std::rethrow_exception(e); }
-	} catch (const cs::closed&) {
-		return true;
-	} catch (...) {}
-	return false;
-}
+bool is_closed(const std::optional<failure>& e) { return e && e->type == typeid(cs::closed); }
 
 // Puts, an upload consumed into a volume, a delete and a volume rotation.
 const std::vector<std::string> writes = {"P|b|bb", "P|c|cccc", "U|1|0|up", "P|b|b2", "F|1|d", "D|c", "P|e|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "P|f|ff"};
@@ -651,7 +662,7 @@ void failed_open() {
 	p->shut();
 	p = std::make_unique<process>(d, app);
 	const auto error = open_group(lost);
-	check(error != nullptr, "an open over the lost directory fails closed");
+	check(error.has_value(), "an open over the lost directory fails closed");
 	check(what(error).find("P_H = 0 (term 0) is below the recovered log's base (") != std::string::npos && what(error).find("the index is older than the journal") != std::string::npos,
 		"it fails at the recover gate, the index older than the journal: " + what(error));
 	check(p->g->fenced(), "the failed group is fenced");
@@ -715,7 +726,7 @@ void bounded(bool as_witness) {
 	if (as_witness) { w = std::make_unique<sg::witness>(*p->lp, sg::witness::config{gid, config(gid, d.storage).options, config(gid, d.storage).identity, std::nullopt}); }
 	auto o = as_witness ? start(p->ref(), w->open()) : start(p->ref(), p->g->open());
 	settle(o);
-	check(o->error != nullptr, "the open of a bounded group fails");
+	check(o->error.has_value(), "the open of a bounded group fails");
 	check(what(o->error).find("the turn log lost this group") != std::string::npos, "it fails as a lost group: " + what(o->error));
 	check(p->host->status(gid) == j::GroupStatus::lost, "the host loses the group durably");
 	check(as_witness ? w->fenced() : p->g->fenced(), "the failed group is fenced");
