@@ -34,6 +34,8 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <typeindex>
+#include <typeinfo>
 #include <vector>
 
 namespace {
@@ -59,15 +61,6 @@ std::string context;
 bool check(bool ok, const std::string& what) {
 	if (!ok && ++failures <= 40) { std::cerr << "FAIL [" << context << "]: " << what << '\n'; }
 	return ok;
-}
-std::string what(std::exception_ptr e) {
-	if (!e) { return "no error"; }
-	try {
-		std::rethrow_exception(e);
-	} catch (const std::exception& x) {
-		return x.what();
-	} catch (...) {}
-	return "unknown";
 }
 
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
@@ -113,24 +106,40 @@ struct driven {
 	task::scheduler_ref ref() { return task::scheduler_ref::of(s); }
 };
 
+// A call's failure as plain values, taken on the thread that ran the call.
+struct failure {
+	std::type_index type;
+	std::string what;
+};
+// The exception being handled, as a failure; called only inside a handler.
+failure caught() {
+	try {
+		throw;
+	} catch (const std::exception& x) {
+		return {typeid(x), x.what()};
+	} catch (...) {
+		return {typeid(void), "unknown"};
+	}
+}
+// A call's result, written where it finishes, read once `done` is. The caller shares no exception
+// object with the driver: the driver turns a failure into values and destroys the call's frames,
+// and every exception they hold, before it sets `done`.
 template <class T>
 struct started {
 	std::atomic<bool> done{false};
-	std::exception_ptr error;
+	std::optional<failure> error;
 	std::optional<T> value;
 };
-// Runs `work` on `on`. `done` is set only once work's frames are destroyed: a frame's promise holds
-// a reference to the exception, and dropping it on the driver after the handoff races the reader.
 template <class T>
 std::shared_ptr<started<T>> start(task::scheduler_ref on, task::task<T> work) {
 	auto s = std::make_shared<started<T>>();
 	auto run = [](task::task<T> w, std::shared_ptr<started<T>> to) -> task::task<void> {
 		{
-			auto inner = std::move(w);
+			auto call = std::move(w);
 			try {
-				to->value.emplace(co_await std::move(inner));
+				to->value.emplace(co_await std::move(call));
 			} catch (...) {
-				to->error = std::current_exception();
+				to->error = caught();
 			}
 		}
 		to->done.store(true, std::memory_order_release);
@@ -138,6 +147,7 @@ std::shared_ptr<started<T>> start(task::scheduler_ref on, task::task<T> work) {
 	task::spawn(on, run(std::move(work), s), [](std::exception_ptr) {});
 	return s;
 }
+std::string what(const std::optional<failure>& e) { return e ? e->what : "no error"; }
 std::shared_ptr<started<bool>> start(task::scheduler_ref on, task::task<void> work) {
 	auto wrap = [](task::task<void> w) -> task::task<bool> {
 		co_await std::move(w);
@@ -223,7 +233,7 @@ struct process {
 		using R = decltype(fn());
 		auto s = start(loop_t.ref(), [](F f) -> task::task<R> { co_return f(); }(std::move(fn)));
 		wait(s, "a call on the loop");
-		if (s->error) { std::rethrow_exception(s->error); }
+		if (s->error) { throw std::runtime_error(s->error->what); }
 		return std::move(*s->value);
 	}
 	// Every group this process opened is closed or failed to open by now: none is in the loop's table.
@@ -263,7 +273,7 @@ struct process {
 	group_type& emplace(cs::GroupId id, group_type::config c) {
 		return groups[id].emplace(*lp, std::move(c), std::make_unique<fl::io>(d.of(id)), d.storage, uuid, app, chore_t.ref());
 	}
-	std::exception_ptr open(group_type::config c, std::optional<cs::Close> teardown = std::nullopt) {
+	std::optional<failure> open(group_type::config c, std::optional<cs::Close> teardown = std::nullopt) {
 		const auto id = c.id;
 		auto& g = emplace(id, std::move(c));
 		auto o = start(loop_t.ref(), teardown ? g.open(*teardown) : g.open());
@@ -294,7 +304,7 @@ struct process {
 		return check(!k->error, "the checkpoint: " + what(k->error));
 	}
 	// close() on the loop, or close_blocking() from this thread; the mode, if named.
-	std::exception_ptr close(cs::GroupId id, bool blocking, std::optional<cs::Close> mode) {
+	std::optional<failure> close(cs::GroupId id, bool blocking, std::optional<cs::Close> mode) {
 		auto& g = *groups.at(id);
 		if (blocking) {
 			try {
@@ -304,9 +314,9 @@ struct process {
 					g.close_blocking();
 				}
 			} catch (...) {
-				return std::current_exception();
+				return caught();
 			}
-			return nullptr;
+			return std::nullopt;
 		}
 		auto c = start(loop_t.ref(), mode ? g.close(*mode) : g.close());
 		wait(c, "close");
