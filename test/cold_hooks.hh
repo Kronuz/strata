@@ -157,6 +157,7 @@ public:
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return in_->scan_directory(); }
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view n) override { return in_->entry_footprint(n); }
 	void sync_directory() override { in_->sync_directory(); }
+	void flush_device() override { in_->flush_device(); }
 
 private:
 	fl::io* in_;
@@ -184,6 +185,7 @@ struct fixture {
 		o.readers = &reg;
 		o.auto_merge = merges;
 		o.policy.segments_per_tier = 2;
+		o.policy.max_runs = 0;  // fill()'s ordered keys would make runs: the tiers alone, as the tests count
 		return o;
 	}
 };

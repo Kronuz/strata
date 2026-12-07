@@ -32,7 +32,7 @@ std::uint64_t syncs() {
 	return f ? f() : 0;
 }
 
-std::shared_ptr<jr::IO> open_io(const std::string& dir) { return std::make_shared<kronuz::journal::PosixIO>(dir, 0600, kronuz::journal::PosixIOOptions{true, true}); }
+std::shared_ptr<jr::IO> open_io(const std::string& dir) { return std::make_shared<kronuz::journal::PosixIO>(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true}); }
 
 const jr::Identity id{'r', 'e', 'h', 'o', 'm', 'e'};
 

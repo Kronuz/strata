@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <tuple>
 #include <random>
 #include <set>
 #include <string>
@@ -269,10 +270,10 @@ void layout() {
 	log_state s;
 	s.generation = 1;
 	recount(s);
-	const std::string v = "\x88\x80\x80\x80\x08";  // files::version 0x8000'0008 in LEB128
-	CHECK(version == 0x8000'0008);
+	const std::string v = "\x89\x80\x80\x80\x08";  // files::version 0x8000'0009 in LEB128
+	CHECK(version == 0x8000'0009);
 	std::string want = std::string("\x01\x01", 2) + v + std::string(16, '\0');
-	want += std::string("\x00\x00\x01", 3) + std::string(11, '\0');  // revision, last docid, next segment 1, the rest 0
+	want += std::string("\x00\x00\x01", 3) + std::string(12, '\0');  // revision, last docid, next segment 1, the rest 0
 	want += std::string(5, '\0');                                       // pins, segments, metadata, fields, attributes: none
 	CHECK(encode_snapshot(s) == want);
 	CHECK(snapshot_size(s) == want.size());
@@ -283,6 +284,13 @@ void layout() {
 	e.scalars = 1u << log_scalar::revision;
 	e.values[log_scalar::revision] = 5;
 	CHECK(encode_edit(e) == std::string("\x02\x02\x01\x05\x00", 5));  // kind, generation, scalar mask, revision, no sections
+	log_edit term;  // applied_term is bit 5, after applied_count
+	term.generation = 2;
+	term.scalars = 1u << log_scalar::applied_term;
+	term.values[log_scalar::applied_term] = 7;
+	CHECK(log_scalar::applied_term == log_scalar::applied_count + 1);
+	CHECK(encode_edit(term) == std::string("\x02\x02\x20\x07\x00", 5));
+	CHECK(decode_edit(encode_edit(term)) == term);
 
 	log_edit del;
 	del.generation = 3;
@@ -293,8 +301,9 @@ void layout() {
 	CHECK(decode_edit(encode_edit(del)) == del);
 }
 
-// The fixtures: a snapshot and one edit of each kind, bytes committed under test/fixtures/manifest_log.
-log_state fixture_base() {
+// The fixtures: a snapshot and one edit of each kind, bytes committed under test/fixtures/manifest_log;
+// without a term, those of pre_term_version under its pre-term directory.
+log_state fixture_base(bool termed = true) {
 	log_state s;
 	s.uuid = {'s', 't', 'r', 'a', 't', 'a', '-', 'f', 'i', 'x', 't', 'u', 'r', 'e', 's', '!'};
 	s.generation = 3;
@@ -303,6 +312,7 @@ log_state fixture_base() {
 	s.next_segment = 8;
 	s.applied_index = 4;
 	s.applied_count = 1;
+	s.applied_term = termed ? 3 : 0;
 	s.schema_version = 2;
 	s.configured = 15;
 	s.mask = 15 | 1u << 7;
@@ -334,9 +344,9 @@ struct fixture_log {
 	log_state last;                                      // after every edit, as decoded
 };
 
-fixture_log fixture_edits() {
+fixture_log fixture_edits(bool termed = true) {
 	fixture_log f;
-	f.base = fixture_base();
+	f.base = fixture_base(termed);
 	log_state d = f.base;
 	auto step = [&](const char* name, const std::function<void(log_state&)>& change) {
 		log_state c = d;
@@ -346,9 +356,10 @@ fixture_log fixture_edits() {
 		f.edits.emplace_back(name, diff(d, c));
 		d = c;
 	};
-	step("scalars", [](log_state& c) {
+	step("scalars", [&](log_state& c) {
 		c.revision = 10;
 		c.last_docid = 130;
+		if (termed) { c.applied_term = 4; }
 	});
 	step("pins", [](log_state& c) { c.pins = {4}; });
 	step("flush", [](log_state& c) {
@@ -438,6 +449,62 @@ void fixtures() {
 	required.attributes.reset();
 	required.segment_attributes.push_back({5, {{5, "y"}}});
 	CHECK(throws<unsupported_index>([&] { decode_edit(encode_edit(required)); }));
+}
+
+// A log of pre_term_version (applied-term): its committed fixtures decode with term 0 and every
+// other scalar where it was, its edits' masks widened past applied_count; a bit past its 14
+// scalars is damage; another older version is refused.
+void pre_term() {
+	const fixture_log f = fixture_edits(false);
+	const std::filesystem::path dir = std::filesystem::path(STRATA_FIXTURES) / "manifest_log" / "pre-term";
+	auto read = [&](const std::string& name) {
+		std::ifstream in(dir / name, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	};
+	std::uint64_t v = 0;
+	const std::string snap = read("snapshot.bin");
+	log_state s = decode_snapshot(snap, {}, &v);
+	CHECK(v == pre_term_version && s == f.base && s.applied_term == 0);
+	CHECK(encode_snapshot(s) != snap);  // this version writes the term
+	for (const auto& [name, e] : f.edits) {
+		const std::string bytes = read("edit-" + name + ".bin");
+		CHECK(!bytes.empty());
+		apply(s, decode_edit(bytes, {}, pre_term_version));
+	}
+	CHECK(s == f.last);
+	// The flush edit carries scalars past applied_count: read as this version, its mask shifts.
+	const std::string flush = read("edit-flush.bin");
+	const log_edit widened = decode_edit(flush, {}, pre_term_version);
+	CHECK(widened.scalars >> log_scalar::doc_count & 1 && !(widened.scalars >> log_scalar::applied_term & 1));
+	bool shifted = false;
+	try {
+		shifted = !(decode_edit(flush) == widened);
+	} catch (const std::exception&) {
+		shifted = true;
+	}
+	CHECK(shifted);
+	// A whole log of pre_term_version reads, and says so.
+	{
+		::kronuz::journal::framing::Emitter emitter(log_stream(f.base.uuid, f.base.generation), 0);
+		emitter.record(snap);
+		for (std::size_t i = 0; i < 3; ++i) { emitter.record(read("edit-" + f.edits[i].first + ".bin")); }
+		const log_read lr = read_log(emitter.bytes(), f.base.generation);
+		CHECK(lr.version == pre_term_version && lr.edits == 3 && lr.state.applied_term == 0 && lr.state.next_segment == 9);
+		CHECK(read_log(frame_snapshot(f.base), f.base.generation).version == version);
+	}
+	// The old mask has 14 bits.
+	std::string past = std::string("\x02\x04", 2);
+	past += char(0x80);
+	past += char(0x80);
+	past += char(0x01);  // bit 14
+	past += std::string("\x01\x00", 2);
+	CHECK(corrupt([&] { decode_edit(past, {}, pre_term_version); }));
+	CHECK(!corrupt([&] { decode_edit(past); }));  // this version's bit 14 is live_length
+	// 0x8000'0007 is refused, as before.
+	std::string older = snap;
+	CHECK(older.substr(2, 5) == std::string("\x88\x80\x80\x80\x08"));
+	older[2] = char(0x87);
+	CHECK(throws<unsupported_index>([&] { decode_snapshot(older); }));
 }
 
 // Each of D3's replay checks: a valid edit broken one way throws corrupt_index and leaves the
@@ -959,32 +1026,21 @@ void bounds_on_read() {
 	CHECK(log_within(f.base, log_space_floor, log_replay_floor) && !log_within(f.base, log_space_floor + 1, 1) && !log_within(f.base, 1, log_replay_floor + 1));
 }
 
-// Replay costs time in proportion to the edit (A3, SR2-strata), measured as a ratio so the
-// machine's speed cancels: ten times the declarations in one edit, and edits that each add a
-// segment onto a state of a hundred times the segments.
-double seconds(const std::function<void()>& f) {
+// Replay costs work in proportion to the edit (A3, SR2-strata). The work is counted, not timed: the
+// allocations and bytes a run makes through operator new, which a shared host's load cannot move.
+// A per-edit copy of the state (a set of its names or identities, its ordinals or words) makes the
+// same count grow with the state or with the edit's own size squared, and the bounds below fail it.
+// A scan that allocates nothing is not counted (the printed seconds show it, no CHECK holds it).
+struct cost {
+	double seconds;
+	std::uint64_t allocations, bytes;
+};
+cost measured(const std::function<void()>& f) {
+	const std::uint64_t n = allocations, b = allocated_bytes;
 	const auto t0 = std::chrono::steady_clock::now();
 	f();
-	return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-// The fastest of five runs: a ratio of single runs swings with a shared machine's noise.
-template <class F>
-double fastest(F&& run) {
-	double best = run();
-	for (int i = 1; i < 5; ++i) { best = std::min(best, run()); }
-	return best;
-}
-// The median of nine ratios, each from a big run right after its small one: a shared host's load
-// hits both halves of a pair, and the median drops the pairs it hit unevenly.
-template <class F>
-double median_ratio(F&& run, std::size_t big, std::size_t small) {
-	std::vector<double> ratios;
-	for (int i = 0; i < 9; ++i) {
-		const double s = run(small);
-		ratios.push_back(run(big) / s);
-	}
-	std::nth_element(ratios.begin(), ratios.begin() + 4, ratios.end());
-	return ratios[4];
+	const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	return {s, allocations - n, allocated_bytes - b};
 }
 void replay_cost() {
 	auto declarations = [](std::size_t n) {
@@ -995,9 +1051,9 @@ void replay_cost() {
 		log_edit e;
 		e.generation = 2;
 		for (std::size_t i = 0; i < n; ++i) { e.fields.push_back(decl("field-" + std::to_string(i))); }
-		return seconds([&] { apply(s, e); });
+		return measured([&] { apply(s, e); });
 	};
-	const double fields_ratio = median_ratio(declarations, 40000, 4000);
+	const cost fields_small = declarations(4000), fields_big = declarations(40000);
 	auto additions = [](std::uint64_t segments) {
 		log_state s;
 		s.uuid = uuid;
@@ -1028,16 +1084,31 @@ void replay_cost() {
 			e.values[log_scalar::doc_count] = e.values[log_scalar::live_count] = segments + 1 + i;
 			edits.push_back(std::move(e));
 		}
-		return seconds([&] {
+		return measured([&] {
 			for (const auto& e : edits) { apply(s, e); }
 		});
 	};
-	const double segments_ratio = median_ratio(additions, 100000, 1000);
-	std::printf("  replay cost: 10x declarations in one edit %.1fx the time; added segments on 100x the state %.1fx\n", fields_ratio, segments_ratio);
-	// Median of paired runs, so host load cancels; each bound is far below the ~100x a per-edit scan costs.
-	CHECK(fields_ratio < 40);    // the per-name scan made it about 100x
-	CHECK(segments_ratio < 20);  // the per-edit identity scan made it about 100x
+	const cost segments_small = additions(1000), segments_big = additions(100000);
+	std::printf("  replay cost: 10x declarations in one edit %.1fx the allocated bytes (%.1fx the allocations, %.1fx the time); 2000 added segments on 100x the state %.2fx the bytes (%.2fx the allocations, %.1fx the time)\n",
+		double(fields_big.bytes) / double(fields_small.bytes), double(fields_big.allocations) / double(fields_small.allocations), fields_big.seconds / fields_small.seconds,
+		double(segments_big.bytes) / double(segments_small.bytes), double(segments_big.allocations) / double(segments_small.allocations), segments_big.seconds / segments_small.seconds);
+	if (!counts_allocations) { return; }
+	// Ten times the declarations is ten times the work: each declaration allocates a few nodes (its
+	// name's set entry, its table entries) and the tables grow geometrically, so the count grows a
+	// little over 10x (13.9x measured, a third more per declaration at 40000 than at 4000). A copy of
+	// the names so far per declaration (the per-name scan's order) is 100x the bytes.
+	CHECK(fields_big.bytes <= 20 * fields_small.bytes);
+	CHECK(fields_big.allocations <= 20 * fields_small.allocations);
+	// An added segment is checked against the state's identity set by one lookup, so the same 2000
+	// edits allocate the same on a state of a hundred times the segments (the map's own growth
+	// aside); a copy of the identities per edit is 100x (the per-edit identity scan's order).
+	CHECK(segments_big.bytes <= 2 * segments_small.bytes);
+	CHECK(segments_big.allocations <= 2 * segments_small.allocations);
 }
+
+struct deletion {
+	cost apply, snapshot, log;
+};
 
 // D42 (A4, A3's delete cost): a deleted set holds words from doc_count / 64 deleted, ordinals
 // below; a bitset record decodes to its own bytes, a deltas record to at most 8x; a delete edit
@@ -1123,7 +1194,11 @@ void deleted_sets() {
 
 	// A3's shape: 20M documents, 10M deleted, then 128 one-ordinal delete edits (8.9 s on
 	// ordinal vectors); a dense set clumped at one end, deleted at the other (the walks' worst
-	// case, the owner's doc_count / 64 bound); and a sparse set just below the threshold.
+	// case, the owner's doc_count / 64 bound); and a sparse set just below the threshold. Each
+	// step's bytes through operator new are held against the snapshot's own decode (the set's size):
+	// the 128 edits' apply allocates under a sixteenth of it (healthy 0.3% at most: a delta or a
+	// small merge each), and the log's read under 9/8 of it (healthy 1.01x). A copy or a collected
+	// ordinal vector of the set per edit is 128x the first; the 8.9 s on ordinal vectors was one.
 	auto deletes = [](std::uint64_t dc, const std::function<bool(std::uint64_t)>& dead, const std::function<std::uint64_t(int)>& next) {
 		log_state s;
 		s.uuid = uuid;
@@ -1163,42 +1238,52 @@ void deleted_sets() {
 		const std::string snapshot_only = emitter.bytes();
 		for (const auto& e : edits) { emitter.record(encode_edit(e)); }
 		const std::string log = emitter.bytes();
-		// Each time is the fastest of five runs (apply from the snapshot's state), a ratio to the
-		// snapshot's own read in the same process: the machine's speed cancels.
-		log_state w;
-		const double t = fastest([&] {
-			w = s;
-			return seconds([&] {
-				for (const auto& e : edits) { apply(w, e); }
-			});
+		// The work of each step, counted in operator new's bytes against the snapshot's own read in
+		// the same process (apply from the snapshot's state, then the open's read of the log).
+		log_state w = s;
+		const cost applied = measured([&] {
+			for (const auto& e : edits) { apply(w, e); }
 		});
 		CHECK(snapshot_size(w) == encode_snapshot(w).size());
 		log_read got;
-		const double read_snapshot = fastest([&] { return seconds([&] { (void)read_log(snapshot_only, 1); }); });
-		const double read_all = fastest([&] { return seconds([&] { got = read_log(log, 1); }); });
+		const cost read_snapshot = measured([&] { (void)read_log(snapshot_only, 1); });
+		const cost read_all = measured([&] { got = read_log(log, 1); });
 		CHECK(got.state == w && got.edits == 128 && !got.dirty);
-		return std::array<double, 4>{t / read_snapshot, read_all / read_snapshot, read_snapshot, t};
+		return deletion{applied, read_snapshot, read_all};
 	};
 	const std::uint64_t big = 20000000;
-	const auto [even, even_read, even_unit, even_t] = deletes(big, [](std::uint64_t o) { return o % 2 == 0; }, [](int i) { return 2 * std::uint64_t(i) * 77777 + 1; });
-	const auto [clumped, clumped_read, clumped_unit, clumped_t] = deletes(big, [&](std::uint64_t o) { return o < big / 64 + 1; }, [&](int i) { return big - 1 - 2 * std::uint64_t(i); });
-	const auto [below, below_read, below_unit, below_t] = deletes(big, [&](std::uint64_t o) { return o % 67 == 0; }, [](int i) { return 67 * std::uint64_t(i) + 1; });
-	std::printf("  128 one-ordinal delete edits on 20M documents, apply / the snapshot's read, then the open's read of the log / the snapshot's read:\n"
-		"    10M deleted %.3f / %.3f (unit %.3f ms, apply %.3f ms), clumped dense %.3f / %.3f (unit %.3f ms, apply %.3f ms), sparse below the threshold %.3f / %.3f (unit %.3f ms, apply %.3f ms)\n",
-		even, even_read, even_unit * 1e3, even_t * 1e3, clumped, clumped_read, clumped_unit * 1e3, clumped_t * 1e3, below, below_read, below_unit * 1e3, below_t * 1e3);
-	// Healthy: apply 0.001 to 0.03 of a snapshot read, the log's read 1.0 to 1.2; the 8.9 s
-	// regression is about 400x the read, and a walk or copy per edit at least 100x.
-	CHECK(even < 2);          // 8.9 s on ordinal vectors
-	CHECK(clumped < 2);       // each walk at most the set's words
-	CHECK(below < 2);         // each merge at most doc_count / 64 ordinals
-	CHECK(even_read < 4);
-	CHECK(clumped_read < 4);
-	CHECK(below_read < 4);
+	const auto even = deletes(big, [](std::uint64_t o) { return o % 2 == 0; }, [](int i) { return 2 * std::uint64_t(i) * 77777 + 1; });
+	const auto clumped = deletes(big, [&](std::uint64_t o) { return o < big / 64 + 1; }, [&](int i) { return big - 1 - 2 * std::uint64_t(i); });
+	const auto below = deletes(big, [&](std::uint64_t o) { return o % 67 == 0; }, [](int i) { return 67 * std::uint64_t(i) + 1; });
+	auto print = [](const char* what, const deletion& d) {
+		std::printf("    %s: apply %llu bytes in %llu allocations (%.3f ms) against the snapshot's read %llu bytes (%.3f ms), the log's read %llu bytes (%.3f ms)\n", what,
+			(unsigned long long)d.apply.bytes, (unsigned long long)d.apply.allocations, d.apply.seconds * 1e3, (unsigned long long)d.snapshot.bytes, d.snapshot.seconds * 1e3,
+			(unsigned long long)d.log.bytes, d.log.seconds * 1e3);
+	};
+	std::printf("  128 one-ordinal delete edits on 20M documents:\n");
+	print("10M deleted", even);
+	print("clumped dense", clumped);
+	print("sparse below the threshold", below);
+	if (counts_allocations) {
+		// Healthy: the 128 edits allocate at most 0.3% of the set's decode (a delta or a merge of
+		// small runs each), the log's read 1.4% over the snapshot's; a copy of the set per edit is
+		// 128x, and a walk that collects ordinals as much.
+		auto bounded = [](const char* what, const deletion& d) {
+			const bool apply_ok = 16 * d.apply.bytes < d.snapshot.bytes, read_ok = 8 * d.log.bytes < 9 * d.snapshot.bytes;
+			if (!apply_ok || !read_ok) { std::fprintf(stderr, "  %s over its bound:%s%s\n", what, apply_ok ? "" : " the edits' allocation", read_ok ? "" : " the log's read"); }
+			CHECK(apply_ok);
+			CHECK(read_ok);
+		};
+		bounded("10M deleted", even);
+		bounded("clumped dense", clumped);
+		bounded("sparse below the threshold", below);
+	}
 
 	// SR2 at the reader's bound: a log of one-ordinal delete edits up to 2x D7's edit bound,
-	// max(R, n, S / c), replays in a small multiple of its snapshot's read, the set clumped dense
-	// (each edit's neighbour far off) or sparse just below the threshold (each edit a merge). A walk
-	// or a copy of the set per edit took 27x and 135x at 5M documents, 295x and 925x at 60M.
+	// max(R, n, S / c), replays in a small multiple of its snapshot's read allocation, the set clumped dense
+	// (each edit's neighbour far off) or sparse just below the threshold (each edit a merge). The
+	// log's read allocates under twice the snapshot's alone (healthy 1.1x to 1.13x for the edits'
+	// own decode and runs); a copy of the set per edit is E times, about 350x.
 	auto at_bound = [](std::uint64_t dc, const std::function<bool(std::uint64_t)>& dead, const std::function<std::uint64_t(std::uint64_t)>& next) {
 		log_state s;
 		s.uuid = uuid;
@@ -1232,17 +1317,22 @@ void deleted_sets() {
 			emitter.record(encode_edit(e));
 		}
 		const std::string log = emitter.bytes();
-		const double alone = fastest([&] { return seconds([&] { (void)read_log(snapshot_only, 1); }); });
-		const double whole = fastest([&] { return seconds([&] { CHECK(read_log(log, 1).edits == E); }); });
-		return std::pair{whole / alone, E};
+		const cost alone = measured([&] { (void)read_log(snapshot_only, 1); });
+		const cost whole = measured([&] { CHECK(read_log(log, 1).edits == E); });
+		return std::tuple{alone, whole, E};
 	};
 	const std::uint64_t mid = 5000000;
-	const auto [clumped_ratio, clumped_edits] = at_bound(mid, [&](std::uint64_t o) { return o < mid / 64 + 1; }, [&](std::uint64_t i) { return mid - 1 - 2 * i; });
-	const auto [sparse_ratio, sparse_edits] = at_bound(mid, [](std::uint64_t o) { return o % 67 == 0; }, [](std::uint64_t i) { return 67 * i + 1; });
-	std::printf("  the open's read at 2x D7's edit bound, against the snapshot alone (5M documents): clumped dense %llu edits %.1fx, sparse below %llu edits %.1fx\n",
-		(unsigned long long)clumped_edits, clumped_ratio, (unsigned long long)sparse_edits, sparse_ratio);
-	CHECK(clumped_ratio < 4);
-	CHECK(sparse_ratio < 4);
+	const auto [clumped_alone, clumped_whole, clumped_edits] = at_bound(mid, [&](std::uint64_t o) { return o < mid / 64 + 1; }, [&](std::uint64_t i) { return mid - 1 - 2 * i; });
+	const auto [sparse_alone, sparse_whole, sparse_edits] = at_bound(mid, [](std::uint64_t o) { return o % 67 == 0; }, [](std::uint64_t i) { return 67 * i + 1; });
+	std::printf("  the open's read at 2x D7's edit bound, against the snapshot alone (5M documents): clumped dense %llu edits, %llu bytes against %llu (%.1fx the time), sparse below %llu edits, %llu bytes against %llu (%.1fx the time)\n",
+		(unsigned long long)clumped_edits, (unsigned long long)clumped_whole.bytes, (unsigned long long)clumped_alone.bytes, clumped_whole.seconds / clumped_alone.seconds,
+		(unsigned long long)sparse_edits, (unsigned long long)sparse_whole.bytes, (unsigned long long)sparse_alone.bytes, sparse_whole.seconds / sparse_alone.seconds);
+	if (counts_allocations) {
+		// Healthy: 1.10x and 1.13x the snapshot's bytes for 350 edits; a copy of the set per edit is
+		// 350x, a copy per tenth of the edits 35x.
+		CHECK(clumped_whole.bytes < 2 * clumped_alone.bytes);
+		CHECK(sparse_whole.bytes < 2 * sparse_alone.bytes);
+	}
 }
 
 // An allocation failure anywhere in a read drops the whole state (A5, SR4): read_log returns the
@@ -1534,6 +1624,7 @@ int main(int argc, char** argv) {
 	}
 	stage("layout", layout);
 	stage("fixtures", fixtures);
+	stage("pre-term", pre_term);
 	stage("round trip", [] {
 		for (std::uint64_t seed = 1; seed <= 40; ++seed) { round_trip(seed, 60); }
 	});

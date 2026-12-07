@@ -1,0 +1,35 @@
+# Changelog
+
+Notable changes to `strata`, newest first. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the library has no releases, so
+entries are dated.
+
+## 2026-11-30
+
+### Added
+
+- The index records the term of the log entry at its applied position: `apply(const transaction&, files::position at, std::uint64_t term = 0)` and `applied_term()`. At a new position, a lower term, or another term at the applied log index, throws `std::invalid_argument`. Install adopts the source generation's term; a standalone or logged index records 0 and refuses another (docs/mechanisms/applied-term.md).
+- The manifest log carries an `applied_term` scalar after `applied_count`; the files version is 0x8000'0009. A log of 0x8000'0008 opens with term 0 and rolls over to the new version at its first commit.
+
+### Changed
+
+- `strata::group::open()` refuses a journal that holds no group under an index with state before it creates one (docs/design/journal-binding.md D4): the host's table still holds no group after the refusal, so a retry refuses the same way. Before, the open created the group, and its election could append before the position check refused.
+- `strata::group::open()` passes strata's head (P_H and the term of its entry) to consensus's gated `Driver::recover`, which refuses before Start, so a refused journal is never elected into or appended to (D3). Strata's head is H = (P_H, the applied term); the check after Start is gone. An index whose head has term 0 past position 0 (written before the applied term) is refused as predating it, a replacement snapshot owed (`group_journal_behind_test stable`, `leftover-stage`, `predates-term`). The consensus pin moves to deb12f7b.
+
+### Fixed
+
+- A `quorum` proposal placed at an index that still held an earlier term's unapplied placement on the same replica never answered, not even at a fence or close, and its task leaked; each index now keeps every waiter, and the applied entry answers them all (`group_sim_test faults 5` under LeakSanitizer).
+
+## 2026-11-25
+
+### Added
+
+- `strata::group::open()` refuses a group whose recovered log ends before its index's durable head (P_H > E: the journal put back from an earlier copy, a copy of a running data root, a plain-mode power cut on macOS, or a journal that holds no group over an index with state). It throws `group_fenced` naming both positions ("the journal is older than the index") before anything on disk changes; before, the replay skipped every new entry at or below P_H as already applied. E is consensus's `Driver::GroupState::last`, so the consensus pin moves to 6d710cb. The open's three refusals and what each leaves on disk: [docs/mechanisms/group-open.md](docs/mechanisms/group-open.md) (`group_journal_behind_test`).
+
+### Changed
+
+- An install lands the learner's index on its bundle (docs/design/journal-binding.md D5). The leader pins strata's generation at the bundle itself, not at its head: a checkpoint captures, syncs and commits in one chore item and, while a peer awaits an install, that commit is the pin. A leader whose strata is past its latest bundle starts a pinning checkpoint at SnapshotNeeded, and a publication consensus refuses `Busy` during a flight retries after the flight's release. `make_pin` refuses a bundle strata is not at, and the learner's `check_stage` refuses a staged head past its bundle. A learner restarted right after an install no longer finds its index past its log's end (`group_install_bundle_test`, `group_install_test stage-head`).
+
+### Fixed
+
+- A replica repaired by a requested reinstall can checkpoint again: its checkpoints now name consensus's application epoch, which the repair advances (`Driver::reinstall`'s `RepairCompleted`). Before, every later checkpoint was refused `InvalidCheckpoint`, so the replica's log never compacted, and once it led, D5's pinning checkpoints never published (`simulation_group_corruption`, mutant `repair-epoch-dropped`).

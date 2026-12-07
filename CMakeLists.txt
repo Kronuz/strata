@@ -8,7 +8,7 @@ include(FetchContent)
 set(TASK_ASIO OFF CACHE BOOL "" FORCE)
 # Each building block is pinned to the commit its Phase 1 gate numbers were measured at.
 FetchContent_Declare(fst GIT_REPOSITORY https://github.com/Kronuz/fst.git GIT_TAG 7338f564f7c1c6c67e9f0cc8040d68e466592fb3)
-FetchContent_Declare(task GIT_REPOSITORY https://github.com/Kronuz/task.git GIT_TAG 95798a02f68c86f070401329a05c78d326ac2579)
+FetchContent_Declare(task GIT_REPOSITORY https://github.com/Kronuz/task.git GIT_TAG 477a7d3f15a8951f2047616b834753177d838a8b)
 FetchContent_Declare(hashes GIT_REPOSITORY https://github.com/Kronuz/hashes.git GIT_TAG e3bf5b6167775f26dd14f89f210f687b0253241b)
 FetchContent_Declare(crc32c GIT_REPOSITORY https://github.com/Kronuz/crc32c.git GIT_TAG 0d5460d277170e92f33ffc148746f1a7c03eabe1)
 FetchContent_Declare(termdict GIT_REPOSITORY https://github.com/Kronuz/termdict.git GIT_TAG d7f5954ae84177c1587cc69a16a18d7911ee0501)
@@ -27,14 +27,14 @@ FetchContent_Declare(fusefilter GIT_REPOSITORY https://github.com/Kronuz/fusefil
 # coroutine seam, is what journal's turn driver runs on (no Asio).
 set(COMPLETION_TASK ON CACHE BOOL "" FORCE)
 set(COMPLETION_ASIO OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG d8b538c6778f0a1b969e42c8428995d1d29d4731)
+FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9ca83cca400ee5318f74aa480b56a4b9d4ff48ec)
 # The manifest log's block framing (manifest-log D2), and the turn log, its driver and host that a
 # logged index writes through (standalone-turn-log D1); strata::group runs on the drivers.
-FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG 9c7e31cd1c69312b93eb45f3f349d39a81b2e3cb)
+FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG a2f10bfd152f569299509105a96814d8d7ca884d)
 # Background work's threaded executor: one WorkPool per node, a WorkGroup per index.
 FetchContent_Declare(workpool GIT_REPOSITORY https://github.com/Kronuz/workpool.git GIT_TAG 640c66bfebccae811377670a265b62f4878ede8a)
 # strata::group's replication: consensus's Driver (docs/DRIVER.md, contract consensus:driver).
-FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG 6e1122cc691ddcdd3b5e527a1d4ac037cd7add57)
+FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG f6bc2785c1a04bacb9a856ef65f79a0012dde6b4)
 # fst is termdict's; strata pins it so the dictionary's bytes do not drift.
 FetchContent_MakeAvailable(fst task hashes crc32c residency varint termdict compressors fusefilter completion workpool journal consensus)
 
@@ -101,7 +101,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   enable_testing()
   # faultlab's faultfs, the crash model the tests and benches run on (faultlab/faultfs.h); it
   # reuses the completion target declared above. Every target here links it.
-  FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG e3fcfe3ca197d40e53371dffee1497708fc438b5)
+  FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 0d1d33d663ad17e1b5c1c22dcc3072eb33fb3dc9)
   FetchContent_MakeAvailable(faultlab)
   link_libraries(faultlab::faultlab)
   add_executable(fields_test test/fields_test.cc)
@@ -144,6 +144,24 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
   add_test(NAME group_install COMMAND group_install_test)
+  # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
+  add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
+  target_link_libraries(group_install_bundle_test PRIVATE strata::group)
+  foreach(case restart busy)
+    add_test(NAME group_install_bundle_${case} COMMAND group_install_bundle_test ${case})
+    set_tests_properties(group_install_bundle_${case} PROPERTIES TIMEOUT 600)
+  endforeach()
+  # C5: quorum write latency under periodic checkpoints with an install in flight
+  # (bench/group/ab.sh); STRATA_GROUP_BENCH_BASE names a directory of strata/group headers to
+  # build the same bench against as group_checkpoint_latency_base.
+  add_executable(group_checkpoint_latency bench/group/checkpoint_latency.cc)
+  target_link_libraries(group_checkpoint_latency PRIVATE strata::group)
+  set(STRATA_GROUP_BENCH_BASE "" CACHE PATH "strata/group headers for the bench's base build")
+  if(STRATA_GROUP_BENCH_BASE)
+    add_executable(group_checkpoint_latency_base bench/group/checkpoint_latency.cc)
+    target_include_directories(group_checkpoint_latency_base BEFORE PRIVATE ${STRATA_GROUP_BENCH_BASE})
+    target_link_libraries(group_checkpoint_latency_base PRIVATE strata::group)
+  endif()
   # What an idle open group holds, on real directories (A6); frames counted, the frame pool off
   # so a freed frame leaves the heap count (the pool's cache is per thread, not per group).
   add_executable(group_footprint_test test/group/footprint_test.cc)
@@ -157,6 +175,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(group_file_set_test PRIVATE strata::group)
   add_test(NAME group_file_set COMMAND group_file_set_test)
   # Apply off the loop, close and capture against apply (A5, A10); threads under TSan.
+  # An open over a log that ends before the index's durable head refuses (docs/mechanisms/group-open.md).
+  add_executable(group_journal_behind_test test/group/journal_behind_test.cc)
+  target_link_libraries(group_journal_behind_test PRIVATE strata::group)
+  foreach(case clean-stop crash missing sound stable leftover-stage predates-term)
+    add_test(NAME group_journal_behind_${case} COMMAND group_journal_behind_test ${case})
+    set_tests_properties(group_journal_behind_${case} PROPERTIES TIMEOUT 300)
+  endforeach()
+
   add_executable(group_lifetime_test test/group/lifetime_test.cc)
   target_link_libraries(group_lifetime_test PRIVATE strata::group)
   add_test(NAME group_lifetime COMMAND group_lifetime_test)

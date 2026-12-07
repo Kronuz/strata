@@ -12,7 +12,7 @@
 // close that never ends fails the test, which exits rather than hangs.
 //
 // The other closes and opens through the catalog, each a case (argv[1]; none runs them all):
-// failed-open: a recover that fences (P_b > P_H) fails the pin; the group left the loop's table
+// failed-open: a recover the gate refuses (P_b > P_H) fails the pin; the group left the loop's table
 //   and went idle before its throw, so the catalog destroys it on its lane while another group
 //   writes on the loop.
 // attach: groups open on the catalog's lane while another writes on the loop; only open() joins
@@ -324,6 +324,7 @@ public:
 	std::optional<j::EntryFootprint> entry_footprint(std::string_view n) override { return in().entry_footprint(n); }
 	std::optional<j::EntryInspection> inspect_entry(std::string_view n) override { return in().inspect_entry(n); }
 	void sync_directory() override { in().sync_directory(); }
+	void flush_device() override { in().flush_device(); }
 	void sync_files(std::span<j::File* const> f) override { in().sync_files(f); }
 	void sync_data_files(std::span<j::File* const> f) override { in().sync_data_files(f); }
 	void sync_files_and_directory(std::span<j::File* const> f) override { in().sync_files_and_directory(f); }
@@ -485,21 +486,21 @@ struct process {
 	}
 
 	// Pins `key` from the test's thread, waiting for its open; a failed open is `failed`'s, if given.
+	// The pin waits as a request does, so its waiter gets the open's failure: a polling try_pin that
+	// wakes past the failed slot's backoff starts a second open.
 	cat_t::pin pin(strata::open_intent intent = strata::open_intent::open, const std::string& key = key_of(gid), std::exception_ptr* failed = nullptr) {
 		step("pin " + key);
-		for (;;) {
-			auto r = cat->try_pin(key, strata::pin_kind::request, true, intent);
-			if (r.status == cat_t::try_status::pinned) { return std::move(r.p); }
-			if (r.status == cat_t::try_status::failed) {
-				if (failed) {
-					*failed = r.error;
-					return {};
-				}
-				check(false, "the pin's open: " + what(r.error));
+		auto s = start(request_t.ref(), [](cat_t& c, std::string k, strata::open_intent i) -> task::task<cat_t::pin> { co_return co_await c.pin_request(k, true, i); }(*cat, key, intent));
+		while (!s->done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+		if (s->error) {
+			if (failed) {
+				*failed = s->error;
 				return {};
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			check(false, "the pin's open: " + what(s->error));
+			return {};
 		}
+		return std::move(*s->value);
 	}
 	// The catalog's commit chore, as its bound, shutdown and replace closes run it: a bare strata
 	// commit under the lease, which syncs no file-set byte (D169). False when it threw. The lease
@@ -702,7 +703,8 @@ private:
 	std::thread t_;
 };
 
-// A recover that fences (strata's index lost under a bundle: P_b > P_H) fails the pin. The group
+// A recover that fences (strata's index lost under a bundle: P_b > P_H, refused at the recover
+// gate as the index older than the journal) fails the pin. The group
 // left the loop's table and went idle before open_blocking threw, so the lane destroys it while
 // another group on the loop writes; a second pin opens and fails the same way.
 void failed_open() {
@@ -726,7 +728,8 @@ void failed_open() {
 		std::exception_ptr e;
 		auto pin = p.pin(strata::open_intent::open, k, &e);
 		if (!check(!pin, "the open over a lost index failed")) { break; }
-		check(what(e).find("P_b > P_H") != std::string::npos, "the pin fails on the bundle past strata's head: " + what(e));
+		check(what(e).find("P_H = 0 (term 0) is below the recovered log's base (") != std::string::npos && what(e).find("the index is older than the journal") != std::string::npos,
+			"the pin fails at the recover gate, the index older than the journal: " + what(e));
 	}
 	check(p.failed_opens.load() == 2, "two pins opened the group and failed: " + std::to_string(p.failed_opens.load()));
 	check(w.stop() > 0, "the other group wrote meanwhile");

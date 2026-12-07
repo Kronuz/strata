@@ -171,7 +171,7 @@ void clone_file(const fs::path& from, const fs::path& to) {
 
 // The head state resealed with its last field dropped (test/index_test.cc's reseal).
 void drop_last_field(const fs::path& dir) {
-	kronuz::journal::PosixIO io(dir, 0600, kronuz::journal::PosixIOOptions{true, true});
+	kronuz::journal::PosixIO io(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 	auto m = strata::index_detail::read_state(io);
 	m.fields.truncate(m.fields.size() - 1);
 	strata::files::recount(m);
@@ -191,7 +191,7 @@ int build(const fs::path& root, std::uint64_t count, std::uint64_t docs, std::ui
 	fs::remove_all(tmpl);
 	fs::create_directories(tmpl);
 	{
-		kronuz::journal::PosixIO io(tmpl, 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(tmpl, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		auto o = options_of(arm::lazy, nullptr, nullptr);
 		auto ix = prospect::index::create(io, o, std::array<char, 16>{'e', 'a', 'g', 'e', 'r'});
 		std::mt19937_64 g(42);
@@ -258,7 +258,7 @@ void raise_nofile() {
 
 // Opens one index as the arm says.
 void open_one(slot& s, const fs::path& dir, arm a, strata::byte_budget* b, strata::reader_registry* r) {
-	s.io = std::make_unique<kronuz::journal::PosixIO>(dir, 0600, kronuz::journal::PosixIOOptions{true, true});
+	s.io = std::make_unique<kronuz::journal::PosixIO>(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 	s.ix = std::make_unique<prospect::index>(prospect::index::open(*s.io, options_of(a, b, r)));
 	if (a == arm::today || a == arm::warm) { verify_fields(*s.ix); }
 	s.rd = s.ix->reader();

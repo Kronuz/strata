@@ -573,6 +573,12 @@ std::mutex two_turns[two_keys];
 
 struct two_counts {
 	std::atomic<std::uint64_t> too_many{0}, merges{0};
+	std::mutex first_mu;
+	std::string first_failure;  // the first system_error an op ended with, for the report
+	void failed(const std::system_error& e) {
+		const std::lock_guard l(first_mu);
+		if (first_failure.empty()) { first_failure = e.what(); }
+	}
 };
 
 task::task<void> two_op(cat_t* const (&cats)[2], PW& w, std::mt19937_64& rng, cat_t::handle (&handles)[two_keys], std::vector<std::pair<int, cat_t::pin>>& held, counters& c,
@@ -639,8 +645,9 @@ task::task<void> two_op(cat_t* const (&cats)[2], PW& w, std::mt19937_64& rng, ca
 		cat.reopen(std::move(p));
 	} catch (const strata::too_many_open&) {
 		++t.too_many;
-	} catch (const std::system_error&) {
+	} catch (const std::system_error& e) {
 		++c.failed;
+		t.failed(e);
 	}
 }
 
@@ -752,6 +759,7 @@ void stress_two(bool defer, int ops, int pinners) {
 		(unsigned long long)hard_d, (unsigned long long)(sa.wake_failures + sb.wake_failures), (unsigned long long)(sa.bound_closes + sb.bound_closes),
 		(unsigned long long)w.kern.refused.load(), (unsigned long long)over.load());
 	CHECK(over == 0 && w.kern.refused == 0);   // the caps hold and the kernel's limits never answer
+	if (c.failed.load() > 0) { std::printf("stress two catalogs %s: the first failed op: %s\n", defer ? "defer_io" : "plain", t.first_failure.c_str()); }
 	CHECK(sa.passes > 0 && sb.passes > 0 && t.merges > 0);
 	// The maps cap at its hard value whatever the run's timing: with the sweeps stopped nothing demotes, so
 	// request pins held on every key take maps until the budget refuses them. The kernel's peak is exact.

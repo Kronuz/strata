@@ -6,9 +6,20 @@
 namespace strata {
 
 template <class Layout>
-verdict basic_index<Layout>::apply(const transaction& t, files::position at) {
+verdict basic_index<Layout>::apply(const transaction& t, files::position at, std::uint64_t term) {
 	const writer_scope leased{*this, opts_.defer_io};
 	live();
+	const auto refuse = [&](const char* why) {
+		throw std::invalid_argument("strata: apply at {" + std::to_string(at.index) + ", " + std::to_string(at.applied) + "} with term " + std::to_string(term) + ": " +
+			why);
+	};
+	// A term names a replicated log's entry: a standalone or logged index records none.
+	if (term && (at == files::position{} || logged_)) { refuse("a standalone or logged index records no term"); }
+	if (at > cur_.applied) {
+		// A log's terms never decrease, and one entry has one term.
+		if (term < cur_.applied_term) { refuse("below the applied term"); }
+		if (at.index == cur_.applied.index && term != cur_.applied_term) { refuse("another term at the applied log index"); }
+	}
 	const bool logs = logged_ && at == files::position{};
 	std::string cmd;
 	if constexpr (command::loggable<Layout>) {
@@ -106,6 +117,7 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at) {
 	if (at != files::position{}) {
 		assert(at > cur_.applied);  // the applied position never moves back
 		cur_.applied = at;
+		cur_.applied_term = term;  // with its position, so one commit's edit carries both
 		changed();  // a rejected transaction moves the position too (SR-D16)
 		if (logged_ && v.result == verdict::accepted) { logged_->replayed(visible_); }  // replay: durable
 	}

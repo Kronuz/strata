@@ -345,6 +345,7 @@ struct log_state {
 	std::array<char, 16> uuid{};
 	std::uint64_t generation = 0;
 	std::uint64_t revision = 0, last_docid = 0, next_segment = 1, applied_index = 0, applied_count = 0, schema_version = 0;
+	std::uint64_t applied_term = 0;  // the term of the log entry at applied(); 0 standalone or logged
 	std::uint64_t configured = 0, mask = 0, min_version = 0, max_version = 0;  // versions fit 32 bits
 	std::uint64_t doc_count = 0, total_length = 0, live_count = 0, live_length = 0;
 	std::vector<std::uint64_t> pins;  // ascending
@@ -360,12 +361,17 @@ struct log_state {
 
 // The scalars in record order: an edit's presence mask has bit i for log_scalars[i].
 namespace log_scalar {
-inline constexpr unsigned revision = 0, last_docid = 1, next_segment = 2, applied_index = 3, applied_count = 4, schema_version = 5, configured = 6, mask = 7,
-	min_version = 8, max_version = 9, doc_count = 10, total_length = 11, live_count = 12, live_length = 13, count = 14;
+inline constexpr unsigned revision = 0, last_docid = 1, next_segment = 2, applied_index = 3, applied_count = 4, applied_term = 5, schema_version = 6,
+	configured = 7, mask = 8, min_version = 9, max_version = 10, doc_count = 11, total_length = 12, live_count = 13, live_length = 14, count = 15;
 }
 inline constexpr std::uint64_t log_state::* log_scalars[log_scalar::count] = {&log_state::revision, &log_state::last_docid, &log_state::next_segment,
-	&log_state::applied_index, &log_state::applied_count, &log_state::schema_version, &log_state::configured, &log_state::mask, &log_state::min_version,
-	&log_state::max_version, &log_state::doc_count, &log_state::total_length, &log_state::live_count, &log_state::live_length};
+	&log_state::applied_index, &log_state::applied_count, &log_state::applied_term, &log_state::schema_version, &log_state::configured, &log_state::mask,
+	&log_state::min_version, &log_state::max_version, &log_state::doc_count, &log_state::total_length, &log_state::live_count, &log_state::live_length};
+
+// The files version before applied_term (docs/mechanisms/applied-term.md): its records lack that
+// scalar, so a log of it reads with term 0, and the open owes a rollover to this version.
+inline constexpr std::uint64_t pre_term_version = 0x8000'0008;
+static_assert(version != pre_term_version);
 
 // An edit's sections, in record order: its section mask has bit i for section i.
 namespace log_section {
@@ -608,6 +614,17 @@ inline std::uint64_t get_version(reader& in) {
 	return v;
 }
 
+// Whether records of files version `v` carry scalar i: pre_term_version's lack applied_term.
+inline constexpr bool carries(std::uint64_t v, unsigned i) noexcept { return v != pre_term_version || i != log_scalar::applied_term; }
+// An edit's scalar mask of files version `v` in this version's bit order, or nullopt for a bit past
+// that version's scalars.
+inline std::optional<std::uint64_t> scalar_mask(std::uint64_t raw, std::uint64_t v) noexcept {
+	if (v != pre_term_version) { return raw >> log_scalar::count ? std::nullopt : std::optional(raw); }
+	if (raw >> (log_scalar::count - 1)) { return std::nullopt; }
+	const std::uint64_t low = (std::uint64_t(1) << log_scalar::applied_term) - 1;
+	return (raw & low) | (raw & ~low) << 1;
+}
+
 }  // namespace log_detail
 
 // Sets a state's sizes from its sections: for a state built by hand.
@@ -765,18 +782,20 @@ inline log_header record_header(std::string_view record) {
 
 // Decodes a snapshot and checks it: readability first (the files version, then the mask and
 // segment versions against `r`), every count bounded by the bytes left, then the values; damage
-// is corrupt_index.
-inline log_state decode_snapshot(std::string_view record, const readable_by& r = {}) {
+// is corrupt_index. It reads this files version and pre_term_version, and sets `files_version`.
+inline log_state decode_snapshot(std::string_view record, const readable_by& r = {}, std::uint64_t* files_version = nullptr) {
 	using namespace log_detail;
 	reader in(record, "manifest log");
 	if (in.get() != std::uint64_t(log_kind::snapshot)) { in.bad("not a snapshot"); }
 	log_state s;
 	s.generation = in.get();
 	if (s.generation == 0) { in.bad("generation"); }
-	if (const std::uint64_t v = in.get(); v != version) { throw unsupported_index("manifest log: version " + std::to_string(v)); }
+	const std::uint64_t v = in.get();
+	if (v != version && v != pre_term_version) { throw unsupported_index("manifest log: version " + std::to_string(v)); }
+	if (files_version) { *files_version = v; }
 	std::memcpy(s.uuid.data(), in.bytes(16).data(), 16);
 	for (unsigned i = 0; i < log_scalar::count; ++i) {
-		s.*log_scalars[i] = i == log_scalar::min_version || i == log_scalar::max_version ? get_version(in) : in.get();
+		if (carries(v, i)) { s.*log_scalars[i] = i == log_scalar::min_version || i == log_scalar::max_version ? get_version(in) : in.get(); }
 	}
 	check_readable(s.mask, s.min_version, s.max_version, r);
 	std::uint64_t prev = 0;
@@ -815,10 +834,10 @@ inline log_state decode_snapshot(std::string_view record, const readable_by& r =
 	return s;
 }
 
-// Decodes an edit: readability first (a carried mask or segment version against `r`), every
-// count bounded by the bytes left, then the values in record order. What depends on the state
-// it applies to is apply()'s.
-inline log_edit decode_edit(std::string_view record, const readable_by& r = {}) {
+// Decodes an edit of files version `v` (its log's snapshot's): readability first (a carried mask
+// or segment version against `r`), every count bounded by the bytes left, then the values in
+// record order. What depends on the state it applies to is apply()'s.
+inline log_edit decode_edit(std::string_view record, const readable_by& r = {}, std::uint64_t v = version) {
 	using namespace log_detail;
 	namespace sec = log_section;
 	reader in(record, "manifest log");
@@ -826,8 +845,9 @@ inline log_edit decode_edit(std::string_view record, const readable_by& r = {}) 
 	log_edit e;
 	e.generation = in.get();
 	if (e.generation == 0) { in.bad("generation"); }
-	const std::uint64_t scalars = in.get();
-	if (scalars >> log_scalar::count) { in.bad("scalar mask"); }
+	const std::optional<std::uint64_t> mask = scalar_mask(in.get(), v);
+	if (!mask) { in.bad("scalar mask"); }
+	const std::uint64_t scalars = *mask;
 	e.scalars = std::uint32_t(scalars);
 	for (unsigned i = 0; i < log_scalar::count; ++i) {
 		if (scalars >> i & 1) { e.values[i] = i == log_scalar::min_version || i == log_scalar::max_version ? get_version(in) : in.get(); }
@@ -1168,6 +1188,7 @@ struct log_read {
 	std::uint64_t edits = 0;    // edits replayed after the snapshot
 	bool dirty = false;         // a torn tail was dropped (D6.4): the next commit rolls over
 	std::uint64_t damaged = 0;  // with `to`: the generation whose record is damaged past it, else 0
+	std::uint64_t version = 0;  // its snapshot's files version: another than `version` owes a rollover
 };
 
 // Reads manifest-<g> (D6.2 to D6.4, D6.8): journal's scan and tail rule, then the caller's rules.
@@ -1188,12 +1209,12 @@ inline log_read read_log(std::string_view bytes, std::uint64_t g, const readable
 	const fr::Scan scan = fr::scan(bytes, log_stream(uuid, g));
 	if (scan.records.empty()) { bad("no whole snapshot"); }  // D6.3
 	log_read out;
-	out.state = decode_snapshot(scan.records[0].bytes, r);
+	out.state = decode_snapshot(scan.records[0].bytes, r, &out.version);
 	if (out.state.generation != g) { bad("snapshot generation differs from its log"); }
 	if (out.state.uuid != uuid) { bad("snapshot UUID differs from its blocks"); }
 	out.end = scan.records[0].end;
 	for (std::size_t i = 1; i < scan.records.size() && !(to && out.state.generation == *to); ++i) {
-		apply(out.state, decode_edit(scan.records[i].bytes, r));
+		apply(out.state, decode_edit(scan.records[i].bytes, r, out.version));
 		out.end = scan.records[i].end;
 		++out.edits;
 		if (!log_within(out.state, out.end, out.edits, 2)) { bad("past its bounds at generation " + std::to_string(out.state.generation)); }

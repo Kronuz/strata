@@ -15,6 +15,7 @@
 #include "strata/core/manifest_log.hh"
 #include "strata/core/hazard.hh"
 #include "strata/core/index_ledger.hh"
+#include "strata/core/key_ranges.hh"
 #include "strata/core/merge.hh"
 #include "strata/core/merge_policy.hh"
 #include "strata/core/owner.hh"
@@ -450,26 +451,29 @@ private:
 
 // A logged index's open record and its V (standalone-turn-log D3, D4), shared with the turn
 // loop's sealer and watcher so that it outlives the index's moves. The owner appends under `mu`,
-// and the loop seals and reports durability under it; V is stored with release.
+// and the loop seals and reports durability under it; V is stored with release. Every record
+// joined and not yet sealed is charged to the log's admission bound (rocksdb-parity D7) at its
+// record_cost, and a seal discharges it.
 struct log_state {
 	struct closed_record {
 		std::uint64_t sequence = 0, through = 0;
 		std::string payload;
 		kronuz::journal::TurnRecordKind kind = kronuz::journal::TurnRecordKind::Batch;
 		std::uint64_t covers = 0;  // a checkpoint's: the group's last record its state includes
+		std::uint64_t charge = 0, pass = 0;  // its record_cost, charged to the log, and the log's pass then
 	};
 	std::mutex mu;
+	turn_sealer* log = nullptr;
 	std::uint64_t group = 0, command_bytes = 0;
 	std::uint32_t block = 0;
 	std::uint64_t next = 1;  // the sequence the next record takes: the group's last staged plus one
-	// The open record: its sequence (0: none open), its transactions and their bytes, and V once
-	// it is durable.
-	std::uint64_t open = 0, count = 0, through = 0;
+	// The open record: its sequence (0: none open), its transactions and their bytes, V once it is
+	// durable, its charge and the log's pass when it opened.
+	std::uint64_t open = 0, count = 0, through = 0, open_charge = 0, open_pass = 0;
 	std::string body;
 	std::deque<closed_record> closed;                            // records the size cap closed, oldest first
 	std::deque<std::pair<std::uint64_t, std::uint64_t>> sealed;  // (sequence, V) staged, not yet durable
 	std::atomic<std::uint64_t> synced{0};                        // the last durable sequence
-	std::atomic<std::uint64_t> handed{0};                        // the last sequence sealed into a turn
 	std::atomic<std::uint64_t> visible{0};                       // V
 	std::shared_ptr<std::atomic<std::uint64_t>> readers;         // the readers' V, once reader()
 	// The owner's: X of the last checkpoint record staged or recovered, and the command bytes
@@ -481,23 +485,31 @@ struct log_state {
 	std::uint64_t last_checkpoint = 0;
 	std::string checkpoint_payload;
 
-	// Records of a group one turn seals: seal() hands one, the driver's repeat calls get nothing.
-	static constexpr std::size_t turn_records = 1;
 	struct joined {
-		bool opened = false;    // it opened a record, so the loop is woken
-		std::uint64_t full = 0;  // not joined: the open record to wait for, until it is sealed
+		bool opened = false;     // it opened a record, so the loop is woken
+		std::uint64_t wait = 0;  // not joined: the charge the log's bound had no room for
 	};
+	static std::uint64_t cost(std::uint64_t payload) noexcept { return kronuz::journal::turn_log_detail::record_cost(payload); }
 	// The append (D3, F3), in one critical section: the position {s, j} taken, the command
 	// appended, and `applied` set to it. A record that the command would take past the command
-	// size closes first, unless the unsealed records already fill a turn: the window of applied
-	// transactions not durable stays one barrier plus one write (D4), and their bytes bounded.
-	joined join(std::string_view cmd, std::uint64_t v, files::position& applied) {
+	// size, or that a seal pass begun since it opened may take, closes first. The record's growth
+	// is charged to the log first (D7): past its bound the command waits, neither joined nor
+	// applied, so the window of applied transactions not durable stays one barrier plus one turn
+	// (D4), and their bytes bounded per log.
+	joined join(std::string_view cmd, std::uint64_t v, files::position& applied, turn_sealer::ticket& t) {
 		const std::lock_guard lock(mu);
-		if (count && command::batch_bytes(count + 1, body.size() + command::detail::leb_bytes(cmd.size()) + cmd.size()) > command_bytes) {
-			if (closed.size() + 1 >= turn_records) { return {false, open}; }
-			closed.push_back({open, through, command::batch_payload(count, body)});
-			body.clear();
-			count = 0;
+		const std::uint64_t add = command::detail::leb_bytes(cmd.size()) + cmd.size();
+		for (;;) {
+			const std::uint64_t pass = log->pass();
+			if (count && (open_pass != pass || command::batch_bytes(count + 1, body.size() + add) > command_bytes)) { close_open(); }
+			const std::uint64_t grown = cost(command::batch_bytes(count + 1, body.size() + add));
+			if (!t.admit(grown - open_charge)) { return {false, grown - open_charge}; }
+			if (log->pass() == pass) {
+				open_pass = pass;
+				open_charge = grown;
+				break;
+			}
+			log->discharge(grown - open_charge);  // a pass began: the open record may be its, so it closes
 		}
 		const bool opened = count == 0;
 		if (opened) { open = next++; }
@@ -511,19 +523,16 @@ struct log_state {
 		return {opened, 0};
 	}
 	// A chunk of a transaction past the command size (rocksdb-parity A3): a record of its own,
-	// after the open batch closes, with the same turn bound. Only the last moves `applied`, and
-	// `v` is the V its durability gives, so V passes the transaction once every chunk is durable.
-	joined join_chunk(std::string_view bytes, command::chunk_place p, std::uint64_t v, files::position& applied) {
+	// after the open batch closes, under the same bound. Only the last moves `applied`, and `v` is
+	// the V its durability gives, so V passes the transaction once every chunk is durable.
+	joined join_chunk(std::string_view bytes, command::chunk_place p, std::uint64_t v, files::position& applied, turn_sealer::ticket& t) {
 		const std::lock_guard lock(mu);
-		if (count) {
-			if (closed.size() + 1 >= turn_records) { return {false, open}; }
-			closed.push_back({open, through, command::batch_payload(count, body)});
-			body.clear();
-			count = 0;
-		}
-		if (closed.size() >= turn_records) { return {false, closed.back().sequence}; }
+		if (count) { close_open(); }
+		const std::uint64_t c = cost(command::chunk_overhead + bytes.size());
+		const auto pass = admit(t, c);
+		if (!pass) { return {false, c}; }
 		const std::uint64_t s = next++;
-		closed.push_back({s, v, command::chunk_payload(p, bytes)});
+		closed.push_back({s, v, command::chunk_payload(p, bytes), kronuz::journal::TurnRecordKind::Batch, 0, c, *pass});
 		logged_bytes += bytes.size();
 		if (p == command::chunk_place::last) {
 			assert((files::position{s, 1} > applied));
@@ -531,47 +540,64 @@ struct log_state {
 		}
 		return {true, 0};
 	}
-	// The sealer (D3), called by the driver each turn: the next whole record, oldest first, if it
-	// frames within `room` (turn_framed_bytes bounds the driver's record_cost), and none while the
-	// last one handed is not durable, so a turn takes turn_records of the group (D4's window).
+	// The sealer (D3, D7), called by the driver each turn and again while it returns records: the
+	// next whole record, oldest first, admitted before this pass began, if its record_cost fits
+	// `room` (the driver's own check); its charge leaves the log's bound.
 	std::optional<kronuz::journal::TurnRecord> seal(std::uint64_t room, bool first) {
 		const std::lock_guard lock(mu);
-		if (handed.load(std::memory_order_relaxed) > synced.load(std::memory_order_relaxed)) { return std::nullopt; }
 		kronuz::journal::TurnRecord r;
 		r.group = group;
 		r.kind = kronuz::journal::TurnRecordKind::Batch;
+		const std::uint64_t now = log->pass();
 		if (!closed.empty()) {
 			closed_record& c = closed.front();
-			if (!first && turn_framed_bytes(c.payload.size(), block) > room) { return std::nullopt; }
+			if (c.pass >= now || (!first && cost(c.payload.size()) > room)) { return std::nullopt; }
 			r.sequence = c.sequence;
 			r.kind = c.kind;
 			r.covers = c.covers;
 			r.payload = std::move(c.payload);
 			sealed.emplace_back(c.sequence, c.through);
+			log->discharge(c.charge);
+			log->sealed_since(c.pass);
 			closed.pop_front();
-			handed.store(r.sequence, std::memory_order_release);
 			return r;
 		}
-		if (!count || (!first && turn_framed_bytes(command::batch_bytes(count, body.size()), block) > room)) { return std::nullopt; }
+		if (!count || open_pass >= now || (!first && cost(command::batch_bytes(count, body.size())) > room)) { return std::nullopt; }
 		r.sequence = open;
 		r.payload = command::batch_payload(count, body);
 		sealed.emplace_back(open, through);
+		log->discharge(open_charge);
+		log->sealed_since(open_pass);
 		body.clear();
 		count = 0;
 		open = 0;
-		handed.store(r.sequence, std::memory_order_release);
+		open_charge = 0;
 		return r;
+	}
+	// The group left the log with records unsealed (a fenced or failed index): their charges leave
+	// the bound.
+	void drop_charges() noexcept {
+		const std::lock_guard lock(mu);
+		std::uint64_t c = open_charge;
+		for (auto& r : closed) { c += std::exchange(r.charge, 0); }
+		open_charge = 0;
+		if (log && c) { log->discharge(c); }
 	}
 	// The checkpoint record (D5 step 4) at the next sequence, with every batch durable, so it
 	// supersedes only records the head at X covers: the owner holds the lease from the seal on.
-	void checkpoint(std::string payload, files::position x, std::uint64_t v) {
+	// Under the log's bound as a join is: returns the charge it waits for, else 0.
+	std::uint64_t checkpoint(const std::string& payload, files::position x, std::uint64_t v, turn_sealer::ticket& t) {
 		const std::lock_guard lock(mu);
 		if (open || !closed.empty() || x.index + 1 != next) { throw std::logic_error("strata: a checkpoint record with batches not yet durable"); }
+		const std::uint64_t c = cost(payload.size());
+		const auto pass = admit(t, c);
+		if (!pass) { return c; }
 		checkpoint_payload = payload;
 		last_checkpoint = next;
-		closed.push_back({next++, v, std::move(payload), kronuz::journal::TurnRecordKind::Checkpoint, x.index});
+		closed.push_back({next++, v, payload, kronuz::journal::TurnRecordKind::Checkpoint, x.index, c, *pass});
 		checkpointed = x;
 		logged_bytes = 0;
+		return 0;
 	}
 	// The watcher's step (D4): the records through `s` are durable, so V covers their
 	// transactions. Takes no lease.
@@ -597,6 +623,20 @@ struct log_state {
 	}
 
 private:
+	// Under mu: a new record of `c` charged, and the pass it belongs to, read after the charge (a
+	// pass begun before it counted the record, one begun after leaves it to the next).
+	std::optional<std::uint64_t> admit(turn_sealer::ticket& t, std::uint64_t c) {
+		if (!t.admit(c)) { return std::nullopt; }
+		return log->pass();
+	}
+	// Under mu: the open record closes, its charge with it.
+	void close_open() {
+		closed.push_back({open, through, command::batch_payload(count, body), kronuz::journal::TurnRecordKind::Batch, 0, open_charge, open_pass});
+		body.clear();
+		count = 0;
+		open = 0;
+		open_charge = 0;
+	}
 	void publish(std::uint64_t v) {
 		visible.store(v, std::memory_order_release);
 		if (readers) { readers->store(v, std::memory_order_release); }
@@ -757,7 +797,7 @@ struct basic_index_options {
 	std::uint64_t reclaim_step = 16 << 20;
 	std::uint64_t reclaim_slice = 64 << 20;
 	std::uint64_t reclaim_cap = 64 << 20;
-	merge_policy policy;
+	merge_policy policy{.max_runs = segment_policy<Layout>::max_runs};  // the layout's run cap
 	// Reordering at merge (docs/design/reordering.md D4): `force_merge` reorders the merges
 	// force_merge() runs, as Lucene's BP reorderer does; `merges` also every merge whose
 	// output holds at least `reorder_min_docs` live documents.
@@ -908,7 +948,11 @@ public:
 	// A logged index (options::log) given no position logs an accepted transaction (standalone-turn-log
 	// D2, D3): its command joins the group's open record, or past options::command_bytes streams as
 	// chunk records (rocksdb-parity A3), and the position it takes there becomes the applied one.
-	verdict apply(const transaction& t, files::position at);
+	// `term` is the term of the log entry at `at`, recorded with it (applied_term()); 0 for a
+	// standalone or logged index, which refuses any other. At a new position, a term below the
+	// applied one, or another term at the applied log index, throws std::invalid_argument before
+	// anything changes: a log's terms never decrease, and one entry has one term.
+	verdict apply(const transaction& t, files::position at, std::uint64_t term = 0);
 
 	// A logged index's V (D4): what its log made durable, and its group's last durable sequence.
 	std::uint64_t logged_visible() const noexcept { return logged_ ? logged_->visible.load(std::memory_order_acquire) : visible_; }
@@ -1400,6 +1444,9 @@ public:
 	std::uint64_t last_docid() const noexcept { return cur_.last_docid; }
 	// The applied position, committed or not; the head's is manifest().applied().
 	files::position applied() const noexcept { return cur_.applied; }
+	// The term apply() recorded with applied(), or an install adopted with it; the head's is
+	// manifest().applied_term (docs/mechanisms/applied-term.md).
+	std::uint64_t applied_term() const noexcept { return cur_.applied_term; }
 	std::uint64_t schema_version() const noexcept { return cur_.schema_version; }
 	const std::map<std::string, std::string>& metadata() const noexcept { return meta_; }
 	// The field table as of the last applied transaction (never an in-flight one: apply runs on the
@@ -2200,9 +2247,6 @@ private:
 	// only the last chunk's record moves the applied position and V.
 	void join_chunks(std::string_view cmd)
 		requires(command::loggable<Layout>);
-	// Until the loop hands record `s` to a turn: the unsealed records then leave room.
-	void await_sealed(std::uint64_t s)
-		requires(command::loggable<Layout>);
 	// No flush publishes above V (D4, F5): a logged index's flush, and its pending deletes' move
 	// into segment bits, wait first until the log is durable through the applied position.
 	void await_log();
@@ -2590,6 +2634,15 @@ private:
 
 	// A key's live copy: the buffers' key maps newest first, then segments newest first.
 	copy lookup_key(std::string_view key) const;
+	// Rebuilds ranges_ from segs_; called right after every change to segs_ or its records.
+	void index_ranges() noexcept;
+	// The segments a key's lookup probes, as owned_segments lists them (get_segments' Segs).
+	struct probed_segments {
+		const std::vector<std::shared_ptr<open_segment>>& segs;
+		key_ranges::probes p;
+		std::size_t size() const noexcept { return p.size(); }
+		segment_view operator[](std::size_t i) const noexcept { return owned_segments{segs}[p[i]]; }
+	};
 	// A copy's key, when the buffer holds it; a segment's is not recoverable from its ordinal.
 	std::string_view key_of_copy(const copy& c) const;
 
@@ -2879,6 +2932,7 @@ private:
 		std::array<char, 16> uuid{};
 		std::uint64_t last_docid = 0, next_segment = 1, schema_version = 0, configured = 0;
 		files::position applied;
+		std::uint64_t applied_term = 0;  // the term of the entry at `applied`
 	} cur_;
 	// The current log (manifest-log D1, D4): its descriptor while hot, its appender, the generation
 	// of its snapshot (0: none yet), its end and the edits it holds; a rollover is owed by the first
@@ -2893,6 +2947,7 @@ private:
 	std::vector<std::pair<std::uint64_t, std::uint64_t>> deleted_since_;
 	std::set<std::string> meta_since_;
 	std::vector<std::shared_ptr<open_segment>> segs_;  // by id, as the manifest lists them; a background merge shares its sources
+	key_ranges ranges_;  // segs_' mapped key ranges, for lookups (D9)
 	std::vector<std::shared_ptr<merge_job>> pending_;  // handed to the executor, oldest first
 	// The buffers (D18's stage 2, write-buffer D3, D8): the active one takes writes; frozen ones,
 	// oldest first, wait for their flush. In an inverting layout each holds its inverter.

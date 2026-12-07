@@ -92,17 +92,14 @@ std::uint64_t basic_index<Layout>::seal_log(std::uint64_t durable)
 	requires(command::loggable<Layout>)
 {
 	auto st = std::make_shared<index_detail::log_state>();
+	st->log = opts_.log;
 	st->group = opts_.log_group;
 	st->command_bytes = opts_.command_bytes;
 	st->block = opts_.log->block_bytes();
 	st->visible.store(visible_, std::memory_order_relaxed);
 	const std::uint64_t staged = opts_.log->seal(
 		st->group,
-		[st, log = opts_.log](std::uint64_t room, bool first) {
-			auto r = st->seal(room, first);
-			if (r) { log->sealed(); }
-			return r;
-		},
+		[st](std::uint64_t room, bool first) { return st->seal(room, first); },
 		[st](std::uint64_t s) { st->durable_through(s); }, st.get());
 	st->synced.store(std::min(staged, durable), std::memory_order_release);
 	st->next = staged + 1;
@@ -254,7 +251,14 @@ void basic_index<Layout>::stage_checkpoint(bool force) {
 		cp.uuid = m_.uuid;
 		cp.generation = m_.generation;
 		cp.at = x;
-		logged_->checkpoint(command::encode_checkpoint(cp), x, visible_);
+		const std::string payload = command::encode_checkpoint(cp);
+		try {
+			turn_sealer::ticket t(*opts_.log);
+			while (const std::uint64_t wait = logged_->checkpoint(payload, x, visible_, t)) { t.await(logged_->group, wait); }
+		} catch (...) {
+			fenced_ = true;  // the log failed or the group closed while the record waited (D9)
+			throw;
+		}
 		count_writing(false);
 		join_owed_ = false;
 		opts_.log->wake();
@@ -265,7 +269,10 @@ template <class Layout>
 void basic_index<Layout>::detach_log() noexcept {
 	if constexpr (command::loggable<Layout>) {
 		count_writing(false);
-		if (logged_ && opts_.log) { opts_.log->unseal(logged_->group, logged_.get()); }
+		if (logged_ && opts_.log) {
+			opts_.log->unseal(logged_->group, logged_.get());
+			logged_->drop_charges();
+		}
 	}
 	logged_.reset();
 }
@@ -279,13 +286,14 @@ void basic_index<Layout>::join_log(std::string_view cmd) {
 			if (cmd.size() > logged_->command_bytes) {
 				join_chunks(cmd);
 			} else {
+				turn_sealer::ticket t(*opts_.log);
 				for (;;) {
-					const auto j = logged_->join(cmd, visible_, cur_.applied);
-					if (!j.full) {
+					const auto j = logged_->join(cmd, visible_, cur_.applied, t);
+					if (!j.wait) {
 						opened = j.opened;
 						break;
 					}
-					await_sealed(j.full);
+					t.await(logged_->group, j.wait);
 				}
 			}
 		} catch (...) {
@@ -306,22 +314,14 @@ void basic_index<Layout>::join_chunks(std::string_view cmd)
 	for (std::uint64_t at = 0; at < cmd.size(); at += room) {
 		const bool last = cmd.size() - at <= room;
 		const command::chunk_place p = at == 0 ? command::chunk_place::first : last ? command::chunk_place::last : command::chunk_place::middle;
+		turn_sealer::ticket t(*opts_.log);
 		for (;;) {
-			const auto j = logged_->join_chunk(cmd.substr(at, room), p, last ? visible_ : visible_ - 1, cur_.applied);
-			if (!j.full) { break; }
-			await_sealed(j.full);
+			const auto j = logged_->join_chunk(cmd.substr(at, room), p, last ? visible_ : visible_ - 1, cur_.applied, t);
+			if (!j.wait) { break; }
+			t.await(logged_->group, j.wait);
 		}
 		opts_.log->joined(true);
 	}
-}
-
-template <class Layout>
-void basic_index<Layout>::await_sealed(std::uint64_t s)
-	requires(command::loggable<Layout>)
-{
-	opts_.log->joined(false);  // a full record seals next turn: it need not wait for this writer
-	const auto* st = logged_.get();
-	opts_.log->await_sealed(logged_->group, [st, s] { return st->handed.load(std::memory_order_acquire) >= s; });
 }
 
 template <class Layout>

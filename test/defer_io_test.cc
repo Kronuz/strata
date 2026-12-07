@@ -335,6 +335,7 @@ void merge_publication_owed(bool defer) {
 	o.readers = &reg;
 	o.policy.segments_per_tier = 2;
 	o.policy.floor_bytes = 1;
+	o.policy.max_runs = 0;  // ordered keys would make runs: the tiers alone, as these tests count
 	auto ix = kv_index::create(io, o, uuid_of("merge-owed"));
 	for (int s = 0; s < 4; ++s) {
 		for (int i = 0; i < 8; ++i) { CHECK(accepted(ix.apply(tx({replace(key_of(std::size_t(s * 8 + i)), "v" + std::to_string(s))}), {}))); }
@@ -503,7 +504,7 @@ void default_path_unchanged() {
 	CHECK(verdicts == "000000000000000000000000000000000000000000000000000000000000000000000000000000000000005555555555555541");
 	CHECK(fs.mutations() == 117);
 	// The lane's 1 KiB chunks past a 6000 B share flush at main's points: main's files and digest.
-	CHECK(h == 0xe04059979dae3312ull);  // the logs carry files::version (0x8000'0008)
+	CHECK(h == 0x8fcbdf80c350de1aull);  // the logs carry files::version (0x8000'0009)
 	CHECK(ix.digest() == 0x3f5d4f60c257eac3ull);
 	std::printf("default path unchanged: ok\n");
 }
@@ -527,6 +528,7 @@ void chore_waits_on_merge_chore(unsigned threads, unsigned reserve, unsigned wid
 	o.background = &ex;
 	o.policy.segments_per_tier = 2;
 	o.policy.floor_bytes = 1;
+	o.policy.max_runs = 0;  // ordered keys would make runs: the tiers alone, as these tests count
 	auto ix = kv_index::create(io, o, uuid_of("chore-wait"));
 	for (int s = 0; s < 4; ++s) {
 		for (int i = 0; i < 8; ++i) { CHECK(accepted(ix.apply(tx({replace(key_of(std::size_t(s * 8 + i)), "v" + std::to_string(s))}), {}))); }

@@ -7,8 +7,9 @@
 // and leaving (T6; t6w: a waiter across a close and reopen, and recovery over the retired
 // sequence), one write and one sync per acknowledgement (M1), a served loop with group commit, a
 // checkpointing writer and a reader (the TSan case), a writer outrunning slow barriers (lag: D4's
-// window), and another build's record failing the open (t9o).
-// Usage: standalone_turn_log_test [--seeds N] [codec|t9o|t11|t12|t4|t1|t1r|t2|t3|t5|t5d|t5b|t6|t6w|t7|t7b|t8|t10|m1|served|lag]...;
+// window), room a drop or a join's retry frees waking the bound's waiters (wake, wake_retry), and
+// another build's record failing the open (t9o).
+// Usage: standalone_turn_log_test [--seeds N] [codec|t9o|t11|t12|t4|t1|t1r|t2|t3|t5|t5d|t5b|t6|t6w|t7|t7b|t8|t10|m1|served|lag|wake|wake_retry]...;
 // none runs every case. --seeds sets T1's power-loss seeds per crash point (default 8).
 #include "kv_test.hh"
 #include "strata/core/command.hh"
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <thread>
 
 namespace {
@@ -80,6 +82,7 @@ public:
 	std::optional<jr::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(path(n)); }
 	void order_files_and_directory(std::span<jr::File* const> files) override { io_.order_files_and_directory(files); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	std::unique_ptr<jr::DirectoryCursor> scan_directory() override {
 		std::vector<std::string> names;
 		for (auto c = io_.scan_directory(); auto n = c->next();) {
@@ -1173,14 +1176,14 @@ void t8() {
 	CHECK(ix.applied() == (files::position{s0 + 2, 1}) && ix.get("big"));
 	while (h.sealer.turn()) {}
 	CHECK(ix.log_synced() == s0 + 2);
-	// Two loop-mates each near command_bytes: the turn budget splits them across two turns.
+	// Two loop-mates each near command_bytes: the log's admission bound (rocksdb-parity D7) holds
+	// one turn's room, so the second join waits, writing the first one's turn inline.
 	const std::string near(small_command - 64, 'y');
-	CHECK(ix.apply(tx({replace("a", near)}), {}).result == verdict::accepted);
-	CHECK(mate.apply(tx({replace("b", near)}), {}).result == verdict::accepted);
 	const auto barriers = [&] { return h.driver.log().stats().barriers; };
+	CHECK(ix.apply(tx({replace("a", near)}), {}).result == verdict::accepted);
 	const std::uint64_t b0 = barriers();
-	CHECK(h.sealer.turn());
-	CHECK(barriers() == b0 + 1 && (ix.log_synced() == s0 + 3) != (mate.log_synced() == 2));
+	CHECK(mate.apply(tx({replace("b", near)}), {}).result == verdict::accepted);
+	CHECK(barriers() == b0 + 1 && ix.log_synced() == s0 + 3 && mate.log_synced() == 1);
 	CHECK(h.sealer.turn());
 	CHECK(barriers() == b0 + 2 && ix.log_synced() == s0 + 3 && mate.log_synced() == 2 && !h.sealer.turn());
 }
@@ -1339,8 +1342,8 @@ void rival() {
 // --- lag: a writer that outruns slow barriers (D4's window, D107) ------------------------------
 
 // Records close many times per barrier unless apply waits: the log stays within one turn in
-// flight and one open record of the applied position, so the ack=none window is one barrier plus
-// one write and the unsealed bytes one command.
+// flight and the records its admission bound holds (rocksdb-parity D7), so the ack=none window is
+// one barrier plus one turn and the unsealed bytes one turn's room.
 void lag() {
 	constexpr int n = 4000;
 	fl::filesystem fs;
@@ -1367,7 +1370,120 @@ void lag() {
 	std::printf("lag: %d transactions, %llu records, %llu turns, worst lag %llu records\n", n, (unsigned long long)records, (unsigned long long)turns,
 		(unsigned long long)worst);
 	CHECK(records > 64);  // the writer closed records throughout
-	CHECK(worst <= 2);
+	// In flight and admitted, each at most the bound's records: those a full command closed (over
+	// half a command each), one a pass closed, and a turn's first, which may pass the bound.
+	CHECK(worst <= 2 * (h.sealer.admission_bound() / jr::turn_log_detail::record_cost(small_command / 2) + 2));
+}
+
+// --- wake, wake_retry: room a discharge frees wakes the bound's waiters (rocksdb-parity D7) ---
+
+// Two groups on one loop, the test playing the loop (served, its turns written by hand), so no
+// turn wakes a waiter unless the test writes one.
+struct loopmates {
+	static constexpr std::uint64_t command = 96 << 10;  // 80 KB and 60 KB records: two pass the bound (about 124 KiB)
+	fl::filesystem hfs;
+	jr::Host table;
+	turn_sealer sealer;
+	std::vector<std::unique_ptr<fl::filesystem>> fss;
+	std::vector<std::unique_ptr<fl::io>> ios;
+	loopmates() : table(std::make_shared<fl::io>(hfs), host_identity(), jr::HostOptions{1, geometry()}), sealer(table, 0, host_identity(), geometry(), command) {}
+	kv_index make(std::uint64_t g) {
+		fss.push_back(std::make_unique<fl::filesystem>());
+		ios.push_back(std::make_unique<fl::io>(*fss.back()));
+		kv_index::options o;
+		o.keyed = true;
+		o.log = &sealer;
+		o.log_group = g;
+		o.command_bytes = command;
+		o.auto_merge = false;
+		return kv_index::create(*ios.back(), o, uuid_of(("mate-" + std::to_string(g)).c_str()));
+	}
+};
+
+// Whether `pred` holds before a deadline: the deadline bounds a failure, it orders nothing.
+template <class P>
+bool within(P pred) {
+	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (!pred()) {
+		if (std::chrono::steady_clock::now() > end) { return false; }
+		std::this_thread::yield();
+	}
+	return true;
+}
+
+// X (group 1) joins 80 KB and returns (ack none), its record unsealed; A (group 2) joins 60 KB
+// past the bound and waits. X's index is destroyed: detach_log drops its charge. No turn is
+// written after it, so the drop's discharge is A's only wake.
+void wake() {
+	loopmates m;
+	std::optional<kv_index> x(m.make(1));
+	kv_index a = m.make(2);
+	while (m.sealer.turn()) {}
+	m.sealer.served(true);
+	CHECK(x->apply(tx({add("x", std::string(80000, 'x'))}), {}).result == verdict::accepted);
+	std::atomic<bool> done{false};
+	std::thread t([&] {
+		CHECK(a.apply(tx({add("a", std::string(60000, 'a'))}), {}).result == verdict::accepted);
+		done = true;
+	});
+	CHECK(within([&] { return m.sealer.waiting() == 1; }));
+	const std::uint64_t turns = m.sealer.turns_written();
+	x.reset();  // detach_log: unseal, drop_charges
+	const bool returned = within([&] { return done.load(); });
+	CHECK(returned);
+	CHECK(m.sealer.turns_written() == turns);
+	if (!returned) { m.sealer.wake(); }  // frees the writer, so the case fails rather than hangs
+	t.join();
+	while (m.sealer.turn()) {}
+	CHECK(m.sealer.admitted() == 0);
+	m.sealer.served(false);
+}
+
+// A (group 1) charges 80 KB; between its charge and its pass check (the seam), B (group 2) waits
+// for the bound and a pass begins. A's join gives its charge back and retries behind B, and the
+// pass has nothing to write, so the retry's discharge is B's only wake. Then A waits for B's
+// record to seal, and the test's next turn seals it.
+void wake_retry() {
+	loopmates m;
+	kv_index a = m.make(1), b = m.make(2);
+	while (m.sealer.turn()) {}
+	m.sealer.served(true);
+	std::atomic<bool> armed{true}, a_done{false}, b_done{false};
+	std::thread bt, pass;
+	const std::uint64_t turns = m.sealer.turns_written();
+	m.sealer.admit_seam = [&] {
+		if (!armed.exchange(false)) { return; }
+		bt = std::thread([&] {
+			CHECK(b.apply(tx({add("b", std::string(60000, 'b'))}), {}).result == verdict::accepted);
+			b_done = true;
+		});
+		CHECK(within([&] { return m.sealer.waiting() == 1; }));
+		const std::uint64_t p = m.sealer.pass();
+		pass = std::thread([&] { (void)m.sealer.turn(); });  // stops at A's sealer, behind A's lock
+		CHECK(within([&] { return m.sealer.pass() > p; }));
+	};
+	std::thread at([&] {
+		CHECK(a.apply(tx({add("a", std::string(80000, 'a'))}), {}).result == verdict::accepted);
+		a_done = true;
+	});
+	const bool returned = within([&] { return b_done.load(); });
+	CHECK(returned);
+	CHECK(m.sealer.turns_written() == turns);
+	CHECK(within([&] {
+		if (returned) { (void)m.sealer.turn(); }  // seals B's record: A's room
+		return a_done.load();
+	}));
+	// Frees the writers if a wake was lost, so the case fails rather than hangs.
+	while (!a_done || !b_done) {
+		m.sealer.wake();
+		(void)m.sealer.turn();
+	}
+	at.join();
+	bt.join();
+	pass.join();
+	while (m.sealer.turn()) {}
+	CHECK(m.sealer.admitted() == 0);
+	m.sealer.served(false);
 }
 
 // --- T6: joining and leaving (D7) ---------------------------------------------------------
@@ -1620,7 +1736,7 @@ void m1() {
 
 int main(int argc, char** argv) {
 	const std::vector<std::pair<std::string, void (*)()>> cases = {{"codec", codec}, {"t11", t11}, {"t12", t12}, {"t4", t4}, {"t1", t1}, {"t1r", t1r},
-		{"t2", t2}, {"t3", t3}, {"t5", t5}, {"t5d", t5d}, {"t5b", t5b}, {"t7", t7}, {"t7b", t7b}, {"t6", t6}, {"t6w", t6w}, {"t8", t8}, {"t10", t10}, {"m1", m1}, {"served", served}, {"rival", rival}, {"lag", lag}, {"t9o", t9o}};
+		{"t2", t2}, {"t3", t3}, {"t5", t5}, {"t5d", t5d}, {"t5b", t5b}, {"t7", t7}, {"t7b", t7b}, {"t6", t6}, {"t6w", t6w}, {"t8", t8}, {"t10", t10}, {"m1", m1}, {"served", served}, {"rival", rival}, {"lag", lag}, {"wake", wake}, {"wake_retry", wake_retry}, {"t9o", t9o}};
 	std::vector<std::string> wanted;
 	for (int i = 1; i < argc; ++i) {
 		if (std::string(argv[i]) == "--seeds" && i + 1 < argc) {

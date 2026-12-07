@@ -2,10 +2,16 @@
 // explicit docids, replayed positions, commits surviving crashes, fencing, ENOSPC
 // recovery, retention, and fail-closed opens.
 #include "kv_test.hh"
+#include "strata/core/turn_seal.hh"
+
+#include "journal/turn_driver.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <random>
 #include <set>
+#include <thread>
 
 using kv = std::pair<std::uint64_t, std::uint64_t>;
 
@@ -42,6 +48,7 @@ public:
 	void remove(std::string_view name) override { inner_->remove(name); }
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return inner_->scan_directory(); }
 	void sync_directory() override { inner_->sync_directory(); }
+	void flush_device() override { inner_->flush_device(); }
 
 private:
 	fl::io* inner_;
@@ -233,10 +240,326 @@ static void flush_spill() {
 	}
 }
 
-int main() {
-	flush_spill();
+// applied-term (docs/mechanisms/applied-term.md): the term recorded with the applied position.
+using position = files::position;
+using pair_t = std::pair<position, std::uint64_t>;
+static pair_t head_of(const kv_index& ix) { return {ix.applied(), ix.applied_term()}; }
+
+// The current log's last record, an edit.
+static files::log_edit last_edit(fl::io& io) {
+	const std::uint64_t g = *index_detail::log_holding(io);
+	const std::string bytes = index_detail::read_all(*io.open_existing(index_detail::manifest_name(g)));
+	const auto scan = kronuz::journal::framing::scan(bytes, files::log_stream(uuid, g));
+	CHECK(scan.records.size() >= 2);
+	return files::decode_edit(scan.records.back().bytes);
+}
+static bool carries_term(const files::log_edit& e) { return e.scalars >> files::log_scalar::applied_term & 1; }
+
+// Rewrites the current log as one snapshot of its head in files::pre_term_version, as a binary
+// before applied-term wrote it: no applied_term scalar.
+static void to_pre_term(fl::io& io) {
+	namespace ld = files::log_detail;
+	const std::uint64_t g = *index_detail::log_holding(io);
+	const files::log_state s = files::read_log(index_detail::read_all(*io.open_existing(index_detail::manifest_name(g))), g).state;
+	CHECK(s.applied_term == 0);
+	std::string snap = files::encode_snapshot(s);
+	const std::size_t v = 1 + ld::leb_bytes(s.generation);
+	CHECK(std::uint8_t(snap[v]) == 0x89);  // 0x8000'0009's low byte
+	snap[v] = char(0x88);
+	const std::size_t at = v + 5 + 16 + ld::leb_bytes(s.revision) + ld::leb_bytes(s.last_docid) + ld::leb_bytes(s.next_segment) + ld::leb_bytes(s.applied_index) +
+		ld::leb_bytes(s.applied_count);
+	CHECK(snap[at] == 0);
+	snap.erase(at, 1);
+	kronuz::journal::framing::Emitter emitter(files::log_stream(s.uuid, s.generation), 0);
+	emitter.record(snap);
+	const std::string name = index_detail::manifest_name(s.generation);
+	auto f = s.generation == g ? io.open_existing(name) : io.create_exclusive(name);
+	f->truncate(0);
+	f->write_at(0, emitter.bytes());
+	f->sync();
+	if (s.generation != g) { io.remove(index_detail::manifest_name(g)); }
+	io.sync_directory();
+}
+
+static void applied_term_cases(const kv_index::options& keyed) {
+	kv_index::options o = keyed;
+	o.auto_merge = false;
+	// Commit and reopen; a term change writes one scalar, an unchanged term none; a skipped
+	// replay keeps it; a lower term at a new position refuses with nothing changed.
+	{
+		fl::filesystem fs;
+		fl::io io(fs);
+		{
+			auto ix = kv_index::create(io, o, uuid);
+			CHECK(head_of(ix) == pair_t({}, 0));
+			CHECK(ix.apply(tx({add("Qa", "a")}), {1, 1}, 2).result == verdict::accepted);
+			CHECK(head_of(ix) == pair_t({1, 1}, 2));
+			ix.commit();
+			CHECK(ix.manifest().applied_term == 2 && ix.manifest().applied() == position({1, 1}));
+			ix.apply(tx({add("Qb", "b")}), {2, 1}, 2);
+			ix.commit();
+			files::log_edit e = last_edit(io);
+			CHECK(e.scalars >> files::log_scalar::applied_index & 1 && !carries_term(e));
+			ix.apply(tx({add("Qc", "c")}), {3, 1}, 5);
+			ix.commit();
+			e = last_edit(io);
+			CHECK(carries_term(e) && e.values[files::log_scalar::applied_term] == 5);
+			CHECK(std::popcount(e.scalars & (1u << files::log_scalar::applied_index | 1u << files::log_scalar::applied_term)) == 2);
+			// A1b: the empty transaction a checkpoint applies at a NoOp's position records that
+			// entry's term with it.
+			CHECK(ix.apply(kv_index::transaction{}, {4, 1}, 6).result == verdict::accepted);
+			CHECK(head_of(ix) == pair_t({4, 1}, 6));
+			ix.commit();
+			e = last_edit(io);
+			CHECK(carries_term(e) && e.values[files::log_scalar::applied_term] == 6 && e.values[files::log_scalar::applied_index] == 4);
+			CHECK(ix.apply(tx({add("Qd", "d")}), {3, 1}, 5).result == verdict::skipped && head_of(ix) == pair_t({4, 1}, 6));
+			CHECK(throws([&] { ix.apply(tx({add("Qd", "d")}), {5, 1}, 5); }));
+			CHECK(throws([&] { ix.apply(tx({add("Qd", "d")}), {5, 1}); }));  // the two-argument apply is term 0
+			CHECK(head_of(ix) == pair_t({4, 1}, 6) && !ix.find_key("Qd") && !ix.uncommitted());
+			CHECK(ix.apply(tx({add("Qd", "d")}), {5, 1}, 6).result == verdict::accepted);  // the same term, a later entry
+			ix.commit();
+			CHECK(!carries_term(last_edit(io)));
+			// One log entry has one term: a later position of index 5 with another term refuses.
+			CHECK(throws([&] { ix.apply(tx({add("Qe", "e")}), {5, 2}, 7); }));
+			CHECK(head_of(ix) == pair_t({5, 1}, 6) && !ix.find_key("Qe"));
+			CHECK(ix.apply(tx({add("Qe", "e")}), {5, 2}, 6).result == verdict::accepted);
+			ix.commit();
+			ix.close();
+		}
+		auto ix = kv_index::open(io, o);
+		CHECK(head_of(ix) == pair_t({5, 2}, 6) && ix.manifest().applied_term == 6);
+	}
+	// A standalone index writes 0.
+	{
+		fl::filesystem fs;
+		fl::io io(fs);
+		{
+			auto ix = kv_index::create(io, o, uuid);
+			ix.apply(tx({add("Qa", "a")}), {});
+			ix.commit();
+			ix.apply(tx({add("Qb", "b")}), {});
+			ix.commit();
+			CHECK(!carries_term(last_edit(io)));
+			CHECK(throws([&] { ix.apply(tx({add("Qc", "c")}), {}, 3); }));  // a term with no position
+			CHECK(!ix.find_key("Qc"));
+		}
+		CHECK(kv_index::open(io, o).applied_term() == 0);
+	}
+	// A logged index records term 0: a term refuses, with a position (a replay's form) or without.
+	{
+		namespace jr = kronuz::journal;
+		fl::filesystem fs, hfs;
+		fl::io io(fs);
+		jr::TurnLogOptions g;
+		g.segment_bytes = 256 << 10;
+		g.block_bytes = 4096;
+		jr::Identity id{};
+		id[0] = 't';
+		jr::Host table(std::make_shared<fl::io>(hfs), id, jr::HostOptions{1, g});
+		strata::turn_sealer sealer(table, 0, id, g, 32 << 10);
+		kv_index::options lo = keyed;
+		lo.log = &sealer;
+		lo.log_group = 7;
+		lo.command_bytes = 32 << 10;
+		auto ix = kv_index::create(io, lo, uuid);
+		CHECK(ix.logged());
+		CHECK(ix.apply(tx({add("Qa", "a")}), {}).result == verdict::accepted);
+		const pair_t before = head_of(ix);
+		CHECK(before.first != position{} && before.second == 0);
+		CHECK(throws([&] { ix.apply(tx({add("Qb", "b")}), {}, 3); }));
+		CHECK(throws([&] { ix.apply(tx({add("Qb", "b")}), {before.first.index + 1, 1}, 3); }));
+		CHECK(head_of(ix) == before && !ix.find_key("Qb"));
+	}
+	// Crash recovery of the manifest log: a crash during a commit that moves the position and the
+	// term opens either pair, never one's position with the other's term. Odd seeds tear the
+	// log first, so the commit rolls over (its snapshot) instead of appending an edit.
+	std::size_t reached[2][2] = {};  // [append, rollover][first, second]
+	for (std::uint64_t seed = 0; seed < 240; ++seed) {
+		fl::filesystem fs;
+		fl::io io(fs);
+		const pair_t first{{1, 1}, 1}, second{{2, 1}, 3};
+		{
+			auto ix = kv_index::create(io, o, uuid);
+			ix.apply(tx({add("Qa", "a")}), first.first, first.second);
+			ix.commit();
+			if (seed % 2) {
+				ix.close();
+				tear(io, index_detail::manifest_name(*index_detail::log_holding(io)));
+				ix = kv_index::open(io, o);
+			}
+			ix.apply(tx({replace("Qa", "a2"), add("Qb", "b")}), second.first, second.second);
+			const fl::op steps[] = {fl::op::sync, fl::op::sync_directory, fl::op::replace, fl::op::create, fl::op::write};
+			fs.add_fault({steps[(seed / 2) % 5], 1 + (seed / 10) % 3, EIO, true});
+			try {
+				ix.commit();
+			} catch (const std::exception&) {
+			}
+		}
+		fs.crash(seed);
+		fs.clear_faults();
+		auto ix = kv_index::open(io, o);
+		const pair_t now = head_of(ix);
+		CHECK(now == first || now == second);
+		CHECK(ix.manifest().applied_term == now.second);
+		CHECK((now == second) == (ix.find_key("Qb").has_value()));
+		++reached[seed % 2][now == second];
+	}
+	for (const auto& path : reached) { CHECK(path[0] > 0 && path[1] > 0); }  // both pairs on both write paths
+	// A merge keeps the term, and writes none.
+	{
+		fl::filesystem fs;
+		fl::io io(fs);
+		{
+			auto ix = kv_index::create(io, o, uuid);
+			for (std::uint64_t k = 1; k <= 3; ++k) {
+				ix.apply(tx({add("Qm" + std::to_string(k), "m")}), {k, 1}, k < 3 ? 1 : 2);
+				ix.commit();
+			}
+			CHECK(ix.segments().size() == 3);
+			ix.force_merge(1);
+			ix.commit();
+			CHECK(ix.segments().size() == 1 && head_of(ix) == pair_t({3, 1}, 2) && ix.manifest().applied_term == 2);
+			CHECK(!carries_term(last_edit(io)));
+		}
+		auto ix = kv_index::open(io, o);
+		CHECK(head_of(ix) == pair_t({3, 1}, 2) && ix.segments().size() == 1);
+	}
+	// An install adopts the source generation's term with its position, lower or 0 included.
+	for (const std::uint64_t source_term : {std::uint64_t(4), std::uint64_t(0)}) {
+		fl::filesystem sfs;
+		fl::io sio(sfs);
+		auto source = kv_index::create(sio, o, uuid_of("applied-term-source"));
+		source.apply(tx({add("Qs", "s")}), {9, 1}, source_term);
+		const std::uint64_t cp = source.checkpoint();
+		source.apply(tx({add("Qt", "t")}), {10, 1}, 8);  // after the checkpoint: not installed
+		source.commit();
+		fl::filesystem fs;
+		fl::io io(fs);
+		{
+			auto target = kv_index::create(io, o, uuid);
+			target.apply(tx({add("Qx", "x")}), {12, 1}, 7);
+			target.commit();
+			target.install(sio, cp);
+			CHECK(head_of(target) == pair_t({9, 1}, source_term) && target.manifest().applied_term == source_term);
+			CHECK(target.apply(tx({add("Qy", "y")}), {10, 1}, source_term).result == verdict::accepted);
+			target.commit();
+			target.close();
+		}
+		auto target = kv_index::open(io, o);
+		CHECK(head_of(target) == pair_t({10, 1}, source_term));
+	}
+	// A log of the version before applied-term opens with term 0, and the first commit rolls it
+	// over to this version rather than appending to it.
+	{
+		fl::filesystem fs;
+		fl::io io(fs);
+		{
+			auto ix = kv_index::create(io, o, uuid);
+			ix.apply(tx({add("Qa", "a")}), {3, 1});
+			ix.commit();
+			ix.apply(tx({add("Qb", "b")}), {3, 2});
+			ix.commit();
+		}
+		to_pre_term(io);
+		const std::uint64_t old = *index_detail::log_holding(io);
+		{
+			auto ix = kv_index::open(io, o);
+			CHECK(head_of(ix) == pair_t({3, 2}, 0) && ix.find_key("Qb"));
+			ix.apply(tx({add("Qc", "c")}), {4, 1}, 2);
+			ix.commit();
+			const std::uint64_t g = *index_detail::log_holding(io);
+			CHECK(g > old);
+			CHECK(files::read_log(index_detail::read_all(*io.open_existing(index_detail::manifest_name(g))), g).version == files::version);
+		}
+		auto ix = kv_index::open(io, o);
+		CHECK(head_of(ix) == pair_t({4, 1}, 2) && ix.find_key("Qa") && ix.find_key("Qc"));
+	}
+	std::printf("  applied term: ok\n");
+}
+
+// The packed turn (rocksdb-parity D7): one admission bound per log. N groups write `ack=none` as
+// fast as they can beside one `ack=sync` group, on one served log with slow barriers. Every record
+// seals in the turn after its admission (seal_lag at most 1), the sync writer waits at most three
+// turns a write, and one group alone packs several records into a turn. Without the per-log bound
+// (one record a group a turn, or a bound per group) records wait turns past their admission.
+static void packed_turn_cases() {
+	namespace jr = kronuz::journal;
+	constexpr std::uint64_t command = 32 << 10;
+	jr::TurnLogOptions g;
+	g.segment_bytes = 256 << 10;
+	g.block_bytes = 4096;
+	jr::Identity id{};
+	id[0] = 'p';
+	for (const int writers : {1, 8}) {
+		fl::filesystem hfs;
+		jr::Host table(std::make_shared<fl::io>(hfs), id, jr::HostOptions{1, g});
+		strata::turn_sealer sealer(table, 0, id, g, command);
+		std::vector<std::unique_ptr<fl::filesystem>> fss;
+		std::vector<std::unique_ptr<fl::io>> ios;
+		std::vector<kv_index> ixs;
+		ixs.reserve(std::size_t(writers) + 1);
+		for (int i = 0; i <= writers; ++i) {  // the last one is the sync writer's
+			fss.push_back(std::make_unique<fl::filesystem>());
+			ios.push_back(std::make_unique<fl::io>(*fss.back()));
+			kv_index::options o;
+			o.keyed = true;
+			o.log = &sealer;
+			o.log_group = std::uint64_t(i) + 1;
+			o.command_bytes = command;
+			o.auto_merge = false;
+			ixs.push_back(kv_index::create(*ios.back(), o, uuid_of(("packed-" + std::to_string(i)).c_str())));
+		}
+		while (sealer.turn()) {}  // the joins' records
+		hfs.sync_latency(std::chrono::milliseconds(8));
+		sealer.served(true);
+		std::thread loop([&] { sealer.serve(); });
+		const std::uint64_t turn0 = sealer.turns_written(), seq0 = ixs[0].log_synced();
+		std::atomic<bool> stop{false};
+		std::vector<std::thread> ts;
+		std::vector<std::uint64_t> puts(std::size_t(writers), 0);
+		const std::string value(1000, 'v');
+		for (int w = 0; w < writers; ++w) {
+			ts.emplace_back([&, w] {
+				for (std::uint64_t n = 0; !stop.load(std::memory_order_relaxed); ++n) {
+					CHECK(ixs[std::size_t(w)].apply(tx({add("k" + std::to_string(n), value)}), {}).result == verdict::accepted);
+					++puts[std::size_t(w)];
+				}
+			});
+		}
+		// The sync writer: each write durable within three turns of its apply, behind the bound's
+		// queue (D7: in arrival order, then the next turn).
+		std::uint64_t worst = 0;
+		kv_index& sync_ix = ixs.back();
+		for (int r = 0; r < 24; ++r) {
+			const std::uint64_t before = sealer.turns_written();
+			CHECK(sync_ix.apply(tx({add("s" + std::to_string(r), "x")}), {}).result == verdict::accepted);
+			sync_ix.await_durable(sync_ix.applied());
+			worst = std::max(worst, strata::turn_sealer::last_ack().turn - before);
+		}
+		stop = true;
+		for (auto& t : ts) { t.join(); }
+		const std::uint64_t turns = sealer.turns_written() - turn0, records = ixs[0].log_synced() - seq0;
+		for (auto& ix : ixs) { ix.await_durable(ix.applied()); }
+		ixs.clear();  // their leaves, while the loop serves
+		sealer.stop();
+		loop.join();
+		std::printf("packed turn, %d writers: %llu turns, seal lag %llu, sync worst %llu turns, group 1 %llu records (%llu puts)\n", writers,
+			(unsigned long long)turns, (unsigned long long)sealer.seal_lag(), (unsigned long long)worst, (unsigned long long)records, (unsigned long long)puts[0]);
+		CHECK(sealer.seal_lag() <= 1);
+		CHECK(worst <= 3);
+		CHECK(sealer.admitted() == 0);  // every charge left with its seal
+		if (writers == 1) { CHECK(turns > 0 && records >= 2 * turns); }  // several records a turn, not one
+	}
+}
+
+int main(int argc, char** argv) {
 	kv_index::options keyed;
 	keyed.keyed = true;
+	applied_term_cases(keyed);
+	if (argc > 1 && std::string_view(argv[1]) == "applied-term") { return failures ? EXIT_FAILURE : EXIT_SUCCESS; }  // the mutants' run
+	packed_turn_cases();
+	if (argc > 1 && std::string_view(argv[1]) == "packed-turn") { return failures ? EXIT_FAILURE : EXIT_SUCCESS; }
+	flush_spill();
 	// The version map's table against std::map: inserts, finds, and removals (which shift
 	// entries back) with hashes narrowed so many values share one.
 	for (std::uint32_t narrow : {~std::uint32_t(0), std::uint32_t(7), std::uint32_t(0)}) {
@@ -1836,18 +2159,61 @@ int main() {
 		CHECK(throws([&] { ix.check(); }));
 	}
 	// With auto_merge, a commit merges what its flush adds, so an index driven only by
-	// commits stays within the policy's tiers.
-	{
+	// commits stays within the policy's tiers and its run cap: each one-key segment is a run
+	// (D9), and past max_runs adjacent runs merge.
+	for (const std::size_t cap : {std::size_t(64), std::size_t(8)}) {
 		fl::filesystem fs;
 		fl::io io(fs);
 		auto o = keyed;
 		o.auto_merge = true;
+		o.policy.max_runs = cap;
 		auto ix = kv_index::create(io, o, uuid);
 		for (int i = 0; i < 40; ++i) {
 			CHECK(ix.apply(tx({add("Q" + std::to_string(i), "body")}), {}).result == verdict::accepted);
 			ix.commit();
 		}
-		CHECK(ix.segments().size() < 20 && contents(ix).size() == 40);
+		// Under the cap all 40 one-key segments stay; at 8 the merged runs' spans take later keys
+		// ("Q10" sorts inside "Q0".."Q7"), whose segments then merge in the tiers.
+		CHECK((cap == 64 ? ix.segments().size() == 40 : ix.segments().size() < 20) && contents(ix).size() == 40);
+	}
+	// The run cap is the layout's: run_cap for the document layout, whose gets probe one run; none
+	// for a layout on the default segment policy (the search layout's, whose queries visit every
+	// segment); an explicit max_runs overrides either.
+	{
+		using narrow_index = basic_index<layout<keys_plugin>>;
+		static_assert(segment_policy<document_layout>::max_runs == merge_policy::run_cap && segment_policy<layout<keys_plugin>>::max_runs == 0);
+		CHECK(kv_index::options{}.policy.max_runs == 64 && narrow_index::options{}.policy.max_runs == 0);
+		// Loaded in key order, one key a commit: the document layout keeps 40 runs, the other
+		// merges by the tiers.
+		const auto load = [&](auto ix) {
+			using index_t = decltype(ix);
+			for (int i = 0; i < 40; ++i) {
+				typename index_t::transaction t;
+				t.ops.emplace_back();
+				t.ops.back().type = index_t::operation::add;
+				char k[8];
+				std::snprintf(k, sizeof k, "Q%02d", i);
+				t.ops.back().doc.key = k;
+				CHECK(ix.apply(t, {}).result == verdict::accepted);
+				ix.commit();
+			}
+			return ix.segments().size();
+		};
+		fl::filesystem fs;
+		fl::io io(fs);
+		auto o = keyed;
+		o.auto_merge = true;
+		CHECK(load(kv_index::create(io, o, uuid)) == 40);
+		fl::filesystem nfs;
+		fl::io nio(nfs);
+		narrow_index::options n;
+		n.keyed = true;
+		n.auto_merge = true;
+		CHECK(load(narrow_index::create(nio, n, uuid)) < 20);
+		n.policy.max_runs = 64;
+		fl::filesystem rfs;
+		fl::io rio(rfs);
+		CHECK(load(narrow_index::create(rio, n, uuid)) == 40);
 	}
 	// Reclamation: a segment whose documents are all deleted leaves at the commit without a
 	// merge, and obsolete files leave reclaim_step bytes at a time, about reclaim_slice per

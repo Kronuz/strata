@@ -80,7 +80,7 @@ int load(const fs::path& root, std::uint64_t n, const char* vecs) {
 		const std::vector<float> rows = read_floats(vecs, t * per * dim, per * dim);
 		const fs::path dir = dir_of(root, t);
 		fs::create_directories(dir);
-		kronuz::journal::PosixIO io(dir, 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		kv_index ix = kv_index::create(io, index_options(), std::array<char, 16>{'c', '1'});
 		kv_index::transaction tx;
 		tx.ops.resize(1);
@@ -258,7 +258,7 @@ int serve(const fs::path& root, std::uint64_t n, const char* qfile, const char* 
 	h.index_options.readers = &registry;
 	h.resolve = [&](const cat_t::opening& op) -> std::unique_ptr<kronuz::journal::IO> {
 		const fs::path dir = dir_of(root, std::strtoull(std::string(op.key.substr(1)).c_str(), nullptr, 10));
-		return counted_io::make(op.counts, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir, 0600, kronuz::journal::PosixIOOptions{true, true}); });
+		return counted_io::make(op.counts, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true}); });
 	};
 	h.timer = [&](std::uint64_t delay, std::function<void()> fn) { timer.add(delay, std::move(fn)); };
 	auto cat = std::make_unique<cat_t>(std::move(h));

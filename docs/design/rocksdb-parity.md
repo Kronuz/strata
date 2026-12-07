@@ -559,6 +559,32 @@ never waits below `room / barrier` (32 MiB per 20 ms at the default geometry). C
 `ack=sync` group; every record seals in the turn after its admission and within 2 turns of its join
 when the log has room, counted per record, and the mutant with the per-group bound fails.
 
+How it works (task 5, built). `turn_sealer` keeps the bound: `admitted_`, the `record_cost` (the
+driver's room units, not `turn_framed_bytes`, which over-counts a block's manifest per record) of
+every record joined or staged and not yet sealed, against `half_ = turn_room(segment_bytes / 2)`,
+the room the driver gives every record after a turn's first. `log_state::join` charges the open
+record's growth before it appends; a record that would cross the command size closes first, and
+the group may hold any number of closed records. A charge past the bound returns `wait`, and the
+writer takes a `turn_sealer::ticket`: it queues once, in arrival order, and waits in
+`await_sealed` until it is first and the bound has room (a bound with nothing admitted always has
+room, so a record larger than the bound seals as a turn's first). A writer that never waited
+passes only while nobody queues. `log_state::seal` drops the gate "nothing while the last record
+handed is not durable" (D107's one record a group a turn): it hands every record whose
+`record_cost` fits the room, discharging each. A seal frees room while its pass runs, so a pass
+seals only records admitted before it began: `turn_sealer::turn` counts passes (`pass_`) before
+`commit`, every record carries the pass it was admitted in, and a join into an open record of an
+earlier pass closes it first, so what a pass carries is what the bound counted when it began.
+Checkpoint records take the same ticket; a group
+that leaves with records unsealed drops their charges (`drop_charges`). Every path that lowers
+`admitted_` goes through `turn_sealer::discharge`, which wakes the queue's waiters itself: a seal,
+a drop and a join's retry each free room a queued writer may be waiting for. Lock order: the
+group's `mu`, then the queue's `admit_mu_` or the waiters' `mu_` (a discharge); `mu_`, then
+`admit_mu_`. Limit: a record the
+host stages itself (a reopened group's table record) is not charged; it can push one turn's last
+record to the next turn. Test: `index_test` `packed_turn_cases` (`seal_lag() <= 1`: every record
+seals in the pass after its admission; the sync writer within 3 turns a write; one group packing at
+least 2 records a turn).
+
 **p99 tier none (`tenx1` fill and overwrite 1.19-2.08×, `twox1` overwrite 1.64×) and 1 KiB
 fillrandom 0.78×.** The writer flushes inline: at 12 MiB the budget is 3 MiB, so the buffer flushes
 every few thousand puts on the writer's thread (`index.hh:992-993` calls `flush_point()` inside
@@ -662,6 +688,18 @@ holds every record the damage could have taken lost nothing, so:
    comparison is exact. "Covered" never means "the newest record is a checkpoint": the head can be
    past the newest durable checkpoint (I2 stages it after the head's commit), and on the shared log
    a checkpoint covers only through its `covers`.
+3. **The first open's limit** (journal `docs/mechanisms/lost-bound.md`, Limits, at journal
+   `80e58b5`). Damage past the newest epoch's last kept turn (turn-log-damage rule 5) survived only
+   an open that completed: the open wrote its new epoch's open record before `Host::open` stored the
+   bound or the loss, so after a power cut between the two the damaged epoch was an earlier one, the
+   next open reported no damage, and the records the damage took were gone silently (11 of 17 cuts,
+   jobs 261121-141538-9a63b7 and 261121-141627-fe334f). Detent's `journal-bound-first-open` closes
+   it (journal `870382d`, on main through `fc5c59b`): each driver's recovery hands the host its
+   verdict, and the host commits the bounds and losses before that log writes its open record
+   (`TurnLogGroups::settle`); `lost_bound_test first_open` cuts power at every mutation of the first
+   open and reopens to the uncut open's bounds and losses. strata's journal pin (`9c7e31c`) predates
+   it, so strata's opens of a damaged log rely on it only once the pin moves to journal main at or
+   after `fc5c59b`.
 
 Contract: after damage an index opens only if every record it could have lost is in its head;
 otherwise it fails `log_lost`, never a silent loss.

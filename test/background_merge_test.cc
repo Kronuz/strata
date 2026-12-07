@@ -150,6 +150,7 @@ public:
 	void remove(std::string_view name) override { inner_->remove(name); }
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return inner_->scan_directory(); }
 	void sync_directory() override { inner_->sync_directory(); }
+	void flush_device() override { inner_->flush_device(); }
 
 private:
 	fl::io* inner_;
@@ -206,6 +207,67 @@ static void carry_over(std::size_t threads) {
 	ix.close();
 	ix = kv_index::open(io, bg.options());
 	CHECK(ix.digest() == digest && contents(ix) == contents(twin));
+	(void)ix.check();
+}
+
+// Sorted runs (D9): segments whose key ranges overlap no other's stay out of the tiers, so a
+// sequential load merges nothing, before and after a reopen; a segment reaching across the
+// runs makes them merge by size again. The contents are a tiered twin's throughout.
+static void sorted_runs(std::size_t threads) {
+	background bg(threads);
+	fl::filesystem fs, twin_fs;
+	fl::io io(fs), twin_io(twin_fs);
+	auto o = bg.options();
+	auto to = bg.options(false);
+	to.policy.max_runs = 0;  // the twin keeps no runs: the tiers alone
+	auto ix = kv_index::create(io, o, uuid);
+	auto twin = kv_index::create(twin_io, to, uuid);
+	const auto key = [](int i) {
+		char b[16];
+		std::snprintf(b, sizeof b, "S%06d", i);
+		return std::string(b);
+	};
+	const auto put = [&](int i, const char* body) {
+		for (auto* x : {&ix, &twin}) { CHECK(x->apply(tx({replace(key(i), body)}), {}).result == verdict::accepted); }
+	};
+	const auto settle = [&] {
+		for (auto* x : {&ix, &twin}) {
+			x->refresh();
+			x->maybe_merge();
+			x->wait_merges();
+		}
+		bg.run();
+		ix.wait_merges();
+	};
+	for (int s = 0; s < 6; ++s) {
+		for (int d = 0; d < 4; ++d) { put(s * 10 + d, "body"); }
+		settle();
+	}
+	// Every key's get and lookup, present or not, as the twin answers: the runs' ranges are
+	// current after each flush, merge, and reopen.
+	const auto gets_equal = [&] {
+		bool same = true;
+		for (int i = 0; i < 64; ++i) { same = same && ix.get(key(i)) == twin.get(key(i)) && ix.find_key(key(i)).has_value() == twin.find_key(key(i)).has_value(); }
+		return same;
+	};
+	CHECK(ix.segments().size() == 6);  // six disjoint runs over a budget of two: none merges
+	CHECK(twin.segments().size() < 6);
+	CHECK(contents(ix) == contents(twin));
+	CHECK(gets_equal());
+	ix.commit();
+	ix.close();
+	ix = kv_index::open(io, o);
+	CHECK(gets_equal());  // unmapped: every segment probed
+	settle();
+	CHECK(ix.segments().size() == 6);  // reopened, unmapped: still runs
+	CHECK(gets_equal());
+	put(2, "again");  // a segment reaching across every run: none is settled now
+	put(52, "again");
+	CHECK(gets_equal());  // in the buffer
+	settle();
+	CHECK(ix.segments().size() < 7);
+	CHECK(contents(ix) == contents(twin));
+	CHECK(gets_equal());
 	(void)ix.check();
 }
 
@@ -773,6 +835,7 @@ int main() {
 		const int before = failures;
 		carry_over(threads);
 		id_order(threads);
+		sorted_runs(threads);
 		for (std::uint64_t seed = 1; seed <= 6; ++seed) { random_schedules(threads, seed); }
 		close_while_merging(threads);
 		rate_limit(threads);
