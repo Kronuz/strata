@@ -11,10 +11,13 @@
 #include "strata/placement/placement.hh"
 #include "strata/placement/records.hh"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -117,24 +120,36 @@ public:
 		return value{found->second, *ix_->get(key)};
 	}
 
-	// The live records in [from, to) in key order: f(key, version, bytes).
+	// The live records in [from, to) in key order, the first `n` of them: f(key, version, bytes).
+	// The index is read for `n` plus the overlay's keys in the range: each of those hides at most
+	// one of its records, so the first `n` live ones are among them.
 	template <class F>
-	void scan(std::string_view from, std::string_view to, F&& f) const {
-		std::vector<std::pair<std::string, value>> base;
-		ix_->scan(from, to, [&](std::string_view k, std::string_view v, std::uint64_t version) { base.push_back({std::string(k), value{version, std::string(v)}}); });
+	void scan(std::string_view from, std::string_view to, std::size_t n, F&& f) const {
 		auto o = overlay_.lower_bound(from);
 		const auto o_end = overlay_.lower_bound(to);
+		const auto hidden = std::size_t(std::distance(o, o_end));
+		std::vector<std::pair<std::string, value>> base;
+		ix_->scan(from, to, n > SIZE_MAX - hidden ? SIZE_MAX : n + hidden,
+			[&](std::string_view k, std::string_view v, std::uint64_t version) { base.push_back({std::string(k), value{version, std::string(v)}}); });
 		std::size_t b = 0;
-		while (b < base.size() || o != o_end) {
+		while (n && (b < base.size() || o != o_end)) {
 			if (o == o_end || (b < base.size() && base[b].first < o->first)) {
 				f(std::string_view(base[b].first), base[b].second.version, std::string_view(base[b].second.bytes));
 				++b;
+				--n;
 				continue;
 			}
 			if (b < base.size() && base[b].first == o->first) { ++b; }
-			if (o->second) { f(std::string_view(o->first), o->second->version, std::string_view(o->second->bytes)); }
+			if (o->second) {
+				f(std::string_view(o->first), o->second->version, std::string_view(o->second->bytes));
+				--n;
+			}
 			++o;
 		}
+	}
+	template <class F>
+	void scan(std::string_view from, std::string_view to, F&& f) const {
+		scan(from, to, SIZE_MAX, std::forward<F>(f));
 	}
 
 	std::optional<versioned<directory_record>> directory() const { return read(directory_key(), decode_directory); }
@@ -142,6 +157,12 @@ public:
 	std::optional<versioned<node_record>> node(node_id id) const { return read(node_key(id), decode_node); }
 	std::optional<versioned<load_record>> load(node_id id) const { return read(load_key(id), decode_load); }
 	std::optional<versioned<namespace_record>> namespace_at(std::string_view path) const { return read(namespace_key(path), decode_namespace); }
+	std::optional<versioned<leave_record>> leave(node_id node, group_id group) const { return read(leave_key(node, group), decode_leave); }
+	bool has_leaves(node_id node) const {
+		bool any = false;
+		scan(leaves_begin(node), leaves_end(node), 1, [&](std::string_view, std::uint64_t, std::string_view) { any = true; });
+		return any;
+	}
 
 	// The active nodes and their loads; every node has a load record (add_node writes both).
 	std::vector<candidate> active() const {
@@ -170,6 +191,15 @@ private:
 
 // --- operations: commands prepared at the leader ------------------------------------------
 
+// The root group's command bound (its consensus `command_bytes`): the leave commands prepare
+// nothing above it, and a namespace path must leave room for a leave row in it.
+struct command_bound {
+	std::size_t bytes = 0;
+};
+
+// Each shard group's membership in force at its drop (docs/design/leave-rows.md D7).
+using drop_memberships = std::map<group_id, kronuz::consensus::Membership>;
+
 namespace detail {
 
 inline group::prepared refuse(verdict::outcome why, std::uint64_t current = 0) {
@@ -181,6 +211,19 @@ inline group::prepared refuse(verdict::outcome why, std::uint64_t current = 0) {
 inline group::prepared chosen(const command& c) { return {encode(c), true, std::nullopt}; }
 inline write put(std::string key, std::uint64_t expected, std::string value) { return {write::put, std::move(key), expected, std::move(value)}; }
 inline write erase(std::string key, std::uint64_t expected) { return {write::erase, std::move(key), expected, {}}; }
+// A prepare that finds the work done: accepted, nothing placed.
+inline group::prepared done() { return refuse(verdict::accepted); }
+
+// A command that knows its encoded size as writes join it.
+struct sized_command {
+	command c;
+	std::size_t bytes = 0;  // the writes' encoded bytes
+	std::size_t size_with(const write& w) const { return 1 + codec::leb_bytes(c.writes.size() + 1) + bytes + encoded_size(w); }
+	void add(write w) {
+		bytes += encoded_size(w);
+		c.writes.push_back(std::move(w));
+	}
+};
 
 // The directory rewritten: its version, the directory version, moves.
 inline write touch_directory(const view& v, std::optional<std::uint64_t> next_node = std::nullopt) {
@@ -242,12 +285,13 @@ inline group::prepared update_node(const view& v, node_id id, node_record n) {
 	return detail::chosen(c);
 }
 
-// A node removed: refused while it is absent or a member of any shard.
+// A node removed: refused while it is absent, a member of any shard or named by a leave row.
 inline group::prepared remove_node(const view& v, node_id id) {
 	const auto cur = v.node(id);
 	const auto l = v.load(id);
 	if (!cur || !l) { return detail::refuse(verdict::version_conflict, 0); }
 	if (l->record.groups != 0) { return detail::refuse(verdict::version_conflict, cur->version); }
+	if (v.has_leaves(id)) { return detail::refuse(verdict::version_conflict, cur->version); }
 	command c;
 	c.writes.push_back(detail::touch_directory(v));
 	c.writes.push_back(detail::erase(node_key(id), cur->version));
@@ -256,10 +300,10 @@ inline group::prepared remove_node(const view& v, node_id id) {
 }
 
 // A namespace for `path`, its shards placed on the active nodes: refused (`version_conflict`)
-// when the path exists, `invalid` for a bad path, no shards, rf 0 or no active node.
-// `placed` hears the record.
-inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, std::uint64_t settings_version = 0, namespace_record* placed = nullptr) {
-	if (!valid_path(path) || shards == 0 || rf == 0) { return detail::refuse(verdict::invalid); }
+// when the path exists, `invalid` for a bad path, one longer than a leave row of `bound` holds
+// (so what is created can be deleted), no shards, rf 0 or no active node. `placed` hears the record.
+inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, command_bound bound, std::uint64_t settings_version = 0, namespace_record* placed = nullptr) {
+	if (!valid_path(path) || path.size() > max_leave_path(bound.bytes) || shards == 0 || rf == 0) { return detail::refuse(verdict::invalid); }
 	if (const auto cur = v.namespace_at(path)) { return detail::refuse(verdict::version_conflict, cur->version); }
 	auto nodes = v.active();
 	if (nodes.empty()) { return detail::refuse(verdict::invalid); }
@@ -296,15 +340,155 @@ inline group::prepared replace_namespace(const view& v, std::string_view path, c
 	return detail::chosen(c);
 }
 
-// A namespace deleted, its members' loads decremented: refused when the path is absent.
-inline group::prepared delete_namespace(const view& v, std::string_view path) {
+// A namespace deleted after its shards' drops (docs/design/leave-rows.md D2, D3): its record
+// erased, its members' loads decremented, and a `dropped` leave row for every member of each
+// group's membership at its drop (`at_drop`, one per shard group of the record), learners and
+// witnesses included, one per node (at its highest incarnation), none for a node absent or
+// retired. Refused when the path is absent (`version_conflict`, 0: a retry after the last
+// command), `invalid` when `at_drop` names other groups or a member 0, or one row exceeds `bound`.
+//
+// Within `bound` it is one command. Past it, leading commands write rows only, in key order, each
+// within `bound`: `next` hears the last key one wrote (empty for the last command), and the caller
+// passes it as `after` once that command is accepted; rows at or before `after` are not written
+// again. A row already holding its value is skipped.
+inline group::prepared delete_namespace(const view& v, std::string_view path, const drop_memberships& at_drop, command_bound bound, std::string_view after = {}, std::string* next = nullptr) {
+	if (next) { next->clear(); }
 	if (!valid_path(path)) { return detail::refuse(verdict::invalid); }
 	const auto cur = v.namespace_at(path);
 	if (!cur) { return detail::refuse(verdict::version_conflict, 0); }
+	if (at_drop.size() != cur->record.shards.size()) { return detail::refuse(verdict::invalid); }
+	for (const auto& s : cur->record.shards) {
+		if (!at_drop.count(s.group)) { return detail::refuse(verdict::invalid); }
+	}
+	std::map<std::string, std::uint64_t> rows;  // key: incarnation
+	for (const auto& [g, m] : at_drop) {
+		for (const auto& x : m.members) {
+			if (x.node == 0 || x.incarnation == 0) { return detail::refuse(verdict::invalid); }
+			const auto n = v.node(x.node);
+			if (!n || n->record.state == node_state::retired) { continue; }
+			auto& inc = rows[leave_key(x.node, g)];
+			inc = std::max(inc, std::uint64_t(x.incarnation));
+		}
+	}
+	std::vector<write> puts;
+	for (const auto& [key, inc] : rows) {
+		if (!after.empty() && key <= after) { continue; }
+		auto value = encode(leave_record{leave_kind::dropped, inc, std::string(path)});
+		const auto row = v.get(key);
+		if (row && row->bytes == value) { continue; }
+		puts.push_back(detail::put(key, row ? row->version : 0, std::move(value)));
+	}
+	command last;
+	last.writes.push_back(detail::erase(namespace_key(path), cur->version));
+	detail::load_changes(v, cur->record.shards, {}, last);
+	detail::sized_command c;
+	for (auto& w : last.writes) { c.add(std::move(w)); }
+	std::size_t fit = 0;
+	for (; fit < puts.size() && c.size_with(puts[fit]) <= bound.bytes; ++fit) { c.add(puts[fit]); }
+	if (fit == puts.size()) { return detail::chosen(c.c); }
+	detail::sized_command lead;
+	for (auto& w : puts) {
+		if (lead.size_with(w) > bound.bytes) { break; }
+		lead.add(std::move(w));
+	}
+	if (lead.c.writes.empty()) { return detail::refuse(verdict::invalid); }
+	if (next) { *next = lead.c.writes.back().key; }
+	return detail::chosen(lead.c);
+}
+
+// A member's acknowledgement that it left `group` (D4): erases the row while it names
+// `incarnation`. Done, nothing placed, when no row is there; `version_conflict` with the row's
+// version when it names another incarnation (the node reads its rows again).
+inline group::prepared ack_leave(const view& v, node_id node, group_id group, std::uint64_t incarnation) {
+	if (node == 0 || group == 0 || incarnation == 0) { return detail::refuse(verdict::invalid); }
+	const auto row = v.leave(node, group);
+	if (!row) { return detail::done(); }
+	if (row->record.incarnation != incarnation) { return detail::refuse(verdict::version_conflict, row->version); }
 	command c;
-	c.writes.push_back(detail::erase(namespace_key(path), cur->version));
-	detail::load_changes(v, cur->record.shards, {}, c);
+	c.writes.push_back(detail::erase(leave_key(node, group), row->version));
 	return detail::chosen(c);
+}
+
+// A retired node's rows erased (D5), the first ones in group order, as many as `bound` holds;
+// `more` hears whether rows remain. Done when none is there; `invalid` while the node's record is
+// present and not retired.
+inline group::prepared retire_leaves(const view& v, node_id node, command_bound bound, bool* more = nullptr) {
+	if (more) { *more = false; }
+	if (node == 0) { return detail::refuse(verdict::invalid); }
+	if (const auto n = v.node(node); n && n->record.state != node_state::retired) { return detail::refuse(verdict::invalid); }
+	detail::sized_command c;
+	bool full = false, any = false;
+	const std::size_t least = encoded_size(detail::erase(leave_key(node, 1), 1));  // an erase's fewest bytes
+	v.scan(leaves_begin(node), leaves_end(node), bound.bytes / least + 1, [&](std::string_view key, std::uint64_t version, std::string_view) {
+		any = true;
+		auto w = detail::erase(std::string(key), version);
+		if (full || c.size_with(w) > bound.bytes) {
+			full = true;
+			return;
+		}
+		c.add(std::move(w));
+	});
+	if (!any) { return detail::done(); }
+	if (c.c.writes.empty()) { return detail::refuse(verdict::invalid); }
+	if (more) { *more = full; }
+	return detail::chosen(c.c);
+}
+
+// A `removed` row (D8) once `node`'s member `incarnation` left `group` of the index at `path`:
+// done when a `dropped` row or one at an incarnation at least as high is there; refused
+// (`version_conflict`) unless the record names the group and the node's record is present and
+// not retired.
+inline group::prepared note_removal(const view& v, std::string_view path, group_id group, node_id node, std::uint64_t incarnation) {
+	if (!valid_path(path) || group == 0 || node == 0 || incarnation == 0) { return detail::refuse(verdict::invalid); }
+	const auto ns = v.namespace_at(path);
+	if (!ns) { return detail::refuse(verdict::version_conflict, 0); }
+	if (std::none_of(ns->record.shards.begin(), ns->record.shards.end(), [&](const shard& s) { return s.group == group; })) { return detail::refuse(verdict::version_conflict, ns->version); }
+	const auto n = v.node(node);
+	if (!n || n->record.state == node_state::retired) { return detail::refuse(verdict::version_conflict, n ? n->version : 0); }
+	const auto row = v.leave(node, group);
+	if (row && (row->record.kind == leave_kind::dropped || row->record.incarnation >= incarnation)) { return detail::done(); }
+	command c;
+	c.writes.push_back(detail::put(leave_key(node, group), row ? row->version : 0, encode(leave_record{leave_kind::removed, incarnation, std::string(path)})));
+	return detail::chosen(c);
+}
+
+// --- the range read of a node's rows (D6) ---------------------------------------------------
+
+struct leave_row {
+	group_id group = 0;
+	std::uint64_t version = 0;
+	leave_record record;
+	bool operator==(const leave_row&) const = default;
+};
+struct leaves_page {
+	std::vector<leave_row> rows;
+	group_id next = 0;     // the last group returned: the next page's `after`
+	bool complete = true;  // no row past `next`
+};
+
+// A page of `node`'s rows with groups past `after` (0: from the first), in group order: at most
+// `max_rows`, ending at the row whose key and value bytes reach `max_bytes`, and at least one
+// when one is there. Read it inside a read_applied: each page is linearizable at its own index.
+inline leaves_page leaves(const index_type& ix, node_id node, group_id after, std::size_t max_rows, std::size_t max_bytes) {
+	if (node == 0 || max_rows == 0) { throw std::invalid_argument("strata::placement: a leave page needs a node and a row"); }
+	leaves_page page;
+	page.next = after;
+	if (after == ~group_id(0)) { return page; }
+	std::size_t bytes = 0;
+	bool full = false;
+	ix.scan(after ? leaves_after(node, after) : leaves_begin(node), leaves_end(node), max_rows + 1, [&](std::string_view k, std::string_view v, std::uint64_t version) {
+		if (full) {
+			page.complete = false;
+			return;
+		}
+		const auto id = leave_of(k);
+		if (!id) { throw corrupt_record("strata::placement: a leave key that names no row"); }
+		page.rows.push_back({id->second, version, decode_leave(v)});
+		page.next = id->second;
+		bytes += k.size() + v.size();
+		full = page.rows.size() == max_rows || bytes >= max_bytes;
+	});
+	return page;
 }
 
 }  // namespace strata::placement

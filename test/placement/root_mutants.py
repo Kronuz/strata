@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutants for the placement root (quest placement, task root).
+"""Mutants for the placement root (quest placement, task root; quest strata-leave-rows).
 
 Each mutant removes one guard of the records, the commands or placement (named beside it); its
 test must fail with it. Usage:
@@ -19,6 +19,7 @@ RECORDS = "include/strata/placement/records.hh"
 PLACEMENT = "include/strata/placement/placement.hh"
 APP = "include/strata/placement/root.hh"
 REC, PLACE, GROUP = "placement_root_records_test", "placement_root_placement_test", "placement_root_group_test"
+LEAVE = "placement_leave_rows_test"
 
 # name: (test, [(file, old, new), ...])
 MUTANTS = {
@@ -65,6 +66,35 @@ MUTANTS = {
     "leader-by-groups": (PLACE, [(PLACEMENT, "std::min_element(nodes.begin(), nodes.end(), by_leaders)", "std::min_element(nodes.begin(), nodes.end(), by_groups)")]),
     # Two data members run as a lasting two-voter group, with no witness (D7).
     "no-witness": (PLACE, [(PLACEMENT, "\tif (data == 2 && nodes.size() > 2) { out.push_back({nodes[2].node, role::witness}); }\n", "")]),
+    # Leave rows (quest strata-leave-rows). A delete writes no row for a learner.
+    "skip-learners": (LEAVE, [(APP, "\t\t\tif (x.node == 0 || x.incarnation == 0) { return detail::refuse(verdict::invalid); }\n",
+                               "\t\t\tif (x.node == 0 || x.incarnation == 0) { return detail::refuse(verdict::invalid); }\n"
+                               "\t\t\tif (x.role == kronuz::consensus::MemberRole::Learner) { continue; }\n")]),
+    # A retire erases past its command's bound.
+    "retire-past-bound": (LEAVE, [(APP, "if (full || c.size_with(w) > bound.bytes) {", "if (full) {")]),
+    # A delete puts every row in one command, past its bound.
+    "delete-past-bound": (LEAVE, [(APP, "for (; fit < puts.size() && c.size_with(puts[fit]) <= bound.bytes; ++fit)", "for (; fit < puts.size(); ++fit)")]),
+    # A delete's leading commands ignore the caller's cursor: a row acked between them comes back.
+    "split-ignores-cursor": (LEAVE, [(APP, "\t\tif (!after.empty() && key <= after) { continue; }\n", "")]),
+    # A node's row at an incarnation other than its highest.
+    "last-incarnation": (LEAVE, [(APP, "inc = std::max(inc, std::uint64_t(x.incarnation));", "inc = x.incarnation;")]),
+    # A retired node gets a row no retire will erase.
+    "retired-gets-row": (LEAVE, [(APP, "if (!n || n->record.state == node_state::retired) { continue; }", "if (!n) { continue; }")]),
+    # An ack erases a row naming another incarnation.
+    "ack-any-incarnation": (LEAVE, [(APP, "\tif (row->record.incarnation != incarnation) { return detail::refuse(verdict::version_conflict, row->version); }\n", "")]),
+    # A node with rows is removed: its rows outlive its record.
+    "remove-with-rows": (LEAVE, [(APP, "\tif (v.has_leaves(id)) { return detail::refuse(verdict::version_conflict, cur->version); }\n", "")]),
+    # A removal replaces a dropped row.
+    "removal-over-dropped": (LEAVE, [(APP, "if (row && (row->record.kind == leave_kind::dropped || row->record.incarnation >= incarnation)) {",
+                                      "if (row && (row->record.incarnation >= incarnation)) {")]),
+    # A path no leave row of the bound holds is created, so its namespace cannot be deleted.
+    "create-long-path": (LEAVE, [(APP, " || path.size() > max_leave_path(bound.bytes)", "")]),
+    # A page starts at its cursor's row, not past it: the row comes twice.
+    "page-inclusive": (LEAVE, [(APP, "after ? leaves_after(node, after) : leaves_begin(node)", "after ? leave_key(node, after) : leaves_begin(node)")]),
+    # The view's bounded scan reads `n` index records whatever the overlay hides.
+    "bounded-scan-overlay": (LEAVE, [(APP, "n > SIZE_MAX - hidden ? SIZE_MAX : n + hidden", "n")]),
+    # A leave record with incarnation 0.
+    "leave-incarnation-zero": (REC, [(RECORDS, "if (l.incarnation == 0) { r.fail(", "if (false) { r.fail(")]),
 }
 
 

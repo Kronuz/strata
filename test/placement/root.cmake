@@ -15,6 +15,15 @@ add_executable(placement_root_group_test "${placement_root_dir}/root_group_test.
 target_link_libraries(placement_root_group_test PRIVATE strata::placement)
 add_test(NAME placement_root_group COMMAND placement_root_group_test)
 set_tests_properties(placement_root_group PROPERTIES TIMEOUT 1500)
+# Leave rows (quest strata-leave-rows; docs/mechanisms/leave-rows.md).
+add_executable(placement_leave_rows_test "${placement_root_dir}/leave_rows_test.cc")
+target_link_libraries(placement_leave_rows_test PRIVATE strata::placement)
+add_test(NAME placement_leave_rows COMMAND placement_leave_rows_test)
+set_tests_properties(placement_leave_rows PROPERTIES TIMEOUT 600)
+# Their costs (docs/mechanisms/leave-rows.md, "Cost"): the smoke run keeps every phase building and running.
+add_executable(placement_leave_rows_bench "${placement_root_dir}/leave_rows_bench.cc")
+target_link_libraries(placement_leave_rows_bench PRIVATE strata::placement)
+add_test(NAME placement_leave_rows_bench_smoke COMMAND placement_leave_rows_bench smoke)
 # The decoders' fuzz target: its corpus replays in every build; with STRATA_FUZZ (Clang) the
 # libFuzzer binary builds too.
 add_executable(fuzz_placement_root_replay "${placement_root_dir}/root_fuzz.cc" fuzz/replay.cc)

@@ -48,7 +48,7 @@ std::shared_ptr<started<sg::submitted>> add(world& w, node& at, std::string name
 	return w.submit(at, [name, id](const sp::view& v) { return sp::add_node(v, named(name), id); });
 }
 std::shared_ptr<started<sg::submitted>> create(world& w, node& at, std::string path, std::size_t shards, std::uint32_t rf, std::shared_ptr<sp::namespace_record> placed = nullptr) {
-	return w.submit(at, [path, shards, rf, placed](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, 0, placed.get()); });
+	return w.submit(at, [path, shards, rf, placed](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, bound, 0, placed.get()); });
 }
 bool refused(const std::shared_ptr<started<sg::submitted>>& s, strata::verdict::outcome why) {
 	return s->done && !s->error && s->value->refused && s->value->refused->result == why;
@@ -129,13 +129,13 @@ void lone() {
 
 	// Deletes: twitter goes, twitter/user stays; then the node holds nothing and is removed.
 	for (const char* p : {"twitter", "later"}) {
-		auto d = w.submit(l, [p](const sp::view& v) { return sp::delete_namespace(v, p); });
+		auto d = w.submit(l, [p](const sp::view& v) { return sp::delete_namespace(v, p, no_members(v, p), bound); });
 		w.run_until(d);
 		check(accepted(d), std::string("delete ") + p);
 	}
 	auto gone = w.read(l, [](const sp::view& v) { return std::pair{v.namespace_at("twitter").has_value(), v.namespace_at("twitter/user").has_value()}; });
 	check(gone->value && *gone->value == std::pair{false, true}, "deleting twitter leaves twitter/user");
-	auto d = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "twitter/user"); });
+	auto d = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "twitter/user", no_members(v, "twitter/user"), bound); });
 	w.run_until(d);
 	auto rm2 = w.submit(l, [&](const sp::view& v) { return sp::remove_node(v, ids[0]); });
 	w.run_until(rm2);
@@ -174,7 +174,7 @@ void lone() {
 	// A command prepared from a view another command has since changed loses its race: strata
 	// refuses it on the version it expected, and the record stays as the winner wrote it.
 	std::string stale;
-	auto prep = w.read(l, [&](const sp::view& v) { return sp::create_namespace(v, "race", 1, 1).command; });
+	auto prep = w.read(l, [&](const sp::view& v) { return sp::create_namespace(v, "race", 1, 1, bound).command; });
 	if (check(prep->value.has_value(), "a stale command is prepared")) { stale = *prep->value; }
 	auto winner = std::make_shared<sp::namespace_record>();
 	auto won = create(w, l, "race", 2, 2, winner);
@@ -290,7 +290,7 @@ outcome minority(unsigned voters, std::uint64_t seed) {
 					}
 					if (created.count(r.path) && gen() % 2 == 0) {
 						r.erase = true;
-						r.s = w.submit(*l, [p = r.path](const sp::view& v) { return sp::delete_namespace(v, p); });
+						r.s = w.submit(*l, [p = r.path](const sp::view& v) { return sp::delete_namespace(v, p, no_members(v, p), bound); });
 					} else {
 						r.placed = std::make_shared<sp::namespace_record>();
 						r.s = create(w, *l, r.path, 1 + gen() % 3, std::uint32_t(1 + gen() % 3), r.placed);

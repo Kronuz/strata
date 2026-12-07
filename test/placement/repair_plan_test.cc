@@ -421,7 +421,7 @@ struct cluster {
 	}
 	void create(const std::string& path, std::uint32_t rf) {
 		sp::namespace_record ns;
-		check(r.run(sp::create_namespace(sp::view(r.ix), path, 1, rf, 0, &ns)), path + " is created");
+		check(r.run(sp::create_namespace(sp::view(r.ix), path, 1, rf, sp::command_bound{1 << 20}, 0, &ns)), path + " is created");
 		for (const auto& s : ns.shards) { found(s); }
 	}
 	// A shard recorded on `members` and its group founded on them.

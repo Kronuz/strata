@@ -24,6 +24,7 @@ One strata index holds every record. A key is a tag byte and the record's name:
 | `N` + id, 8 B big-endian | a node | name, addresses, certificate pin, state (`active`, `leaving`, `retired`), directory version, attributes |
 | `P` + path | a namespace, one per index | `rf`, settings version, per shard: group id, incarnation, members (node, role) |
 | `S` | the cluster settings | `replace_after` in ms (repair's; placement-repair.md); put, never erased |
+| `V` + node + group, 8 B big-endian each | a pending leave (leave-rows.md) | kind (`dropped`, `removed`), member incarnation, path |
 
 - **Paths.** A path is 1 to `max_path` bytes (strata's key limit, `format::max_term_bytes`, less
   the tag) of `/`-separated names, none empty, no NUL, no leading or trailing `/`. Its key stores
@@ -73,10 +74,11 @@ as it read it; a command that loses a race is refused `version_conflict` and pre
 |---|---|
 | add node | `D` (next id + 1), `N`+id (expected absent), `L`+id zero (expected absent) |
 | update node | `N`+id, `D` rewritten (the directory version moves) |
-| remove node | refused while its load holds a group; erases `N`+id and `L`+id, rewrites `D` |
-| create namespace | refused if the path exists; `P`+path (expected absent), `G` (next + shards), each chosen node's `L` |
+| remove node | refused while its load holds a group or a `V` row names it; erases `N`+id and `L`+id, rewrites `D` |
+| create namespace | refused if the path exists, or is longer than a leave row of the root's command bound holds; `P`+path (expected absent), `G` (next + shards), each chosen node's `L` |
 | replace namespace | `P`+path at its version, the `L` of every node whose memberships change |
-| delete namespace | `P`+path erased at its version, its members' `L` decremented |
+| delete namespace | given each shard group's membership at its drop: `P`+path erased at its version, its members' `L` decremented, a `V` row per member; past the command bound, the rows first in leading commands (leave-rows.md) |
+| ack leave, retire leaves, note removal | a `V` row erased or written (leave-rows.md) |
 
 ## Placement
 
@@ -124,4 +126,6 @@ again is repair's leader balance (`transfer_leadership`), not placement's.
   on every survivor, and their records equal each other's and a replay.
 - `test/placement/root_fuzz.cc`: the decoders under libFuzzer (`STRATA_FUZZ`); whatever decodes
   encodes back to the same bytes. Its corpus replays as ctest `fuzz_placement_root_replay`.
+- `test/placement/leave_rows_test.cc` (ctest `placement_leave_rows`): the leave rows; see
+  leave-rows.md.
 - `test/placement/root_mutants.py`: one mutant per guard, each killed by one of those tests.

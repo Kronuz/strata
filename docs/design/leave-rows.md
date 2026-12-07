@@ -1,6 +1,8 @@
 # Leave rows and a drop's membership at its index
 
-Status: design (quest strata-leave-rows, task T1), for the lead's check before any code. The
+Status: accepted as Xapiand's D191 (2026-12-07): D1-D8 stand; the path bound is the command's
+(below), Q2, Q3 and Q5 ruled as recommended, Q1 as T2b. T2a builds the placement side; how it works
+is docs/mechanisms/leave-rows.md. The
 consumer is Xapiand's `docs/design/shard-group-host/reconcile.md` ("The split", "Lifecycle: a
 pending leave row") and `shard-group-host.md` D7, D8 and Q2, on branch `quest/xapiand/cluster`.
 Line references: strata:1d7265f6, consensus:deb12f7 (strata's pin).
@@ -113,9 +115,10 @@ acked in between. A caller that loses its cursor (it crashed) starts again from 
 still there and equal are skipped, and a row already acked is written once more, which costs its
 node one more ack of a group it no longer holds.
 
-A single row larger than `max_bytes` (a path near `command_bytes`, fact 5) cannot be written: the
-prepare answers `invalid`, and that namespace cannot be deleted. Q4 closes that hole by bounding
-paths.
+A single row larger than `max_bytes` cannot be written, so creation bounds the path by the
+command: `create_namespace` refuses a path longer than `max_leave_path(command_bytes)`, the bound
+less a row's fixed bytes at their widest (64), and a namespace that can be created can be deleted
+(ruling D191). There is no separate path constant.
 
 *Not chosen:* refusing a delete that does not fit (a namespace with many shards or a long path
 could never be deleted); a count cap per command (no mechanism fails on a count; T2 measures the
@@ -354,10 +357,8 @@ the bundle's fixed bytes), `docs/mechanisms/replication-group.md` and
   command of the contract writes it. Options: (a) `note_removal` now (D8, one put, a few tests);
   (b) define the kind only and leave its writer to Xapiand's step 5 (a second strata pin then).
   Recommendation: (a).
-- **Q4 (lead, owner if it changes a public limit). A path's bound.** A path whose single row
-  exceeds `command_bytes` makes its namespace undeletable (D3). Options: (a) `max_path` = 4096
-  bytes (Linux's `PATH_MAX`; Elasticsearch's index name is at most 255 bytes), refused at create;
-  (b) leave paths unbounded and answer such a delete `invalid`. Recommendation: (a).
+- **Q4 (ruled, D191). A path's bound.** No constant: the longest path is what `command_bytes`
+  leaves after a row's fixed bytes, refused at create (D3).
 - **Q5 (lead). `docs/mechanisms/placement-root.md`.** Its key and command tables describe every
   root record; the leave rows belong there. Options: add it to the file set, or link from
   `leave-rows.md` only. Recommendation: add it.
