@@ -167,6 +167,53 @@ void codec() {
 	++cases;
 }
 
+// The marker's write under a plain-mode power cut at each of its mutations, over `seeds` crash
+// seeds: the restart reads no marker or the whole one, never a torn one (its bytes are ordered
+// ahead of its rename), and once the write returns, the whole one.
+void marker_cut(std::uint64_t seeds) {
+	context = "marker cut";
+	sg::bundle b;
+	b.position = 41;
+	b.term = 3;
+	b.state = std::string(3000, 's');  // past one sector
+	const sg::refound_marker m{5, 2, 9, cs::Identity{'N', 'C'}, cs::Identity{'N', 'G', '9'}, 1, j::Identity{'R', 'F'}, sg::encode(b)};
+	std::uint64_t cuts = 0, whole = 0, none = 0;
+	for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
+		for (std::uint64_t k = 0;; ++k) {
+			fl::filesystem fs;
+			fs.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+			fl::io io(fs);
+			fs.power_off_after(k);
+			bool returned = false;
+			try {
+				sg::write_marker(io, m);
+				returned = true;
+			} catch (const std::system_error&) {}
+			const bool cut = fs.powered_off();
+			fs.crash(seed * 1000 + k);
+			context = "marker cut at " + std::to_string(k) + ", seed " + std::to_string(seed);
+			try {
+				const auto r = sg::read_marker(io);
+				if (r) {
+					check(*r == m, "a marker read after the cut is the one written");
+					++whole;
+				} else {
+					check(!returned, "a returned write leaves the marker");
+					++none;
+				}
+			} catch (const sg::corrupt_refound_marker& e) {
+				check(false, std::string("the cut leaves no torn marker: ") + e.what());
+			}
+			++cuts;
+			if (!cut) { break; }
+		}
+	}
+	context = "marker cut";
+	check(whole > 0 && none > 0, "both ends are reached: " + std::to_string(whole) + " whole, " + std::to_string(none) + " none");
+	std::printf("refound: marker cut, %llu seeds: %llu cuts, %llu whole, %llu none\n", ull(seeds), ull(cuts), ull(whole), ull(none));
+	++cases;
+}
+
 // --- refound through the marker ----------------------------------------------------------------
 
 void marked(std::uint64_t seed, bool equal_ids) {
@@ -415,7 +462,13 @@ std::optional<sg::refound_marker> booted_marker;
 void carry_on_boot(world& w, const sg::refound_target& target, std::uint64_t old_incarnation) {
 	w.opens = [target, old_incarnation](node& x) {
 		auto io = x.index_io();
-		booted_marker = sg::read_marker(*io);
+		try {
+			booted_marker = sg::read_marker(*io);
+		} catch (const sg::corrupt_refound_marker& e) {  // a cut never leaves one: the bytes are ordered ahead of the rename
+			check(false, std::string("the restart reads the marker whole: ") + e.what());
+			booted_marker.reset();
+			return false;
+		}
 		if (!sg::refound_pending(*io)) {
 			const auto e = x.p->host->entry(gid);
 			if (x.p->host->status(gid) != j::GroupStatus::none && e && e->incarnation == old_incarnation) { return false; }
@@ -958,6 +1011,7 @@ int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	auto wants = [&](const char* c) { return only.empty() || only == c; };
 	if (wants("codec")) { codec(); }
+	if (wants("marker-cut")) { marker_cut(64); }
 	if (only == "crash") {  // `crash [seed=N[-M]] [word...]`: the configurations whose names hold every word
 		std::vector<std::string> words(argv + 2, argv + argc);
 		std::uint64_t first = 1, last = 1;

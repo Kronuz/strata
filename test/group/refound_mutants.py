@@ -38,6 +38,10 @@ MUTANTS = {
     "marker-unsynced": ("crash plain one power equal", [(MARKER,
         "\tdir.sync_directory();\n\tdir.flush_device();\n",
         "\tdir.sync_directory();\n")]),
+    # C1: the marker's bytes synced, not ordered ahead of its rename: a plain power cut keeps a torn `rf`.
+    "marker-unordered": ("marker-cut", [(MARKER,
+        "\t\tjn::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",
+        "\t\tf->sync();\n")]),
     # C1: the old group left before its marker is written.
     "marker-after-delete": ("crash full kill", [(REFOUND,
         "\twrite_marker(directory, m);\n\tco_await refound_detail::leave_old(l, m);\n",

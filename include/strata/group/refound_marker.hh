@@ -135,7 +135,8 @@ inline std::optional<refound_marker> read_marker(jn::IO& dir) {
 	return decode_marker(index_detail::read_all(*f));
 }
 
-// Writes the marker as repair's is: `rf.tmp` written and synced, renamed, the directory synced;
+// Writes the marker: `rf.tmp` written and ordered ahead of its rename (in plain mode a sync alone
+// lets the rename reach the disk without the bytes, a torn `rf`), renamed, the directory synced;
 // then the index's device flushed (D3), which settles the marker and strata's commit before it.
 inline void write_marker(jn::IO& dir, const refound_marker& m) {
 	namespace d = refound_detail;
@@ -148,7 +149,8 @@ inline void write_marker(jn::IO& dir, const refound_marker& m) {
 			f = dir.create_exclusive(d::marker_tmp);
 		}
 		for (std::size_t done = 0; done < bytes.size();) { done += f->write_at(done, std::string_view(bytes).substr(done)); }
-		f->sync();
+		jn::File* const written[] = {f.get()};
+		dir.order_files_and_directory(written);
 	}
 	dir.replace(d::marker_tmp, d::marker);
 	dir.sync_directory();
