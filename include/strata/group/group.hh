@@ -241,11 +241,11 @@ public:
 
 	// Opens the group: joins the loop's table, then recovers it when the host's table holds it,
 	// else creates it. A bounded group (damage to its log) recovers too: the Store loses it and the
-	// open fails (journal's lost-bound.md). On the loop. A failed open fences the group, closes its row,
-	// so the id opens again on this Driver, and tears down as close() does before it throws. Started on the loop,
-	// its Driver call enters before a request started after it, which so rides the reopen's turn
-	// (consensus quiescence.md).
-	task::task<void> open() {
+	// open fails (journal's lost-bound.md). On the loop. A failed open fences the group, closes its row
+	// in `teardown`'s mode (docs/mechanisms/group-close.md), so the id opens again on this Driver, and
+	// tears down as close() does before it throws. Started on the loop, its Driver call enters before a
+	// request started after it, which so rides the reopen's turn (consensus quiescence.md).
+	task::task<void> open(cs::Close teardown = cs::Close::now) {
 		if (task::current() != loop_->scheduler()) { co_await task::schedule_on{loop_->scheduler()}; }
 		if (!opening_) { throw std::logic_error("strata::group: the group was opened"); }
 		loop_->attach(id_, *this);  // another group with this id: refused, nothing begun
@@ -306,7 +306,7 @@ public:
 		// then refuses ("open on this Driver").
 		if (row) {
 			try {
-				co_await driver.close(id_);
+				co_await driver.close(id_, teardown);
 			} catch (...) {}
 		}
 		co_await leave();
@@ -376,8 +376,10 @@ public:
 	// The teardown always runs: a fenced group publishes nothing and throws group_fenced, a
 	// failed checkpoint throws its error, and either way its log and last bundle stand. On return
 	// the chore is idle and the group touches neither the index nor the directory again (both stay
-	// the host's, D169); a second close returns at once.
-	task::task<void> close() {
+	// the host's, D169); a second close returns at once. `mode` is the Store's close: Close::now commits
+	// the host's table record before the close returns, Close::deferred stages it for
+	// Host::commit_closes (docs/mechanisms/group-close.md).
+	task::task<void> close(cs::Close mode = cs::Close::now) {
 		closing_.store(true);
 		auto serial = co_await checkpoints_.lock();
 		if (torn_down()) { co_return; }
@@ -397,7 +399,7 @@ public:
 		}
 		co_await task::schedule_on{loop_->scheduler()};
 		try {
-			co_await loop_->driver().close(id_);
+			co_await loop_->driver().close(id_, mode);
 		} catch (...) {
 			if (!failed) { failed = std::current_exception(); }
 		}
@@ -418,8 +420,8 @@ public:
 	// open() and close() for a synchronous host (the catalog's open_payload and close_payload):
 	// block the calling thread until they end. The caller must be none of what they wait on: the
 	// loop, the group's chore, or a holder of the index's write lease, which apply and commit take.
-	void open_blocking() { blocking(open(), "open"); }
-	void close_blocking() { blocking(close(), "close"); }
+	void open_blocking(cs::Close teardown = cs::Close::now) { blocking(open(teardown), "open"); }
+	void close_blocking(cs::Close mode = cs::Close::now) { blocking(close(mode), "close"); }
 
 	// The host freed space: a stalled apply retries.
 	void resume() {
