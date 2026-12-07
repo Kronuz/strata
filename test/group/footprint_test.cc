@@ -195,6 +195,14 @@ int counted_fcntl(int fd, int command) {
 	return nosync || skip_syncs ? 0 : ::fcntl(fd, command);
 }
 #elif defined(__linux__)
+int counted_fdatasync(int fd) {
+	++syncs;
+	return nosync || skip_syncs ? 0 : ::fdatasync(fd);
+}
+int counted_syncfs(int fd) {
+	++syncs;
+	return nosync || skip_syncs ? 0 : ::syncfs(fd);
+}
 int counted_writeback(int fd) {
 	++syncs;
 	return nosync || skip_syncs ? 0 : ::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
@@ -206,7 +214,7 @@ std::unique_ptr<j::PosixIO> directory(const fs::path& p) {
 #ifdef __APPLE__
 	io->replace_sync_calls(&counted_fsync, &counted_fcntl);
 #elif defined(__linux__)
-	io->replace_sync_calls(&counted_fsync, &counted_writeback);
+	io->replace_sync_calls(&counted_fsync, &counted_fdatasync, &counted_writeback, &counted_syncfs);
 #else
 	io->replace_sync_calls(&counted_fsync);
 #endif
