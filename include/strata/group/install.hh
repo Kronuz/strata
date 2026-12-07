@@ -214,6 +214,7 @@ public:
 	void replace(std::string_view a, std::string_view b) override { io_.replace(path(a), path(b)); }
 	void remove(std::string_view n) override { io_.remove(path(n)); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(path(n)); }
 	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override {
 		struct cursor final : kronuz::journal::DirectoryCursor {

@@ -200,6 +200,7 @@ public:
 	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view name) override { return inner_->entry_footprint(name); }
 	std::optional<kronuz::journal::EntryInspection> inspect_entry(std::string_view name) override { return inner_->inspect_entry(name); }
 	void sync_directory() override { inner_->sync_directory(); }
+	void flush_device() override { inner_->flush_device(); }
 	void sync_files(std::span<kronuz::journal::File* const> files) override {
 		auto inner = unwrap(files);
 		inner_->sync_files(inner);

@@ -686,7 +686,7 @@ void posix_counts() {
 #ifdef STRATA_MAP_COUNT
 		const std::size_t base_maps = count_map_lines();
 #endif
-		auto io = counted_io::make({&budget, &catalog, nullptr}, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir); });
+		auto io = counted_io::make({&budget, &catalog, nullptr}, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full}); });
 		CHECK(count_open_descriptors() - base_fds == budget.used(D) && budget.used(D) == 1);
 		{
 			auto f = io->create_exclusive("seg");

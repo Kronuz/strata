@@ -265,7 +265,7 @@ struct bench_host {
 		h.soft_hot = o.soft_hot;
 		h.resolve = [this](const cat_t::opening& op) -> std::unique_ptr<kronuz::journal::IO> {
 			const fs::path dir = dir_of(root, std::strtoull(std::string(op.key.substr(1)).c_str(), nullptr, 10));
-			return counted_io::make(op.counts, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir, 0600, kronuz::journal::PosixIOOptions{true, true}); });
+			return counted_io::make(op.counts, [&] { return std::make_unique<kronuz::journal::PosixIO>(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true}); });
 		};
 		h.timer = [this](std::uint64_t delay, std::function<void()> fn) { timer.add(delay, std::move(fn)); };
 		cat = std::make_unique<cat_t>(std::move(h));
@@ -417,7 +417,7 @@ void promote_probe(const fs::path& root, std::uint64_t n) {
 	std::vector<double> t;
 	std::size_t segments = 0;
 	for (std::uint64_t i = 0; i < n; ++i) {
-		kronuz::journal::PosixIO io(dir_of(root, i), 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(dir_of(root, i), kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		kv_index::options ko;
 		ko.keyed = true;
 		ko.defer_io = true;

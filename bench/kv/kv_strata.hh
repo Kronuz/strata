@@ -66,7 +66,7 @@ struct digest_printer {
 
 namespace {
 
-constexpr kronuz::journal::PosixIOOptions host_io{true, true};
+constexpr kronuz::journal::PosixIOOptions host_io{kronuz::journal::FlushMode::full, true, true};
 
 // How the engine starts: creating its indexes or reopening them, at `loops` loops (0: KV_LOOPS, or 1).
 struct kv_opening {
@@ -83,7 +83,7 @@ public:
 	static std::shared_ptr<kronuz::journal::IO> posix_io(const std::string& dir) {
 		std::filesystem::create_directories(dir);
 		std::filesystem::permissions(dir, std::filesystem::perms::group_write | std::filesystem::perms::others_write, std::filesystem::perm_options::remove);
-		return std::make_shared<kronuz::journal::PosixIO>(dir, 0600, host_io);
+		return std::make_shared<kronuz::journal::PosixIO>(dir, host_io);
 	}
 
 	using opening = kv_opening;

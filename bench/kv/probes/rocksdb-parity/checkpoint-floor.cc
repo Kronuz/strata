@@ -45,7 +45,7 @@ jr::TurnLogOptions geometry() {
 std::shared_ptr<jr::IO> posix_io(const std::string& dir) {
 	std::filesystem::create_directories(dir);
 	std::filesystem::permissions(dir, std::filesystem::perms::group_write | std::filesystem::perms::others_write, std::filesystem::perm_options::remove);
-	return std::make_shared<jr::PosixIO>(dir, 0600, jr::PosixIOOptions{true, true});
+	return std::make_shared<jr::PosixIO>(dir, jr::PosixIOOptions{jr::FlushMode::full, true, true});
 }
 
 void phase(const char* name) {

@@ -77,7 +77,7 @@ int measure(std::string dir, std::uint64_t value_size, bool extra) {
 	std::filesystem::permissions(dir, std::filesystem::perms::group_write | std::filesystem::perms::others_write, std::filesystem::perm_options::remove);
 	strata::byte_budget budget(std::uint64_t(16) << 30);  // never under pressure: nothing flushes
 	{
-		kronuz::journal::PosixIO io(dir, 0600, kronuz::journal::PosixIOOptions{true, true});
+		kronuz::journal::PosixIO io(dir, kronuz::journal::PosixIOOptions{kronuz::journal::FlushMode::full, true, true});
 		typename kv_index::options o;
 		o.keyed = true;
 		o.budget = &budget;
