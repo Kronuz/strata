@@ -22,7 +22,10 @@ CPUS=8 MEM=16384 "$V" linux start
 echo "vm: qemu-system-x86_64 -accel hvf -cpu host, 8 vCPU, 16 GiB, virtio disk cache=none discard=unmap detect-zeroes=unmap"
 vm 'uname -sr; nproc; free -g | head -2; findmnt -no SOURCE,FSTYPE,OPTIONS /; df -h / | tail -1'
 git -C "$root" archive --prefix=rfsrc/ HEAD | vm 'rm -rf ~/rfsrc && tar -xf - -C ~'
-vm 'set -e; cmake -S ~/rfsrc -B ~/rfbuild -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null && ninja -C ~/rfbuild refound_cost | tail -1'
+# The build's errors print and fail the run (a pipe into tail would hide both).
+vm 'set -e; cmake -S ~/rfsrc -B ~/rfbuild -G Ninja -DCMAKE_BUILD_TYPE=Release >~/rfbuild.log 2>&1 || { tail -40 ~/rfbuild.log; exit 1; }
+ninja -C ~/rfbuild refound_cost >>~/rfbuild.log 2>&1 || { grep -E -A12 "^FAILED|error:" ~/rfbuild.log | head -80; exit 1; }
+tail -1 ~/rfbuild.log'
 [ "$1" = build ] && exit 0
 count=$2; mode=${3:-full}
 # fsync latency on the run's file system: 200 4 KiB overwrites, each fsync'd.
@@ -37,4 +40,8 @@ for i in range(200):
 os.close(fd); os.unlink(p); t.sort()
 print(f"vm fsync 4 KiB: median {t[100]*1e3:.3f} ms, p90 {t[180]*1e3:.3f} ms, p99 {t[198]*1e3:.3f} ms (200)")
 EOF'
-vm "set -e; rm -rf ~/rfrun && mkdir ~/rfrun && cd ~/rfrun && ~/rfbuild/refound_cost $count serial $mode && ~/rfbuild/refound_cost $count batched $mode; cd && rm -rf ~/rfrun"
+# One command per line: set -e stops at the first failure (inside an && list it would not).
+vm "set -e; rm -rf ~/rfrun; mkdir ~/rfrun; cd ~/rfrun
+~/rfbuild/refound_cost $count serial $mode
+~/rfbuild/refound_cost $count batched $mode
+cd; rm -rf ~/rfrun"
