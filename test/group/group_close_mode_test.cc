@@ -119,14 +119,23 @@ struct started {
 	std::exception_ptr error;
 	std::optional<T> value;
 };
+// Runs `work` on `on`. `done` is set only once work's frames are destroyed: a frame's promise holds
+// a reference to the exception, and dropping it on the driver after the handoff races the reader.
 template <class T>
 std::shared_ptr<started<T>> start(task::scheduler_ref on, task::task<T> work) {
 	auto s = std::make_shared<started<T>>();
-	task::spawn(on, std::move(work), [s](std::exception_ptr e, std::optional<T> v) {
-		s->error = e;
-		s->value = std::move(v);
-		s->done.store(true, std::memory_order_release);
-	});
+	auto run = [](task::task<T> w, std::shared_ptr<started<T>> to) -> task::task<void> {
+		{
+			auto inner = std::move(w);
+			try {
+				to->value.emplace(co_await std::move(inner));
+			} catch (...) {
+				to->error = std::current_exception();
+			}
+		}
+		to->done.store(true, std::memory_order_release);
+	};
+	task::spawn(on, run(std::move(work), s), [](std::exception_ptr) {});
 	return s;
 }
 std::shared_ptr<started<bool>> start(task::scheduler_ref on, task::task<void> work) {
