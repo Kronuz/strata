@@ -328,8 +328,9 @@ struct world {
 		}
 		return any;
 	}
-	// Stops the node; a power cut fails its IO from here and loses what was not synced.
-	void shut(node& x, bool power_cut) {
+	// Stops the node; a power cut fails its IO from here and loses what was not synced, each disk
+	// by the seed's coin unless its policy fixes the picks.
+	void shut(node& x, bool power_cut, fl::crash_policy host = {}, fl::crash_policy dir = {}) {
 		auto& p = *x.p;
 		if (power_cut) {
 			x.host_disk.power_off_after(0);
@@ -371,8 +372,8 @@ struct world {
 		x.p.reset();
 		if (power_cut) {
 			const auto s = seed * 7 + x.id + crashes * 1000;
-			x.host_disk.crash(s);
-			x.dir_disk.crash(s * 3 + 1);
+			x.host_disk.crash(s, host);
+			x.dir_disk.crash(s * 3 + 1, dir);
 		}
 	}
 

@@ -5,10 +5,10 @@ Each mutant removes one check, flush or order; refound_test's case beside it mus
   test/group/refound_mutants.py BUILD_DIR NAME     the named case's status with the mutant
   test/group/refound_mutants.py BUILD_DIR --list
 BUILD_DIR is configured here (Ninja, Release) when it holds no build. group_refound_test is built
-whole first, then the mutant applied, rebuilt and run, and every file restored. Exits 0 when the
-case passes (the mutant survives), the case's nonzero status when it fails, and 127 when the
-build, the mutant or its rebuild fails, so a `campaign job submit --fails-without` job passes
-only on a killed mutant.
+whole first, then the mutant applied, rebuilt and run, and every file restored; a `journal:` file
+is the build's journal source. Exits 0 when the case passes or its gate skips it (exit 77: the
+mutant survives), the case's nonzero status when it fails, and 127 when the build, the mutant or
+its rebuild fails, so a `campaign job submit --fails-without` job passes only on a killed mutant.
 """
 import pathlib
 import subprocess
@@ -19,6 +19,8 @@ REFOUND = "include/strata/group/refound.hh"
 MARKER = "include/strata/group/refound_marker.hh"
 GROUP = "include/strata/group/group.hh"
 TARGET = "group_refound_test"
+SKIPPED = 77  # the case's gate (ctest SKIP_RETURN_CODE): no failure, so never a kill
+JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
 
 # name: (the case's arguments that kill it, [(file, old, new), ...])
 MUTANTS = {
@@ -35,10 +37,19 @@ MUTANTS = {
     "close-flush-early": ("crash plain one power equal", [(REFOUND,
         "\told.flush_around_commits();\n",
         "\tl.host().flush_device();\n")]),
-    # C1: the marker unlinked with the old group's delete and the found in the journal's cache.
-    "unlink-unbarriered": ("crash plain one power equal", [(GROUP,
-        "\t\t\t\t\t\t\tloop_->host().flush_device();\n",
+    # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
+    # unflushed: a later power cut loses the found with the marker gone.
+    "unlink-unbarriered": ("crash plain kill", [(GROUP,
+        "\t\t\t\t\t\t\tif (!founded) { loop_->host().flush_device(); }\n",
         "")]),
+    # C1: journal's found not durable on return (its four device flushes gone: the founding table
+    # commits' and its publication turn's), so nothing flushes before the marker's unlink.
+    "found-unflushed": ("crash plain after", [(JOURNAL + "include/journal/host.h",
+        "\t\tfiles.clear();\n\t\tif (founding) { io_->flush_device(); }\n",
+        "\t\tfiles.clear();\n"), (JOURNAL + "include/journal/host.h",
+        "\t\tio_->sync_directory();\n\t\tif (founding) { io_->flush_device(); }\n",
+        "\t\tio_->sync_directory();\n"), (JOURNAL + "include/journal/journal.h",
+        "token, founding_);", "token, false);")]),
     # C1: the marker written without its device flush, then the old group deleted.
     "marker-unsynced": ("crash plain one power equal", [(MARKER,
         "\tdir.sync_directory();\n\tdir.flush_device();\n",
@@ -73,8 +84,8 @@ MUTANTS = {
         '\tif (theirs.configuration == mine.configuration) { return "the target\'s configuration identity is the old group\'s"; }\n',
         ""), ("test/group/refound_test.cc",
         "\tauto target = fresh(gid);\n\tw.shut(x, false);\n",
-        "\tauto target = fresh(gid);\n\ttarget.options.configuration.cluster = x.p->g->configuration().cluster;\n"
-        "\ttarget.options.configuration.configuration = x.p->g->configuration().configuration;\n\tw.shut(x, false);\n")]),
+        ("\tauto target = fresh(gid);\n\ttarget.options.configuration.cluster = x.p->g->configuration().cluster;\n"
+         "\ttarget.options.configuration.configuration = x.p->g->configuration().configuration;\n\tw.shut(x, false);\n"))]),
     # The old group's membership goes unchecked: a group of two voters closes and is marked.
     "voters-unchecked": ("two-voters", [(REFOUND,
         '\tif (!lone) { return "the group is not a lone voter of this node"; }\n',
@@ -113,7 +124,7 @@ def main():
     saved = {}
     try:
         for file, old, new in edits:
-            f = ROOT / file
+            f = out / "_deps/journal-src" / file[len(JOURNAL):] if file.startswith(JOURNAL) else ROOT / file
             saved.setdefault(f, f.read_text())
             text = f.read_text()
             if text.count(old) != 1:
@@ -125,6 +136,9 @@ def main():
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
             return 127
         run = subprocess.run([str(out / TARGET), *case.split()], check=False)
+        if run.returncode == SKIPPED:
+            print(f"mutant {name}: {case} skipped by the gate, 0 failures (survives)")
+            return 0
         print(f"mutant {name}: {case} {'fails (killed)' if run.returncode else 'passes (survives)'}")
         return run.returncode
     finally:

@@ -272,6 +272,7 @@ public:
 			// Recovery goes first: the ranges Core delivers meanwhile wait behind it.
 			hold_.store(true);
 			std::optional<bundle> restored;
+			bool founded = false;
 			const auto status = loop_->host().status(id_);
 			if (marked && status == jn::GroupStatus::none) {
 				// Rule 3: the found at the marker's bundle, strata's head on it, else nothing written.
@@ -282,6 +283,7 @@ public:
 				}
 				co_await driver.create_from_capture(id_, opening_->identity, source{b.marker->bundle, 0, base.position, base.term, 0}, base.term + refound_term_shift);
 				restored = std::move(base);
+				founded = true;
 			} else if (status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
 				// With the last close's record, a matching one resumes its term with no election.
 				// The gate refuses before Start, so a refused journal stays as recovered (D3).
@@ -302,13 +304,14 @@ public:
 				co_await driver.create(id_, opening_->identity);
 			}
 			co_await on_chore(
-				[this, b = std::move(restored), marked]() mutable {
+				[this, b = std::move(restored), marked, founded]() mutable {
 					try {
 						recover(std::move(b));
-						// The new group whole: the journal's device settles the old group's delete
-						// and the found, then the marker goes, before any range applies (D3).
+						// The new group whole, then the marker goes, before any range applies (D3). A
+						// found that returned is durable, the old group's delete with it (journal's
+						// Store::found flushes the device); one recovered after a cut may be cached.
 						if (marked) {
-							loop_->host().flush_device();
+							if (!founded) { loop_->host().flush_device(); }
 							remove_marker(files_.io());
 						}
 					} catch (...) {
