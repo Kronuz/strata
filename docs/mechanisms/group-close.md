@@ -117,18 +117,21 @@ faultfs devices in plain mode (each row checked by value, every seed):
 `IO::flush_device` flushes in any mode, so a full-mode checkpoint pays the two flushes too, after
 syncs that already flushed; the IO does not name its mode.
 
-What the two flushes cost, by `refound_cost 50 checkpoint plain` under a strict hold on the macOS
-development machine (job 261208-090507-7b6ee0, two runs each, alternated). The before side is
-strata:941e2e7a with this bench; both sides ran on one APFS volume (no `host root`), so the numbers
-are two flushes of one drive, not of two:
+What the flushes cost, by `refound_cost 50 checkpoint plain` and `refound_cost 50 release plain`
+under a strict hold on the macOS development machine (job 261208-113018-144d52, strata:2e2194fc,
+two runs each, alternated). The before side is strata:941e2e7a with this bench; both sides ran on
+one APFS volume (no `host root`), so the numbers are flushes of one drive, not of two:
 
 | Per group | Before | After | Device flushes | Time in them |
 |---|---|---|---|---|
-| a checkpoint over a write | 5.6, 5.9 ms | 47.6, 48.8 ms | 0 -> 2.00 | 41.0, 41.2 ms |
-| a checkpointing close | 5.3, 5.6 ms | 31.2, 31.9 ms | 0 -> 2.00 | 25.5, 26.0 ms |
+| a checkpoint over a write | 5.98, 6.24 ms | 49.4, 49.6 ms | 0 -> 2.00 | 41.7, 42.3 ms |
+| a checkpointing close | 5.19, 4.73 ms | 31.8, 32.2 ms | 0 -> 2.00 | 25.3, 26.4 ms |
+| a superseded pin's release that moves strata's head | 0.91, 0.97 ms | 22.0, 21.5 ms | 0 -> 1.00 | 20.8, 20.2 ms |
 
-File syncs are unchanged (25.10 and 21.12 per group). The flushes are the whole difference: about
-8.5x per checkpoint and 5.9x per checkpointing close on this drive.
+File syncs are unchanged (25.10, 21.12 and 4.00 per group). The flushes are the whole difference:
+about 8x per checkpoint, 6x per checkpointing close and 23x per head-moving release on this drive.
+A release that keeps the head (strata at the checkpoint) flushes nothing. A learner's install pays
+one index-device flush after its stage, beside a transfer of the whole image; it is not timed here.
 
 ## Two devices: strata's head never passes the journal's flushed log (D197)
 
