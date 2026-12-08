@@ -2,9 +2,9 @@
 // one chore (inline schedulers, one thread), each over its own PosixIO directory, one journal
 // host for all, each with one write. Each is re-founded as a new group (its own id past COUNT, a
 // new cluster) and its target opened over the same directory. Two phases, timed apart: the
-// re-founds (R, the close with its flushes, the marker, Left) and the targets' opens (the found,
-// the journal flush, the unlink). `serial` runs one group's phase at a time, `batched` the whole
-// phase at once, so the journal's turns and flushes are shared. Per phase it prints wall time,
+// re-founds (R, the close with its flushes, the marker, Left) and the targets' opens (the found
+// and the unlink). `serial` runs one group's phase at a time, `batched` the whole
+// phase at once, so the journal's turns are shared; each re-found and found flushes its own devices. Per phase it prints wall time,
 // file syncs and device flushes, in total and per group.
 // `refound_cost COUNT serial|batched [full|plain] [root]`: the directories under `root` (a new one
 // under the current directory, removed at the end).

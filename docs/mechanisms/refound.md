@@ -38,8 +38,13 @@ binding and applies the open's rules:
 
 The old group still held at the marker's incarnation under the target's id (equal ids, Left not
 run) is refused: `refound_finish` leaves it first. With a marker the open takes no closed record.
-Once the group recovered at the bundle, on the chore and before any range applies, the
-journal's device is flushed and the marker unlinked.
+Once the group recovered at the bundle, on the chore and before any range applies, the marker is
+unlinked. A found that returned is durable, the old group's delete before it with it: journal's
+`Store::found` flushes the device around its table commits and its publication's turn in every
+flush mode (journal docs/mechanisms/sync-mode.md; consensus's `create_from_capture` returns once
+the record is durable, DRIVER.md). On the stored path (rule 4) the found may be one a kill cut
+before it returned, its record recovered from the drive's cache, so the journal's device is
+flushed before the unlink there.
 
 ## Lifecycle and crash points
 
@@ -50,7 +55,7 @@ journal's device is flushed and the marker unlinked.
 | Marking | `rf.tmp` and its ordering point, rename, directory sync, index device flush | as Closing; the next marker write truncates `rf.tmp` |
 | Marked | `Driver::leave` of the old incarnation | marker: `refound_finish` leaves it, the target's open founds |
 | Left | the target's open: `create_from_capture` | marker: the target's open founds (rule 3) |
-| Founded | recovery at the bundle, journal device flush | marker: the target's open recovers (rule 4) |
+| Founded | recovery at the bundle; on the stored path, the journal device flushed | marker: the target's open recovers (rule 4) |
 | Opening | the marker's unlink | as Founded |
 | Serving new | none | the new group |
 
@@ -59,8 +64,9 @@ and each drive orders only its own): the journal's before the close's strata com
 keeps strata at P_b and loses the log's tail: the old group is refused, journal older); the
 index's after that commit (else the journal's drive writes out the close's record, which forgets
 the log through P_b, while the index's drive loses the commit: index older); the index's after
-the marker (it settles before the old group is deleted); the journal's before the unlink (the
-delete and the found settle before the marker goes). The marker needs no journal flush: after
+the marker (it settles before the old group is deleted); the found's own before the unlink (the
+delete and the found settle before the marker goes), and the journal's on the stored path, where a
+kill kept a found's record in the drive's cache before the found returned. The marker needs no journal flush: after
 it the old group reads closed, or released when a cut lost the close's record, and both go
 forward, provided the journal's close commit keeps its table shard whole (old or new) under a
 plain power cut. At journal a2f10bf it does not: a plain close alone, then a power cut, leaves
@@ -85,18 +91,32 @@ c49ac00 and 08d2242).
   uncut run must serve the target. Each restart ends Serving new (the target's identities,
   no marker, the old incarnation gone, the hard term past T_b + 2^32, the records a replay of what
   the node applied) or Serving old, where a second re-found completes.
+  A cut lands only at the cut device's own mutations, so each power row without `split` also cuts
+  the power once the target serves, three ways: the journal's drive loses every unsynced byte
+  while the index's keeps all it wrote, the reverse, and both by the seed's coin (one disk: that
+  disk loses them, and the coin); the restart must serve the target again. A kill's restart that
+  serves the target takes the first of these too, which reaches a found recovered on the stored
+  path. `after` runs only the cuts once the target serves.
   `split` (plain, two devices, power) loses only the cut device's cache, the other's drive having
   written its own out: each drive orders its own cache, never one against the other. `seed=N[-M]`
   sweeps crash seeds; `journal` or `index` cuts one disk only; a failed restart names the marker
-  it found and the host's status of both ids. A plain power cut whose restart meets the journal's
-  own torn records (an id `lost` in its table, or a checkpoint naming a missing or torn artifact)
-  prints `BLOCKED on journal-record-order` and counts apart: a run with only those exits 77, which
-  ctest reports as skipped, and any other failure exits 1. Detent's journal-record-order orders
-  both records; strata pins it next, and then the run has none.
+  it found and the host's status of both ids. A plain power cut whose restart meets one of the two
+  tears journal-record-order orders prints `BLOCKED on journal-record-order` and counts apart: the
+  close's table commit torn under the marker (both ids `lost`, the open's "the journal holds no
+  group" refusal), or, with no marker and the old group stored, its checkpoint naming an artifact
+  the cut emptied ("artifact metadata read made invalid progress"). Any other refusal fails,
+  whatever its words. A run with only those exits 77, which ctest reports as skipped, and
+  `refound_mutants.py` counts as the mutant surviving. Strata pins journal-record-order next, and
+  then the gate goes.
 - `marker-cut`: the marker's write cut at each mutation in plain mode over 64 seeds: no marker or
   the whole one, never a torn one.
 - `close-cut [N]`: a plain close alone (no re-found), with and without a write before it, then a
   power cut; the group must open (closed or stored). Not in ctest while journal's close tears.
+  The re-found's close flushes both devices only through `sync_and_commit`: a close whose
+  checkpoint is not fresh commits nothing, so its strata commit, an earlier ordinary checkpoint's,
+  is first index-flushed at the marker, and a split index cut before it refuses the old group
+  (index older). That is the ordinary checkpoint's hazard (strata-close-flush-both-devices); the
+  sweep's write in flight makes the close's checkpoint fresh.
 - `points` (C3): writes at both ack levels and a re-found started at each event of their run.
 - `chained`: shard C re-founds to A's freed id; A's `refound_finish`, run after C's target
   founded there, leaves C's group alone.
@@ -104,12 +124,23 @@ c49ac00 and 08d2242).
   byte-equal.
 
 `test/group/refound_mutants.py` names each mutant and the case that kills it:
-`close-unbarriered`, `close-flush-early`, `close-index-unflushed`, `unlink-unbarriered`,
-`marker-unsynced`, `marker-unordered`,
+`close-unbarriered`, `close-flush-early`, `close-index-unflushed`, `unlink-unbarriered` (the
+stored path's flush; `crash plain kill`), `found-unflushed` (journal's four found flushes removed
+from the build's journal source; `crash plain after`), `marker-unsynced`, `marker-unordered`,
 `marker-after-delete`, `unlink-before-found`, `id-only`, `voters-unchecked`, `target-unchecked`.
 
 `bench/refound/refound_cost.cc` (C6) re-founds COUNT lone voters on real directories, one at a
-time or each phase at once, and prints wall time, file syncs and device flushes per phase.
+time or each phase at once, and prints wall time, file syncs and device flushes per phase. The
+counters count calls, not drive flushes: on macOS `syncs` are `fsync` and `F_BARRIERFSYNC` and
+`flushes` are `F_FULLFSYNC` (full mode makes every file sync one, and `IO::flush_device`); on
+Linux `syncs` are `fsync` and `fdatasync` and `flushes` are `syncfs`. On ext4 each `fsync` and
+`fdatasync` also flushes the drive's cache, so its drive flushes are syncs plus flushes; on APFS
+they are the flushes. The batched arm runs each phase's groups at once and shares the journal's
+turns, but each `refound` and each found flushes its own devices: nothing batches strata's
+flushes. At strata:ca78f4b1 (journal a2f10bf, full mode, 1,000 groups per arm), drive flushes
+per group: APFS re-found 27.35 serial, 26.08 batched, open 17.11 and 13.15; ext4 re-found 30.35
+and 29.08, open 17.11 and 13.15. The open there still flushed the journal before every unlink;
+A5 is measured again at the landing head.
 
 The model, `docs/design/refound/refound_model.py`, checks the crash order, the close and the ids
 over the design's steps in plain and full modes on one and two devices, and kills the same

@@ -58,7 +58,7 @@ index; the re-found is rare, so it flushes the devices itself, whatever the mode
 | before the close checkpoint's strata commit | the journal's | the old log through P_b: else a cut keeps strata's commit and loses the log's tail, and the old group is refused (journal older) |
 | after that strata commit, before the close's table record | the index's | strata's head at P_b: else the journal's drive writes out the close's record, which forgets the log through P_b, while the index's drive loses the commit, and the old group is refused (index older) |
 | the marker's sync | the index's | the marker |
-| after `create_from_capture` returns, before the marker's unlink | the journal's | the old group's delete and the found: else a cut keeps the unlink and loses both groups' state |
+| before the marker's unlink, on the recover path only (rule 4) | the journal's | the old group's delete and a found a kill cut before it returned, its record in the drive's cache: else a later cut keeps the unlink and loses both groups' state. A found that returned needs none: journal's `Store::found` flushes the device around its table commits and its publication's turn in every flush mode, durable on return (journal docs/mechanisms/sync-mode.md), the delete before it with it |
 
 Each drive orders only its own cache, so every write a later one depends on is flushed on its own
 device first. The marker needs no journal flush: what follows it reads the old group closed or,
@@ -67,7 +67,8 @@ while the journal's table commit keeps its shard whole, old or new, under a plai
 the close's commit must do (journal: an ordered commit), not only the delete's.
 
 A carry of many groups may batch each row once per device per phase (stop every shard's writes,
-one flush, every close; every marker, one flush; every found, one flush, every unlink).
+one flush, every close; every marker, one flush; every found, every unlink). The re-found's API has
+no batched flush: `refound_cost`'s batched arm shares the journal's turns, not strata's flushes.
 
 ## D4. Ids and identities
 
@@ -86,7 +87,7 @@ process dies in that state.
 |---|---|---|---|
 | Serving old | old group stored; no marker | `refound(old, target)` passing R → Closing; refused by R: stays, nothing written | the old group; opens as today |
 | Closing | proposals refused; checkpoints until one covers the commit index, the journal's device flushed just before each checkpoint's strata commit and the index's just after it (D3); the row closed | closed at the bundle (D2) → Marking. A checkpoint error, fence or ENOSPC: `refound` throws it; not at the bundle: `refound_refused`. Either way nothing is written and Xapiand reopens the old group | no marker: the old group, closed or released; it opens and replays; `refound` again |
-| Marking | `rf.tmp` | renamed, then the index's device flushed (D3) → Marked | as Closing; the open sweeps `rf.tmp` |
+| Marking | `rf.tmp` | renamed, then the index's device flushed (D3) → Marked | as Closing; the next marker write truncates `rf.tmp` |
 | Marked | marker; old group closed, or released if a cut lost its close record | `Driver::leave` of the old id while the host holds the marker's incarnation there → Left | marker: `refound_finish` deletes it, then the target opens |
 | Left | marker; no group at the old incarnation | the target's open (rule 3) → Founded | marker: the target's open founds |
 | Founded | marker; the new group, durable on return | journal flush; the gate holds H = base → Opening | marker, the new group whole: the open recovers it |
@@ -114,7 +115,8 @@ takes no closed record: one kept by id names the old group's identity (core.h:10
    at term T_b + 2^32, epoch 0, and the stored path with `restored` the marker's bundle.
 4. The target stored or closed at an incarnation other than the marker's old one: the stored path.
 
-Before every unlink, the journal's device is flushed (D3).
+Before the unlink on the stored path, the journal's device is flushed; a found that returned is
+already durable (D3).
 
 ## Why an old copy never votes
 
@@ -193,12 +195,14 @@ Group tests in `test/group/`, each run as a job; each mutant fails only its case
 
 - C1, a crash at every step: kill and power cut (faultfs, full and plain modes, the world's
   `host_disk` and `dir_disk` and one disk) at each write from the first journal flush to the
-  unlink; ids distinct, equal, and chained (shard C takes A's freed id; D4 refuses a swap); writes in
+  unlink, and a power cut once the target serves (each drive losing its cache alone, and both);
+  ids distinct, equal, and chained (shard C takes A's freed id; D4 refuses a swap); writes in
   flight at both ack levels. Each restart ends
   Serving new with C3's digest, the old incarnation absent, the base (P_b, T_b); or, before the
   marker, Serving old, and a second `refound` completes. Mutants: `close-unbarriered`, `close-flush-early` (the journal flush before the checkpoint
   loop: a write placed during the loop is past it),
-  `unlink-unbarriered` (each journal flush dropped), `marker-unsynced` (the marker without its
+  `unlink-unbarriered` (the stored path's flush before the unlink dropped), `found-unflushed`
+  (journal's found flushes dropped, so nothing settles it before the unlink), `marker-unsynced` (the marker without its
   device flush), `marker-after-delete`, `unlink-before-found` (the found answered before it is
   durable), `id-only` (`refound_finish` deletes by id: A's finish deletes C's new group at A's
   freed id).
