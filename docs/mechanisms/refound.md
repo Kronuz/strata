@@ -43,8 +43,9 @@ unlinked. A found that returned is durable, the old group's delete before it wit
 flush mode (journal docs/mechanisms/sync-mode.md; consensus's `create_from_capture` returns once
 the record is durable, DRIVER.md). On the stored path (rule 4) the found may be one a kill cut
 before it returned, its record recovered from the drive's cache, so the journal's device is
-flushed before the unlink there. That flush settles the drive's cache only; a record a kill left
-unsynced needs the journal's recovery to sync it (`crash ... later`, below).
+flushed before the unlink there. The journal's open orders a killed process's last turn ahead of
+the open record that names it (journal 08893ef, its L7), and that flush makes both durable before
+the marker goes (the kill rows' later power cut, below).
 
 ## Lifecycle and crash points
 
@@ -68,13 +69,9 @@ the marker (it settles before the old group is deleted); the found's own before 
 delete and the found settle before the marker goes), and the journal's on the stored path, where a
 kill kept a found's record in the drive's cache before the found returned. The marker needs no journal flush: after
 it the old group reads closed, or released when a cut lost the close's record, and both go
-forward, provided the journal's close commit keeps its table shard whole (old or new) under a
-plain power cut. At journal a2f10bf it does not: a plain close alone, then a power cut, leaves
-the group `lost` (`close-cut`), and the crash sweep's "the journal holds no group" refusals are
-that tear. Nor does it order a checkpoint's artifact ahead of the record naming it, so a cut of
-the journal's drive alone can leave the old group's checkpoint naming an empty artifact
-("artifact metadata read made invalid progress"). journal-record-order orders both (journal
-c49ac00 and 08d2242).
+forward, because the journal's close commit keeps its table shard whole (old or new) under a
+plain power cut (every table commit ordered, journal c49ac00) and orders a checkpoint's artifact
+ahead of the record naming it (journal 08d2242).
 
 ## How it is checked
 
@@ -95,34 +92,21 @@ c49ac00 and 08d2242).
   the power once the target serves, three ways: the journal's drive loses every unsynced byte
   while the index's keeps all it wrote, the reverse, and both by the seed's coin (one disk: that
   disk loses them, and the coin); the restart must serve the target again. `after` runs only the
-  cuts once the target serves. `later` gives each kill's restart that serves the target the first
-  of these too, which reaches a found recovered on the stored path. It is out of ctest: a kill
-  keeps bytes no sync reached (the turn's write before its barrier), the journal recovers them as
-  durable, the restart builds on them, and the later cut loses them (seed 1: full mode, two disks
-  journal cuts 72 and 75, one disk index cuts 91 and 94; plain also 24 and 36). That is the
-  journal's recovery, not the re-found's, until it syncs what it recovers.
+  cuts once the target serves. Each kill's restart that serves the target then takes the first of
+  these too, the journal's drive losing its cache: it reaches a found recovered on the stored path,
+  whose record a kill kept unsynced, and the journal's flush before the unlink.
   `split` (plain, two devices, power) loses only the cut device's cache, the other's drive having
   written its own out: each drive orders its own cache, never one against the other. `seed=N[-M]`
   sweeps crash seeds; `journal` or `index` cuts one disk only; a failed restart names the marker
-  it found and the host's status of both ids. A plain power cut whose restart meets one of the two
-  tears journal-record-order orders prints `BLOCKED on journal-record-order` and counts apart: the
-  close's table commit torn under the marker (both ids `lost`, the open's "the journal holds no
-  group" refusal), or, with no marker and the old group stored, its checkpoint naming an artifact
-  the cut emptied ("artifact metadata read made invalid progress"). Any other refusal fails,
-  whatever its words. A run with only those exits 77, which ctest reports as skipped, and
-  `refound_mutants.py` counts as the mutant surviving. Strata pins journal-record-order next, and
-  then the gate goes.
+  it found and the host's status of both ids; every refusal fails.
 - `marker-cut`: the marker's write cut at each mutation in plain mode over 64 seeds: no marker or
   the whole one, never a torn one.
 - `close-cut [N]`: a plain close alone (no re-found), made now or deferred, with and without a
   write before it, then a power cut; the group must open (closed or stored), and on two devices
   the close flushes each device once when it checkpoints a write, else never
-  ([group-close.md](group-close.md)). Not in ctest until strata pins journal-record-order, whose
-  close no longer tears. `checkpoint-cut [N]`: that write checkpointed by an ordinary checkpoint
-  before a clean close, which commits and flushes nothing: a split cut keeps the ordinary
-  checkpoint's journal record over an index drive that lost its commit, or the reverse, and the
-  group is refused. That is the ordinary checkpoint's hazard, open (strata-close-flush-both-devices'
-  journal); the crash sweep's write in flight makes the close's checkpoint fresh.
+  ([group-close.md](group-close.md)). `checkpoint-cut [N]`: that write checkpointed by an
+  ordinary checkpoint, which flushes each device once, before a clean close, which commits and
+  flushes nothing. Both run in ctest at 16 seeds.
 - `points` (C3): writes at both ack levels and a re-found started at each event of their run.
 - `chained`: shard C re-founds to A's freed id; A's `refound_finish`, run after C's target
   founded there, leaves C's group alone.

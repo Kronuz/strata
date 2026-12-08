@@ -7,9 +7,9 @@ Each mutant removes one check, flush or order; refound_test's case beside it mus
 CASE replaces the mutant's own case (refound_test's arguments). BUILD_DIR is configured here
 (Ninja, Release) when it holds no build. group_refound_test is built whole first, then the mutant
 applied, rebuilt and run, and every file restored; a `journal:` file is the build's journal
-source. Exits 0 when the case passes or its gate skips it (exit 77: the
-mutant survives), the case's nonzero status when it fails, and 127 when the build, the mutant or
-its rebuild fails, so a `campaign job submit --fails-without` job passes only on a killed mutant.
+source. Exits 0 when the case passes (the mutant survives), the case's nonzero status when it
+fails, and 127 when the build, the mutant or its rebuild fails, so a `campaign job submit
+--fails-without` job passes only on a killed mutant.
 """
 import pathlib
 import subprocess
@@ -20,31 +20,29 @@ REFOUND = "include/strata/group/refound.hh"
 MARKER = "include/strata/group/refound_marker.hh"
 GROUP = "include/strata/group/group.hh"
 TARGET = "group_refound_test"
-SKIPPED = 77  # the case's gate (ctest SKIP_RETURN_CODE): no failure, so never a kill
 JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
 
 # name: (the case's arguments that kill it, [(file, old, new), ...])
 MUTANTS = {
-    # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache
-    # (journal older). Also kills `close-cut 16` (a plain close alone, two disks, a write).
-    "close-unbarriered": ("crash plain one power equal", [(GROUP,
-        "\t\tif (closing) { loop_->host().flush_device(); }\n",
-        "")]),
-    # C1: the close's strata commit left in the index drive's cache while the journal's drive
-    # writes the close's record out: the log forgets what the index lacks (index older). Also
-    # kills `close-cut 16`.
+    # C1: a checkpoint commits strata at P_b with the log's tail in the journal drive's cache
+    # (journal older): the close's or an ordinary one's. Also kills `close-cut 16` and
+    # `checkpoint-cut 16` (plain, two disks).
+    "close-unbarriered": ("crash plain", [(GROUP,
+        "\t\tfiles_.sync(b.files);\n\t\tloop_->host().flush_device();\n", "\t\tfiles_.sync(b.files);\n")]),
+    # C1: a checkpoint's strata commit left in the index drive's cache while the journal's drive
+    # writes its record out (the checkpoint's or the close's): the log forgets what the index
+    # lacks (index older). Also kills `close-cut 16` and `checkpoint-cut 16`.
     "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
-        "\t\tif (closing) { files_.io().flush_device(); }\n", "")]),
+        "\t\tfiles_.io().flush_device();\n", "")]),
     # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
     # write placed during the close's checkpoints is past it.
-    "close-flush-early": ("crash plain one power equal", [(GROUP,
-        "\t\tif (closing) { loop_->host().flush_device(); }\n", ""), (GROUP,
+    "close-flush-early": ("crash plain", [(GROUP,
+        "\t\tfiles_.sync(b.files);\n\t\tloop_->host().flush_device();\n", "\t\tfiles_.sync(b.files);\n"), (GROUP,
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
-    # unflushed: a later power cut loses the found with the marker gone. `later` also fails without
-    # it while the journal recovers a kill's unsynced bytes as durable (docs/mechanisms/refound.md).
-    "unlink-unbarriered": ("crash plain kill later", [(GROUP,
+    # unflushed: a later power cut loses the found with the marker gone.
+    "unlink-unbarriered": ("crash plain kill", [(GROUP,
         "\t\t\t\t\t\t\tif (!founded) { loop_->host().flush_device(); }\n",
         "")]),
     # C1: journal's found not durable on return (its four device flushes gone: the founding table
@@ -54,9 +52,9 @@ MUTANTS = {
         "\t\tfiles.clear();\n"), (JOURNAL + "include/journal/host.h",
         "\t\tio_->sync_directory();\n\t\tif (founding) { io_->flush_device(); }\n",
         "\t\tio_->sync_directory();\n"), (JOURNAL + "include/journal/journal.h",
-        "token, founding_);", "token, false);")]),
+        "token, founding_ ? TurnOrder::flushed : TurnOrder::none);", "token, TurnOrder::none);")]),
     # C1: the marker written without its device flush, then the old group deleted.
-    "marker-unsynced": ("crash plain one power equal", [(MARKER,
+    "marker-unsynced": ("crash plain", [(MARKER,
         "\tdir.sync_directory();\n\tdir.flush_device();\n",
         "\tdir.sync_directory();\n")]),
     # C1: the marker's bytes synced, not ordered ahead of its rename: a plain power cut keeps a torn `rf`.
@@ -143,9 +141,6 @@ def main():
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
             return 127
         run = subprocess.run([str(out / TARGET), *case.split()], check=False)
-        if run.returncode == SKIPPED:
-            print(f"mutant {name}: {case} skipped by the gate, 0 failures (survives)")
-            return 0
         print(f"mutant {name}: {case} {'fails (killed)' if run.returncode else 'passes (survives)'}")
         return run.returncode
     finally:
