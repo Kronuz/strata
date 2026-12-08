@@ -118,18 +118,21 @@ faultfs devices in plain mode (each row checked by value, every seed):
 syncs that already flushed; the IO does not name its mode.
 
 What the flushes cost, by `refound_cost 50 checkpoint plain` and `refound_cost 50 release plain`
-under a strict hold on the macOS development machine (job 261208-113018-144d52, strata:2e2194fc,
+under a strict hold on the macOS development machine (job 261208-123805-d89abe, strata:90384831,
 two runs each, alternated). The before side is strata:941e2e7a with this bench; both sides ran on
-one APFS volume (no `host root`), so the numbers are flushes of one drive, not of two:
+one APFS volume (no `host root`), so the numbers are flushes of one drive, not of two. The before
+side's first run is cold (12.0, 8.1 and 1.5 ms); the table gives each side's two runs:
 
 | Per group | Before | After | Device flushes | Time in them |
 |---|---|---|---|---|
-| a checkpoint over a write | 5.98, 6.24 ms | 49.4, 49.6 ms | 0 -> 2.00 | 41.7, 42.3 ms |
-| a checkpointing close | 5.19, 4.73 ms | 31.8, 32.2 ms | 0 -> 2.00 | 25.3, 26.4 ms |
-| a superseded pin's release that moves strata's head | 0.91, 0.97 ms | 22.0, 21.5 ms | 0 -> 1.00 | 20.8, 20.2 ms |
+| a checkpoint over a write | 12.05, 5.79 ms | 49.98, 51.90 ms | 0 -> 2.00 | 41.4, 41.4 ms |
+| a checkpointing close | 8.06, 4.74 ms | 33.65, 36.25 ms | 0 -> 2.00 | 25.9, 28.1 ms |
+| a superseded pin's release that moves strata's head | 1.55, 1.03 ms | 22.57, 22.63 ms | 0 -> 1.00 | 20.5, 20.6 ms |
 
 File syncs are unchanged (25.10, 21.12 and 4.00 per group). The flushes are the whole difference:
-about 8x per checkpoint, 6x per checkpointing close and 23x per head-moving release on this drive.
+about 9x per checkpoint, 7x per checkpointing close and 22x per head-moving release on this drive
+against the warm before run. Cutting them (one barrier where a flush is not needed, batched head
+moves) is quest strata-flush-cost's (D199); this mechanism keeps its no-loss rule.
 A release that keeps the head (strata at the checkpoint) flushes nothing. A learner's install pays
 one index-device flush after its stage, beside a transfer of the whole image; it is not timed here.
 
