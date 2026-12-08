@@ -33,7 +33,7 @@ MUTANTS = {
     # writes its record out (the checkpoint's or the close's): the log forgets what the index
     # lacks (index older). Also kills `close-cut 16` and `checkpoint-cut 16`.
     "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
-        "\t\tfiles_.io().flush_device();\n", "")]),
+        "\t\t});\n\t\tfiles_.io().flush_device();\n", "\t\t});\n")]),
     # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
     # write placed during the close's checkpoints is past it.
     "close-flush-early": ("crash plain", [(GROUP,
