@@ -100,8 +100,8 @@ without the other:
 
 So every checkpoint that commits a new artifact (`checkpoint()`, the chore's, a close's, the
 re-found's close included) runs `sync_and_commit` as: the bundle's files synced,
-`Host::flush_device()`, strata committed (or committed and pinned), `IO::flush_device()` on the
-directory, then the publication. A checkpoint that is not fresh (nothing applied past the last
+`Host::flush_device()` when the commit moves strata's head (the next section), strata committed
+(or committed and pinned), `IO::flush_device()` on the directory, then the publication. A checkpoint that is not fresh (nothing applied past the last
 bundle) commits nothing and flushes nothing, so a clean close, made now or deferred, flushes
 neither device. What each step flushes, counted by `close-cut` and `checkpoint-cut` on two
 faultfs devices in plain mode (each row checked by value, every seed):
@@ -131,25 +131,31 @@ The index's flush after a commit orders it before a journal record that relies o
 checkpoint's publication moves the journal's base, so only a checkpoint needs it: a later commit
 that a cut loses leaves P_H at an earlier head, which the base never passed.
 
-Every site that commits strata, at strata:a6e6973b (before D197). "Moves P_H" says when the head
-the commit records can pass the durable one:
+Every site that commits strata a group's index sees. "Moves P_H" says when the head the commit
+records can pass the durable one; the group's sites all commit through `commit_at(head, commit)`
+(group.hh:1291), which flushes the journal's device when `head` is past `manifest().applied_index`:
 
 | Site | File:line | Moves P_H | Journal flush before | Index flush after |
 |---|---|---|---|---|
-| a checkpoint's commit, `sync_and_commit` | group.hh:1267 | a fresh checkpoint: yes | yes, 1264 | yes, 1279 |
-| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1270, install.hh:372 | as the checkpoint | yes, 1264 | yes, 1279 |
+| a checkpoint's commit, `sync_and_commit` | group.hh:1264, 1266 | a fresh checkpoint: yes | `commit_at` | yes, 1279 |
+| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1264, install.hh:372 | as the checkpoint | `commit_at` | yes, 1279 |
 | `make_pin`'s release after a failed listing | install.hh:378 | no: the head its checkpoint just recorded | not needed | not needed |
-| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1481, 1491 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | no | not needed |
-| `release_superseded`: the stale pins of an earlier process | group.hh:1614 | yes: queued at `recover` (1368), it can run after replay applied past P_H | **no** | not needed |
-| `release_superseded`: a superseded pin | group.hh:1637 | yes: queued at a publication (1252), a refused one (1244), an activation (1752) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | **no** | not needed |
-| `release_pins_held`: a close's, made now or deferred | group.hh:1696 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | **no** | not needed |
-| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1378, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | **no** | not needed: until activation sweeps it, the complete stage is an accepted base (`binding`) |
+| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1501 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (flushes nothing) | not needed |
+| `release_superseded`: the stale pins of an earlier process | group.hh:1624 | yes: queued at `recover` (1378), it can run after replay applied past P_H | `commit_at` | not needed |
+| `release_superseded`: a superseded pin | group.hh:1647 | yes: queued at a publication (1252), a refused one (1244), an activation (1762) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
+| `release_pins_held`: a close's, made now or deferred | group.hh:1706 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | `commit_at` | not needed |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: until activation sweeps it, the complete stage is an accepted base (`binding`) |
 | an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
-| the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no** | not needed |
+| the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no**: the hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group | not needed |
 
-D197's sweep routes every group site above through one path, `group::commit_at(head, commit)`:
-the journal's device flushed when `head` is past `manifest().applied_index`, then the commit. The
-catalog's hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group.
+At strata:a6e6973b the checkpoint's two rows flushed the journal unconditionally and the release,
+install and catalog rows not at all (this table's first form, strata:102e319a).
+
+`refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
+(each drive losing its cache in turn, and the coin): a superseded pin's release (the voter's chore
+held while a write commits, so the write applies before the release), the stale pin's release after
+a kill and replay, and a learner's install. A head-moving release flushes the journal's device
+(checked by value). `running-cut` cuts a running group after a checkpoint raced by a write.
 
 ## A created, never-written group
 
