@@ -5,12 +5,14 @@
 // submit.hh): node ids, group ids and placement are chosen there, and apply only checks and writes.
 #pragma once
 
+#include "strata/core/command.hh"
 #include "strata/core/index.hh"
 #include "strata/group/group.hh"
 #include "strata/group/submit.hh"
 #include "strata/placement/placement.hh"
 #include "strata/placement/records.hh"
 
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -74,11 +76,26 @@ static_assert(group::application<root>);
 
 // --- reads -------------------------------------------------------------------------------
 
+// What an attributes replace is conditioned on: the namespace's incarnation, its first shard's
+// group id (never reused, M1, so a path deleted and created again differs), and its strata
+// version, which restarts at 1 on a create. Caches of a record key by it, never by version alone.
+struct namespace_stamp {
+	group_id group = 0;
+	std::uint64_t version = 0;
+	bool operator==(const namespace_stamp&) const = default;
+};
+
 // A record and its strata version.
 template <class R>
 struct versioned {
 	std::uint64_t version = 0;
 	R record;
+
+	namespace_stamp stamp() const
+		requires std::same_as<R, namespace_record>
+	{
+		return {record.shards.front().group, version};  // a decoded record has a shard
+	}
 };
 
 // The index plus this leader's commands placed and not applied (submit.hh's `pending`), each
@@ -178,7 +195,14 @@ inline group::prepared refuse(verdict::outcome why, std::uint64_t current = 0) {
 	v.current_version = current;
 	return {{}, false, v};
 }
-inline group::prepared chosen(const command& c) { return {encode(c), true, std::nullopt}; }
+// A command for consensus: refused `invalid` at prepare past its ceiling (core command.hh,
+// consensus's command limit and strata's stored-record cap), so nothing past it is placed.
+inline group::prepared proposal(const command& c, bool leader_chose) {
+	auto bytes = encode(c);
+	if (bytes.size() > ::strata::command::max_bytes) { return refuse(verdict::invalid); }
+	return {std::move(bytes), leader_chose, std::nullopt};
+}
+inline group::prepared chosen(const command& c) { return proposal(c, true); }
 inline write put(std::string key, std::uint64_t expected, std::string value) { return {write::put, std::move(key), expected, std::move(value)}; }
 inline write erase(std::string key, std::uint64_t expected) { return {write::erase, std::move(key), expected, {}}; }
 
@@ -226,8 +250,9 @@ inline group::prepared add_node(const view& v, node_record n, node_id* assigned 
 	c.writes.push_back(detail::touch_directory(v, id + 1));
 	c.writes.push_back(detail::put(node_key(id), 0, encode(n)));
 	c.writes.push_back(detail::put(load_key(id), 0, encode(load_record{})));
-	if (assigned) { *assigned = id; }
-	return detail::chosen(c);
+	auto out = detail::chosen(c);
+	if (assigned && !out.refused) { *assigned = id; }
+	return out;
 }
 
 // A node's record replaced (its addresses, pin, state): refused when the node is absent.
@@ -257,8 +282,9 @@ inline group::prepared remove_node(const view& v, node_id id) {
 
 // A namespace for `path`, its shards placed on the active nodes: refused (`version_conflict`)
 // when the path exists, `invalid` for a bad path, no shards, rf 0 or no active node.
-// `placed` hears the record.
-inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, std::uint64_t settings_version = 0, namespace_record* placed = nullptr) {
+// `placed` hears the record. `attributes` are the application's from the start, in the same
+// commit: no reader sees the record without them.
+inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, std::uint64_t settings_version = 0, namespace_record* placed = nullptr, std::string attributes = {}) {
 	if (!valid_path(path) || shards == 0 || rf == 0) { return detail::refuse(verdict::invalid); }
 	if (const auto cur = v.namespace_at(path)) { return detail::refuse(verdict::version_conflict, cur->version); }
 	auto nodes = v.active();
@@ -268,18 +294,21 @@ inline group::prepared create_namespace(const view& v, std::string_view path, st
 	namespace_record ns;
 	ns.rf = rf;
 	ns.settings_version = settings_version;
+	ns.attributes = std::move(attributes);
 	for (auto& members : place(nodes, shards, rf)) { ns.shards.push_back(shard{next++, 1, std::move(members)}); }
 	command c;
 	c.writes.push_back(detail::put(namespace_key(path), 0, encode(ns)));
 	c.writes.push_back(detail::put(groups_key(), g ? g->version : 0, encode(groups_record{next})));
 	detail::load_changes(v, {}, ns.shards, c);
-	if (placed) { *placed = ns; }
-	return detail::chosen(c);
+	auto out = detail::chosen(c);
+	if (placed && !out.refused) { *placed = std::move(ns); }
+	return out;
 }
 
 // A namespace's record replaced (repair: members, roles, incarnations), the loads following:
-// refused when the path is absent or the new record names an unknown node.
-inline group::prepared replace_namespace(const view& v, std::string_view path, const namespace_record& next) {
+// refused when the path is absent or the new record names an unknown node. Its attributes stay
+// the current record's: replace_attributes alone changes them.
+inline group::prepared replace_namespace(const view& v, std::string_view path, namespace_record next) {
 	if (!valid_path(path)) { return detail::refuse(verdict::invalid); }
 	const auto cur = v.namespace_at(path);
 	if (!cur) { return detail::refuse(verdict::version_conflict, 0); }
@@ -288,12 +317,32 @@ inline group::prepared replace_namespace(const view& v, std::string_view path, c
 			if (!v.load(m.node)) { return detail::refuse(verdict::invalid); }
 		}
 	}
+	next.attributes = cur->record.attributes;
 	std::string bytes = encode(next);
 	if (!valid_record(namespace_key(path), bytes)) { return detail::refuse(verdict::invalid); }
 	command c;
 	c.writes.push_back(detail::put(namespace_key(path), cur->version, std::move(bytes)));
 	detail::load_changes(v, cur->record.shards, next.shards, c);
 	return detail::chosen(c);
+}
+
+// A namespace's attributes replaced, the application's compare-and-set: it applies only when the
+// record's stamp is `read`, the one the caller read; otherwise it is refused (`version_conflict`,
+// naming the current version), and `current` hears the current stamp ({0, 0} when the path is
+// absent). Shards, rf and settings version stay as they are.
+inline group::prepared replace_attributes(const view& v, std::string_view path, namespace_stamp read, std::string attributes, namespace_stamp* current = nullptr) {
+	if (!valid_path(path)) { return detail::refuse(verdict::invalid); }
+	const auto cur = v.namespace_at(path);
+	const namespace_stamp now = cur ? cur->stamp() : namespace_stamp{};
+	if (!cur || now.version != read.version || now.group != read.group) {
+		if (current) { *current = now; }
+		return detail::refuse(verdict::version_conflict, now.version);
+	}
+	auto next = cur->record;
+	next.attributes = std::move(attributes);
+	command c;
+	c.writes.push_back(detail::put(namespace_key(path), cur->version, encode(next)));
+	return detail::proposal(c, false);  // the caller's condition: a conflict at apply is its answer
 }
 
 // A namespace deleted, its members' loads decremented: refused when the path is absent.
