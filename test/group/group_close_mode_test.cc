@@ -401,8 +401,9 @@ void modes() {
 			check(c->second.host_syncs - st->second.host_syncs == clean->second.host_syncs, "and the close made now adds one table record's syncs: " + c->second.show() + " / " + st->second.show());
 		}
 	}
-	// One commit_closes for every staged record: one table commit, which syncs each table shard it
-	// touches and then the table, where each close made now syncs its own.
+	// One commit_closes for every staged record is one table commit: a clean close made now's syncs
+	// (its shard and the commit's directory syncs, which journal c49ac00 and 3a2b81c order) plus one
+	// per further shard, each record touching at most one.
 	context = "modes, commit_closes";
 	const auto before = p.now(100);
 	const auto committed = p.commit_closes();
@@ -410,7 +411,7 @@ void modes() {
 	check(committed == staged.size(), "commit_closes commits the " + std::to_string(staged.size()) + " staged records: " + std::to_string(committed));
 	for (const auto id : staged) { check(p.store(id) == received::committed, "group " + std::to_string(id) + "'s record is committed"); }
 	if (const auto clean = seen.find({shape::created, received::committed}); clean != seen.end()) {
-		check(spent.host_syncs <= staged.size() + 1 && spent.host_syncs < staged.size() * clean->second.host_syncs,
+		check(spent.host_syncs <= clean->second.host_syncs + staged.size() - 1 && spent.host_syncs < staged.size() * clean->second.host_syncs,
 			"in one table commit: " + spent.show() + ", one close made now: " + clean->second.show());
 	}
 	std::printf("%s: %zu records; host %llu syncs, %llu mutations\n", context.c_str(), committed, (unsigned long long)spent.host_syncs, (unsigned long long)spent.host_mutations);
