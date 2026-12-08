@@ -20,7 +20,6 @@ namespace {
 using namespace group_test;
 
 std::uint64_t cases = 0;
-std::uint64_t blocked = 0;  // restarts refused by the journal's own torn records (crash_run)
 unsigned long long ull(std::uint64_t v) { return static_cast<unsigned long long>(v); }
 
 // Every file on a disk, by name: what the process reads back.
@@ -534,24 +533,13 @@ struct span_of {
 	bool retried = false;  // the first re-found refused, the write in flight past its checkpoint
 };
 
-// A plain power cut's restart refused by one of the journal's own tears that Detent's
-// journal-record-order orders, and only those (the gate, until strata pins it): the close's table
-// commit torn under the marker, both ids `lost` and the open's D4 refusal; or the old group's
-// checkpoint naming an artifact whose bytes the cut lost, no marker. Prints it BLOCKED, else FAILs.
-void restart_refused(node& x, const c1& c, const sg::refound_target& target) {
+// A restart that does not open: a failure naming the marker and the host's status of both ids.
+void restart_refused(node& x, const sg::refound_target& target) {
 	const auto e = x.p->host->entry(gid);
 	const auto error = error_of(x.p->opening);
 	const auto old_status = x.p->host->status(gid), target_status = x.p->host->status(target.id);
 	const auto found = "the restart opens: " + error + " [marker " + (booted_marker ? "1" : "0") + ", old id status " + std::to_string(static_cast<int>(old_status)) +
 		" incarnation " + (e ? std::to_string(e->incarnation) : std::string("none")) + ", target status " + std::to_string(static_cast<int>(target_status)) + "]";
-	const bool torn_close = booted_marker && old_status == j::GroupStatus::lost && target_status == j::GroupStatus::lost &&
-		error.find("the journal holds no group under strata's durable head") != std::string::npos;
-	const bool torn_artifact = !booted_marker && old_status == j::GroupStatus::stored && error == "artifact metadata read made invalid progress";
-	if (c.plain && (torn_close || torn_artifact)) {
-		++blocked;
-		std::fprintf(stderr, "BLOCKED on journal-record-order [%s]: %s\n", context.c_str(), found.c_str());
-		return;
-	}
 	check(false, found);
 }
 
@@ -562,7 +550,7 @@ constexpr std::uint64_t after_run = ~std::uint64_t(0);
 const char* const end_names[] = {"", "the journal's drive loses its cache", "the index's drive loses its cache", "both by the coin"};
 
 // A power cut once the node serves the target, then the restart: it serves the target again.
-void cut_serving(world& w, node& x, const c1& c, const sg::refound_target& target, std::uint64_t old_incarnation, const sg::bundle& base, int end) {
+void cut_serving(world& w, node& x, const sg::refound_target& target, std::uint64_t old_incarnation, const sg::bundle& base, int end) {
 	constexpr fl::crash_policy lose{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
 	constexpr fl::crash_policy keep{fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh};
 	booted_marker.reset();
@@ -574,20 +562,16 @@ void cut_serving(world& w, node& x, const c1& c, const sg::refound_target& targe
 		w.shut(x, true, end == 1 ? lose : keep, end == 1 ? keep : lose);
 	}
 	w.boot(x);
-	if (!opened(w, x)) { return restart_refused(x, c, target); }
+	if (!opened(w, x)) { return restart_refused(x, target); }
 	if (!check(x.p->g->identity() == target.identity, "a power cut once the target serves keeps the target")) { return; }
 	serving_new(x, target, gid, old_incarnation, base);
 }
 
-// `later`: a kill's restart that serves the target then takes a power cut (end 1). Out of the
-// default sweep: a kill keeps bytes no sync reached, the journal recovers them as durable, and the
-// later cut loses them (journal Findings, "kill then power").
-bool later_cuts = false;
-
 // One C1 run: a lone voter with a write in flight, the re-found and the target's open, `disk`
 // (1 the journal's, 2 the index's, 0 none) cut `k` mutations in, then the restart checked. At
 // k = after_run the run goes uncut and the power is cut once the target serves, ended `disk`
-// (cut_serving). Returns false once the cut is past the run's last mutation.
+// (cut_serving). A kill's restart that serves the target then takes a power cut too, the journal's
+// drive losing its cache (end 1). Returns false once the cut is past the run's last mutation.
 bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_of* span = nullptr) {
 	world w(1, seed, false, {}, c.one_disk);
 	std::mt19937_64 gen(seed);
@@ -648,7 +632,7 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		// Uncut, the run serves the target: the cuts then reach every write to the marker's unlink.
 		if (!cut && check(s->done && !s->error, "the uncut re-found completes: " + error_of(s)) &&
 			check(x.open() && serving_new(x, target, gid, old_incarnation, *base), "the uncut run serves the target") && after) {
-			cut_serving(w, x, c, target, old_incarnation, *base, disk);
+			cut_serving(w, x, target, old_incarnation, *base, disk);
 		}
 		return after;
 	}
@@ -666,11 +650,7 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 	}
 	w.boot(x);
 	if (!opened(w, x)) {
-		if (c.power) {
-			restart_refused(x, c, target);
-		} else {
-			restart_refused(x, c1{}, target);  // a kill's restart has no gate
-		}
+		restart_refused(x, target);
 		return true;
 	}
 	if (!c.plain && acked) {
@@ -686,12 +666,12 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		carry_on_boot(w, target, again);
 		if (!carried(w, x, target)) { return true; }
 		const auto at = x.p->g->recovered();
-		if (serving_new(x, target, gid, again, at) && !c.power && later_cuts) { cut_serving(w, x, c, target, again, at, 1); }
+		if (serving_new(x, target, gid, again, at) && !c.power) { cut_serving(w, x, target, again, at, 1); }
 		return true;
 	}
 	if (!check(booted_marker.has_value() || base.has_value(), "the target opens from a marker")) { return true; }
 	const auto at = booted_marker ? sg::decode(booted_marker->bundle) : *base;
-	if (serving_new(x, target, gid, old_incarnation, at) && !c.power && later_cuts) { cut_serving(w, x, c, target, old_incarnation, at, 1); }
+	if (serving_new(x, target, gid, old_incarnation, at) && !c.power) { cut_serving(w, x, target, old_incarnation, at, 1); }
 	return true;
 }
 
@@ -702,10 +682,6 @@ void crash(std::uint64_t seed, std::vector<std::string> only) {
 	bool cuts = true;  // `after`: only the cuts once the target serves
 	if (const auto at = std::find(only.begin(), only.end(), "after"); at != only.end()) {
 		cuts = false;
-		only.erase(at);
-	}
-	if (const auto at = std::find(only.begin(), only.end(), "later"); at != only.end()) {
-		later_cuts = true;
 		only.erase(at);
 	}
 	for (const auto* word : {"journal", "index"}) {
@@ -1193,8 +1169,7 @@ int main(int argc, char** argv) {
 		}
 		for (auto seed = first; seed <= last; ++seed) { crash(seed, words); }
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
-		if (blocked) { std::printf("refound: %llu cuts BLOCKED on Detent's journal-record-order (the journal's table or artifact torn)\n", ull(blocked)); }
-		return failures || !cases ? 1 : blocked ? 77 : 0;
+		return failures || !cases ? 1 : 0;
 	}
 	if (only == "close-cut") {  // `close-cut [N]`: seeds 1 to N (default 16), each disk layout, unsettled and settled
 		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 16;

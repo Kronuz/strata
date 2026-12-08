@@ -30,7 +30,7 @@ set(COMPLETION_ASIO OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9ca83cca400ee5318f74aa480b56a4b9d4ff48ec)
 # The manifest log's block framing (manifest-log D2), and the turn log, its driver and host that a
 # logged index writes through (standalone-turn-log D1); strata::group runs on the drivers.
-FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG a2f10bfd152f569299509105a96814d8d7ca884d)
+FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG 804b671bed1e70bdd5b331c71c75c195f1e4b27a)
 # Background work's threaded executor: one WorkPool per node, a WorkGroup per index.
 FetchContent_Declare(workpool GIT_REPOSITORY https://github.com/Kronuz/workpool.git GIT_TAG 640c66bfebccae811377670a265b62f4878ede8a)
 # strata::group's replication: consensus's Driver (docs/DRIVER.md, contract consensus:driver).
@@ -150,9 +150,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_crash_${mode} COMMAND group_refound_test crash ${mode})
     set_tests_properties(group_refound_crash_${mode} PROPERTIES TIMEOUT 1800)
   endforeach()
-  # Exit 77: every failing cut is a plain power cut that tore the journal's own records, which
-  # Detent's journal-record-order orders; any other failure exits 1.
-  set_tests_properties(group_refound_crash_plain PROPERTIES SKIP_RETURN_CODE 77)
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
