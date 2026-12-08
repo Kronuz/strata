@@ -579,11 +579,15 @@ void cut_serving(world& w, node& x, const c1& c, const sg::refound_target& targe
 	serving_new(x, target, gid, old_incarnation, base);
 }
 
+// `later`: a kill's restart that serves the target then takes a power cut (end 1). Out of the
+// default sweep: a kill keeps bytes no sync reached, the journal recovers them as durable, and the
+// later cut loses them (journal Findings, "kill then power").
+bool later_cuts = false;
+
 // One C1 run: a lone voter with a write in flight, the re-found and the target's open, `disk`
-// (1 the journal's, 2 the index's, 0 none) cut `k` mutations in, then the restart checked; a kill's
-// restart that serves the target then takes a power cut (end 1). At k = after_run the run goes
-// uncut and the power is cut once the target serves, ended `disk` (cut_serving). Returns false
-// once the cut is past the run's last mutation.
+// (1 the journal's, 2 the index's, 0 none) cut `k` mutations in, then the restart checked. At
+// k = after_run the run goes uncut and the power is cut once the target serves, ended `disk`
+// (cut_serving). Returns false once the cut is past the run's last mutation.
 bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_of* span = nullptr) {
 	world w(1, seed, false, {}, c.one_disk);
 	std::mt19937_64 gen(seed);
@@ -682,12 +686,12 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		carry_on_boot(w, target, again);
 		if (!carried(w, x, target)) { return true; }
 		const auto at = x.p->g->recovered();
-		if (serving_new(x, target, gid, again, at) && !c.power) { cut_serving(w, x, c, target, again, at, 1); }
+		if (serving_new(x, target, gid, again, at) && !c.power && later_cuts) { cut_serving(w, x, c, target, again, at, 1); }
 		return true;
 	}
 	if (!check(booted_marker.has_value() || base.has_value(), "the target opens from a marker")) { return true; }
 	const auto at = booted_marker ? sg::decode(booted_marker->bundle) : *base;
-	if (serving_new(x, target, gid, old_incarnation, at) && !c.power) { cut_serving(w, x, c, target, old_incarnation, at, 1); }
+	if (serving_new(x, target, gid, old_incarnation, at) && !c.power && later_cuts) { cut_serving(w, x, c, target, old_incarnation, at, 1); }
 	return true;
 }
 
@@ -698,6 +702,10 @@ void crash(std::uint64_t seed, std::vector<std::string> only) {
 	bool cuts = true;  // `after`: only the cuts once the target serves
 	if (const auto at = std::find(only.begin(), only.end(), "after"); at != only.end()) {
 		cuts = false;
+		only.erase(at);
+	}
+	if (const auto at = std::find(only.begin(), only.end(), "later"); at != only.end()) {
+		later_cuts = true;
 		only.erase(at);
 	}
 	for (const auto* word : {"journal", "index"}) {

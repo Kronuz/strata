@@ -38,8 +38,9 @@ MUTANTS = {
         "\told.flush_around_commits();\n",
         "\tl.host().flush_device();\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
-    # unflushed: a later power cut loses the found with the marker gone.
-    "unlink-unbarriered": ("crash plain kill", [(GROUP,
+    # unflushed: a later power cut loses the found with the marker gone. `later` also fails without
+    # it while the journal recovers a kill's unsynced bytes as durable (docs/mechanisms/refound.md).
+    "unlink-unbarriered": ("crash plain kill later", [(GROUP,
         "\t\t\t\t\t\t\tif (!founded) { loop_->host().flush_device(); }\n",
         "")]),
     # C1: journal's found not durable on return (its four device flushes gone: the founding table

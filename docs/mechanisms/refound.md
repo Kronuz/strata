@@ -44,7 +44,8 @@ unlinked. A found that returned is durable, the old group's delete before it wit
 flush mode (journal docs/mechanisms/sync-mode.md; consensus's `create_from_capture` returns once
 the record is durable, DRIVER.md). On the stored path (rule 4) the found may be one a kill cut
 before it returned, its record recovered from the drive's cache, so the journal's device is
-flushed before the unlink there.
+flushed before the unlink there. That flush settles the drive's cache only; a record a kill left
+unsynced needs the journal's recovery to sync it (`crash ... later`, below).
 
 ## Lifecycle and crash points
 
@@ -94,9 +95,13 @@ c49ac00 and 08d2242).
   A cut lands only at the cut device's own mutations, so each power row without `split` also cuts
   the power once the target serves, three ways: the journal's drive loses every unsynced byte
   while the index's keeps all it wrote, the reverse, and both by the seed's coin (one disk: that
-  disk loses them, and the coin); the restart must serve the target again. A kill's restart that
-  serves the target takes the first of these too, which reaches a found recovered on the stored
-  path. `after` runs only the cuts once the target serves.
+  disk loses them, and the coin); the restart must serve the target again. `after` runs only the
+  cuts once the target serves. `later` gives each kill's restart that serves the target the first
+  of these too, which reaches a found recovered on the stored path. It is out of ctest: a kill
+  keeps bytes no sync reached (the turn's write before its barrier), the journal recovers them as
+  durable, the restart builds on them, and the later cut loses them (seed 1: full mode, two disks
+  journal cuts 72 and 75, one disk index cuts 91 and 94; plain also 24 and 36). That is the
+  journal's recovery, not the re-found's, until it syncs what it recovers.
   `split` (plain, two devices, power) loses only the cut device's cache, the other's drive having
   written its own out: each drive orders its own cache, never one against the other. `seed=N[-M]`
   sweeps crash seeds; `journal` or `index` cuts one disk only; a failed restart names the marker
