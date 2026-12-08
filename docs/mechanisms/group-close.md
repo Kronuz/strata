@@ -163,7 +163,7 @@ records can pass the durable one; the group's sites all commit through `commit_a
 | `release_superseded`: a superseded pin | group.hh:1647 | yes: queued at a publication (1252), a refused one (1244), an activation (1765) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
 | `release_pins_held`: a close's, made now or deferred | group.hh:1706 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | `commit_at` | not needed |
 | a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1733, 1738, 1752 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1738, before the answer |
-| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: until activation sweeps it, the flushed complete stage is an accepted base (`binding`) |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:665 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: the flushed complete stage is an accepted base (`binding`) until the stage's removal, which the activation orders behind the install (below) |
 | an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
 | the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no**: the hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group | not needed |
 
@@ -178,24 +178,35 @@ An install's steps after `validated` all run on the index's directory, one devic
 them is an ordering point (`IO::order_files_and_directory`), not a device flush: a cut keeps every
 epoch before some point whole and nothing after it. In plain mode a `sync_directory` orders nothing
 (faultfs: "a plain directory sync changes nothing"), so each step that removes a fallback or makes
-a later state visible needs the state it relies on ordered ahead of it. Every such step, from the
+a later state visible has the state it relies on ordered ahead of it. Every such step, from the
 stage to the end of the activation:
 
 | Step | File:line | Moves or makes visible | Must be on the device first | The call that puts it there |
 |---|---|---|---|---|
-| a stage's start drops an earlier stage's marker | install.hh:493 | no complete stage | nothing: a marker found there never names the journal's base (`resume` activated or swept it at open; consensus starts no install before the last one's activation) | not needed |
-| a stage's marker, `ip.tmp` -> `ip` | install.hh:594 | a complete stage | its staged bytes, only once consensus can take it as the base | the index flush before `validated` (next row); a marker a cut keeps without its bytes waits above the restored bundle and the restage refetches by CRC32C |
+| a stage's start drops an earlier stage's marker | install.hh:494 | no complete stage | nothing: a marker found there never names the journal's base (`resume` activated or swept it at open; consensus starts no install before the last one's activation) | not needed |
+| a stage's marker, `ip.tmp` -> `ip` | install.hh:594 | a complete stage | its staged bytes, once consensus can take it as the base | the index flush before `validated` (next row); a marker a cut keeps without its bytes waits above the restored bundle, and the restage refetches by CRC32C |
 | the answer `validated` | group.hh:1738, 1752 | the journal's base at the image (consensus's record) | the complete stage | `flush_device()`, 1738 |
-| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1388 |
-| the staged manifest's removal | install.hh:674 | the stage stops being a fallback for strata | strata's install (its rollover's manifest, its segment copies) | **none**: a cut keeps the removals after it and loses the install (`release-cut` install, coin: 28 of 2304, job 261208-115749-697ae3) |
-| the staged segments' removal | install.hh:676 | a stage without its strata files | the staged manifest's removal, so a repeat finds the whole staged checkpoint or none of it | **none** (`sync_directory`, 675): a repeat finds the manifest without a segment and marks the replica damaged |
-| the set's files, `ia.*` renamed into place | install.hh:681 | the set at the pin's bytes | nothing of its own: a repeat renames what is left | not needed |
-| the damage marker's removal, `clear_damaged` | install.hh:684 | the replica sound | strata's install and the renames | the stage's marker is removed only after it (next row); a repeat clears it again |
-| `sweep`'s marker removal at the activation's end | install.hh:632 | the install done: the stage no longer the fallback | strata's install, the renames, `clear_damaged` | **none** (`sync_directory`, 683): a cut keeps the marker's removal and loses a rename or the damage marker's removal |
-| `sweep` after a stage strata or the CRC32C refuses: `mark_damaged`, then the marker's removal | install.hh:655, 668 | the stage gone, the replica damaged | the damage marker (`rd`) | **none**: a cut keeps the stage's removal and loses the damage marker; the reopen finds strata below the journal's base |
-| `sweep`'s other names after the marker | install.hh:639 | nothing: names no marker vouches for | nothing | not needed |
-| `release_quarantine` after the activation | group.hh:1396 | a damaged index's set-aside bytes gone | the reinstall | ordered behind the activation's marker removal (the row above) |
-| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:698, group.hh:1743 | the stage gone | nothing: consensus never took it as the base | not needed |
+| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:665 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1388 |
+| the staged manifest's removal | install.hh:678 | the stage stops being strata's fallback | strata's install (its rollover's manifest, its segment copies) | an ordering point, 677 |
+| the staged segments' removal | install.hh:680 | a stage without its strata files | the staged manifest's removal, so a repeat finds the whole staged checkpoint or strata holding it | an ordering point, 679 |
+| the set's files, `ia.*` renamed into place | install.hh:685 | the set at the pin's bytes | nothing of its own: a repeat renames what is left | not needed |
+| the damage marker's removal, `clear_damaged` | install.hh:688 | the replica sound | strata's install and the renames | not needed: the stage's marker goes only after it (next row), and a repeat clears it again |
+| `sweep`'s marker removal at the activation's end | install.hh:634 | the install done: the stage no longer the fallback | strata's install, the renames, `clear_damaged` | `sweep`'s ordering point, 633 |
+| `sweep` after a stage strata or the CRC32C refuses: `mark_damaged`, then the marker's removal | install.hh:657, 670, 634 | the stage gone, the replica damaged | the damage marker (`rd`) | `sweep`'s ordering point, 633 |
+| `sweep`'s other names after the marker | install.hh:641 | nothing: names no marker vouches for | nothing | not needed |
+| `release_quarantine` after the activation | group.hh:1396 | a damaged index's set-aside bytes gone | the reinstall | `sweep`'s ordering point: it follows the marker's removal |
+| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:702, group.hh:1743 | the stage gone | nothing: consensus never took it as the base | not needed (`sweep` orders it all the same) |
+
+At strata:dd61f3d2 the staged manifest's removal, the segments' and `sweep`'s marker removal had
+no ordering in plain mode: `release-cut 256`'s install case at the coin's end failed 28 of 2304
+cases, the learner reopening at P_H = 0 under the journal's base 7 or with the bundle past P_H
+(job 261208-115749-697ae3; the same 28 with journal-running-cut, completion's barrier and
+faultlab's F_BARRIERFSYNC model, job 261208-115751-e78134). `install_test plain` cuts the
+activation at each of its operations and after its end, the cache kept by the coin, and a
+damaged stage's activation after its end; each ordering point has a mutant it kills
+(`install-unordered`, `holder-unordered-plain`, `sweep-unordered`; `refound_mutants.py
+activation-unordered` on `release-cut`). An ordering point is a barrier, not a device flush
+(`F_BARRIERFSYNC` on macOS plain), and runs once per activation.
 
 `refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
 (each drive losing its cache in turn, and the coin): a superseded pin's release (the voter's chore

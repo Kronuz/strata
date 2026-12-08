@@ -19,6 +19,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 REFOUND = "include/strata/group/refound.hh"
 MARKER = "include/strata/group/refound_marker.hh"
 GROUP = "include/strata/group/group.hh"
+INSTALL = "include/strata/group/install.hh"
 TARGET = "group_refound_test"
 JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
 
@@ -53,6 +54,11 @@ MUTANTS = {
     # so consensus records the image as the journal's base: a cut loses the stage (index older).
     "install-unflushed": ("release-cut 2", [(GROUP,
         "\t\t\t\tfiles_.io().flush_device();\n\t\t\t\tok = true;\n", "\t\t\t\tok = true;\n")]),
+    # D197: the activation's strata install not ordered ahead of the stage's removal: a cut keeps
+    # the removals and loses the install (the learner below the journal's base, or P_b > P_H).
+    "activation-unordered": ("release-cut 8", [(INSTALL,
+        "\t\tdir.order_files_and_directory({});\n\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n",
+        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone.
     "unlink-unbarriered": ("crash plain kill", [(GROUP,

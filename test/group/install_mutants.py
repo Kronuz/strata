@@ -47,8 +47,23 @@ MUTANTS = {
     # The staged manifest log and its segments go in one directory epoch: a power loss can keep
     # the log and lose a segment, and the repeated activation installs from a partial checkpoint.
     "holder-unordered": ("crash", [(INSTALL,
-        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n\t\tdir.sync_directory();\n",
+        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n\t\tdir.order_files_and_directory({});\n",
         "")]),
+    # Plain mode: strata's install not ordered ahead of the staged manifest's removal, so a cut
+    # keeps the activation's removals and loses strata's install (P_b > P_H).
+    "install-unordered": ("plain", [(INSTALL,
+        "\t\tdir.order_files_and_directory({});\n\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n",
+        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n")]),
+    # Plain mode: the staged manifest's removal ordered by a directory sync, which orders nothing
+    # there: a repeat finds the manifest without a segment and marks the replica damaged.
+    "holder-unordered-plain": ("plain", [(INSTALL,
+        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n\t\tdir.order_files_and_directory({});\n",
+        "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n\t\tdir.sync_directory();\n")]),
+    # Plain mode: the sweep's marker removal not ordered behind what came before it: a cut keeps
+    # it and loses a rename (the set damaged) or the damage marker (strata below the bundle).
+    "sweep-unordered": ("plain", [(INSTALL,
+        "\tif (d::open_if(dir, d::marker)) {\n\t\tdir.order_files_and_directory({});\n",
+        "\tif (d::open_if(dir, d::marker)) {\n")]),
     # The learner answers validated on bytes that pass the pin's CRC32C but not strata's checks.
     "stage-unchecked": ("rotted", [(INSTALL,
         "\t\t(void)install_detail::checked_segment<Layout>(*f, s.size, s.footer_crc);\n",

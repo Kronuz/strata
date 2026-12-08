@@ -625,10 +625,12 @@ void check_stage(kronuz::journal::IO& dir, const install_pin& p) {
 	}
 }
 
-// Removes every staging name and the marker, the marker first.
+// Removes every staging name and the marker, the marker first. What the caller did before (an
+// activation, a damage marker) is ordered ahead of the marker's removal.
 inline void sweep(kronuz::journal::IO& dir) {
 	namespace d = install_detail;
 	if (d::open_if(dir, d::marker)) {
+		dir.order_files_and_directory({});
 		dir.remove(d::marker);
 		dir.sync_directory();
 	}
@@ -669,10 +671,12 @@ void activate(kronuz::journal::IO& dir, const install_pin& p, basic_index<Layout
 			sweep(dir);
 			throw replica_damaged(why);
 		}
-		// strata holds it now: the staged manifest log goes, durably, before the segments it
-		// names, so a repeat after a crash finds the whole staged checkpoint or none of it.
+		// strata's install is ordered ahead of the stage's removal, and the staged manifest log's
+		// removal ahead of the segments it names: a repeat finds the whole staged checkpoint or
+		// strata holding it (group-close.md, the install path).
+		dir.order_files_and_directory({});
 		dir.remove(std::string(d::strata_prefix) + p.strata.front().name);
-		dir.sync_directory();
+		dir.order_files_and_directory({});
 		for (const auto& f : p.strata) { d::remove_if(dir, std::string(d::strata_prefix) + f.name); }
 		dir.sync_directory();
 	}

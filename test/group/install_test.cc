@@ -5,7 +5,7 @@
 // equals the leader's and a replay's; bytes on the wire are counted exactly; a crash at every
 // mutating operation of the stage, the activation and the recovery's own activation leaves the
 // replica the old one or the complete new one. Cases: `values`, `retry`, `held`, `damaged`,
-// `crash`, `deferred`, `rotted`, `threads` (TSan), or all with no argument.
+// `crash`, `deferred`, `rotted`, `plain`, `threads` (TSan), or all with no argument.
 #include "oracle.hh"
 
 #include "strata/group/install.hh"
@@ -641,6 +641,75 @@ void rotted() {
 	check(learner.of() == before, "the replica's own content is as it was");
 }
 
+// The activation in plain mode (macOS), where a directory sync orders nothing: the stage flushed
+// before `validated` (group.hh's stage_image), then the activation cut at each of its operations
+// and after its end, the device's cache kept by the coin. The reopen activates again or finds the
+// complete new replica, never strata below the bundle, a repeat over a half-removed staged
+// checkpoint (damaged) or a set file the sweep lost (group-close.md, the install path). A stage
+// whose segment rotted: the cut keeps the damage marker or the stage that finds it again.
+void plain() {
+	auto& l = leader();
+	const auto new_digest = group_test::replay(the_log, last);
+	auto staged_plain = [&](replica& r) {
+		r.create();
+		r.apply(old_at);
+		r.recover(r.checkpoint());
+		r.fs.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+		(void)run(sg::stage(r.io, l.pin, source{}.fetch()));
+		r.io.flush_device();
+	};
+	std::uint64_t activation = 0;
+	{
+		replica r;
+		staged_plain(r);
+		const auto before = r.fs.mutations();
+		r.recover(l.b);
+		activation = r.fs.mutations() - before;
+	}
+	std::uint64_t runs = 0;
+	for (std::uint64_t n = 0; n <= activation + 1; ++n) {  // activation + 1: after its end
+		for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+			replica r;
+			staged_plain(r);
+			if (n <= activation) { r.fs.power_off_after(n); }
+			try {
+				r.recover(l.b);
+			} catch (...) {
+			}
+			r.stop();
+			r.fs.crash(n * 53 + seed);
+			const std::string what = "plain activation cut at " + std::to_string(n) + ", seed " + std::to_string(seed);
+			try {
+				r.recover(l.b);
+				check(!sg::marked_damaged(r.io), what + ": not marked damaged");
+				check(!sg::staged(r.io), what + ": no activation left pending");
+				r.apply(last);
+				check(r.of() == new_digest, what + ": the complete new replica");
+			} catch (const std::exception& e) {
+				check(false, what + ": recovery failed: " + e.what());
+			}
+			++runs;
+		}
+	}
+	std::uint64_t damaged_runs = 0, marked = 0;
+	for (std::uint64_t seed = 1; seed <= 64; ++seed) {
+		replica r;
+		staged_plain(r);
+		const auto seg = segment_of(r, "is.");
+		rot(r, seg);
+		r.io.flush_device();
+		const std::string what = "plain damaged stage, seed " + std::to_string(seed);
+		check(throws<sg::replica_damaged>([&] { r.recover(l.b); }), what + ": the activation marks it damaged");
+		r.stop();
+		r.fs.crash(seed);
+		const bool is_marked = sg::marked_damaged(r.io);
+		check(is_marked || sg::staged(r.io) == l.pin, what + ": the reopen finds the damage marker or the stage");
+		marked += is_marked ? 1 : 0;
+		++damaged_runs;
+	}
+	std::cout << "plain: " << runs << " activation cuts over " << activation << " operations; " << damaged_runs << " damaged-stage cuts, " << marked << " marked\n";
+}
+
 // A source that pinned past its bundle (journal-binding.md D5, check C7): its strata generation's
 // head is not the bundle's position. The learner's check_stage refuses the complete stage before
 // it answers validated; the stage is swept (the group's refusal), the learner's own content is as
@@ -744,7 +813,7 @@ void threads() {
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	const std::vector<std::pair<std::string, void (*)()>> cases = {
-		{"values", values}, {"retry", retry}, {"held", held}, {"damaged", damaged}, {"threads", threads}, {"crash", crash}, {"deferred", deferred}, {"rotted", rotted}, {"stage-head", stage_head}};
+		{"values", values}, {"retry", retry}, {"held", held}, {"damaged", damaged}, {"threads", threads}, {"crash", crash}, {"deferred", deferred}, {"rotted", rotted}, {"plain", plain}, {"stage-head", stage_head}};
 	try {
 		for (const auto& [name, fn] : cases) {
 			if (only.empty() || only == name) {
