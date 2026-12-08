@@ -2,11 +2,12 @@
 """Mutants for strata::group's re-found (docs/design/refound.md, C1 to C4).
 
 Each mutant removes one check, flush or order; refound_test's case beside it must fail with it. Usage:
-  test/group/refound_mutants.py BUILD_DIR NAME     the named case's status with the mutant
+  test/group/refound_mutants.py BUILD_DIR NAME [CASE ...]   the case's status with the mutant
   test/group/refound_mutants.py BUILD_DIR --list
-BUILD_DIR is configured here (Ninja, Release) when it holds no build. group_refound_test is built
-whole first, then the mutant applied, rebuilt and run, and every file restored; a `journal:` file
-is the build's journal source. Exits 0 when the case passes or its gate skips it (exit 77: the
+CASE replaces the mutant's own case (refound_test's arguments). BUILD_DIR is configured here
+(Ninja, Release) when it holds no build. group_refound_test is built whole first, then the mutant
+applied, rebuilt and run, and every file restored; a `journal:` file is the build's journal
+source. Exits 0 when the case passes or its gate skips it (exit 77: the
 mutant survives), the case's nonzero status when it fails, and 127 when the build, the mutant or
 its rebuild fails, so a `campaign job submit --fails-without` job passes only on a killed mutant.
 """
@@ -122,6 +123,8 @@ def main():
         print(whole.stdout[-4000:] + whole.stderr[-4000:], file=sys.stderr)
         return 127
     case, edits = MUTANTS[name]
+    if len(sys.argv) > 3:
+        case = " ".join(sys.argv[3:])
     saved = {}
     try:
         for file, old, new in edits:
