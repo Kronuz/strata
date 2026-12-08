@@ -117,6 +117,19 @@ faultfs devices in plain mode (each row checked by value, every seed):
 `IO::flush_device` flushes in any mode, so a full-mode checkpoint pays the two flushes too, after
 syncs that already flushed; the IO does not name its mode.
 
+What the two flushes cost, by `refound_cost 50 checkpoint plain` under a strict hold on the macOS
+development machine (job 261208-090507-7b6ee0, two runs each, alternated). The before side is
+strata:941e2e7a with this bench; both sides ran on one APFS volume (no `host root`), so the numbers
+are two flushes of one drive, not of two:
+
+| Per group | Before | After | Device flushes | Time in them |
+|---|---|---|---|---|
+| a checkpoint over a write | 5.6, 5.9 ms | 47.6, 48.8 ms | 0 -> 2.00 | 41.0, 41.2 ms |
+| a checkpointing close | 5.3, 5.6 ms | 31.2, 31.9 ms | 0 -> 2.00 | 25.5, 26.0 ms |
+
+File syncs are unchanged (25.10 and 21.12 per group). The flushes are the whole difference: about
+8.5x per checkpoint and 5.9x per checkpointing close on this drive.
+
 ## Two devices: strata's head never passes the journal's flushed log (D197)
 
 A checkpoint is one of several strata commits. Every commit records strata's applied position as
