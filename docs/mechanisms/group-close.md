@@ -73,7 +73,8 @@ leads and can close (its ballot durable):
 A clean group's deferred close writes nothing: strata's checkpoint loop finds the bundle already
 covering the commit index, and the record waits on the host. A group written past its checkpoint
 checkpoints in both modes (the same directory syncs, one of them the index device's flush
-after the commit, and one host sync the journal device's flush before it: see the next section);
+after the commit, and one host sync the journal device's flush before it, as every fresh
+checkpoint's: see the next section);
 the mode changes only the table record.
 `commit_closes()` then commits the six staged records in one table commit: 7 host syncs and 31
 mutations, one sync per table shard it touches (six here) and one for the table, where six closes
@@ -84,35 +85,37 @@ relations (a deferred clean close writes nothing, a close made now adds one tabl
 a dirty close's directory syncs do not depend on the mode, one `commit_closes()` syncs at most one
 more than the records it commits), so the rows hold on every platform CI runs.
 
-## Two devices: the close's checkpoint flushes both
+## Two devices: every checkpoint commit flushes both
 
 The journal's host and the group's directory may sit on two devices. In plain flush mode a sync
 stops in the drive's cache, and each drive orders only its own cache, never one against the
-other. A close's checkpoint commits strata at P_b, then the journal records the checkpoint (its
-log's base moves to P_b) and the close. Unordered, a power cut after the close could keep either
-side without the other:
+other. A checkpoint commits strata at P_b, then the journal records the checkpoint (its log's base
+moves to P_b) and, for a close, the close. Unordered, a power cut after either could keep one side
+without the other:
 
 | Cut keeps | Cut loses | The reopen's refusal, without the flush | The flush that orders it |
 |---|---|---|---|
 | strata's commit (P_H = P_b) | the journal's log through P_b | "the journal is older than the index" (P_H > E) | the journal's device, after the files' syncs and before strata's commit |
-| the journal's checkpoint and close (base P_b) | strata's commit | "the index is older than the journal" (P_H below the base) | the index's device, after strata's commit and before the publication |
+| the journal's checkpoint, and a close's record (base P_b) | strata's commit | "the index is older than the journal" (P_H below the base) | the index's device, after strata's commit and before the publication |
 
-So every checkpoint a close takes (`closing_` set: `close`, the re-found's close included) runs
-`sync_and_commit` as: the bundle's files synced, `Host::flush_device()`, strata committed (or
-committed and pinned), `IO::flush_device()` on the directory, then the publication. A close whose
-checkpoint is not fresh commits nothing and flushes nothing. What each close flushes, counted by
-`close-cut` on two faultfs devices in plain mode (each row checked by value, every seed):
+So every checkpoint that commits a new artifact (`checkpoint()`, the chore's, a close's, the
+re-found's close included) runs `sync_and_commit` as: the bundle's files synced,
+`Host::flush_device()`, strata committed (or committed and pinned), `IO::flush_device()` on the
+directory, then the publication. A checkpoint that is not fresh (nothing applied past the last
+bundle) commits nothing and flushes nothing, so a clean close, made now or deferred, flushes
+neither device. What each step flushes, counted by `close-cut` and `checkpoint-cut` on two
+faultfs devices in plain mode (each row checked by value, every seed):
 
-| The close | Mode | Journal device flushes | Index device flushes |
+| The step | Mode | Journal device flushes | Index device flushes |
 |---|---|---|---|
-| clean | now | 0 | 0 |
-| clean | deferred | 0 | 0 |
-| with a write past its checkpoint (a new artifact) | now | 1 | 1 |
-| with a write past its checkpoint (a new artifact) | deferred | 1 | 1 |
+| `checkpoint()` over a write (a new artifact) | | 1 | 1 |
+| a clean close (after that checkpoint, or nothing written) | now | 0 | 0 |
+| a clean close (after that checkpoint, or nothing written) | deferred | 0 | 0 |
+| a close with a write past its checkpoint (a new artifact) | now | 1 | 1 |
+| a close with a write past its checkpoint (a new artifact) | deferred | 1 | 1 |
 
-`IO::flush_device` flushes in any mode, so a full-mode close pays the two flushes too, after syncs
-that already flushed; the IO does not name its mode. An ordinary checkpoint (`checkpoint()`, not
-a close's) flushes neither device.
+`IO::flush_device` flushes in any mode, so a full-mode checkpoint pays the two flushes too, after
+syncs that already flushed; the IO does not name its mode.
 
 ## A created, never-written group
 

@@ -8,7 +8,7 @@ entries are dated.
 
 ### Fixed
 
-- A plain-mode power cut after `strata::group::close()` on two devices (the journal's host on one, the group's directory on another) could leave the group refused at its reopen, "the index is older than the journal" or "the journal is older than the index": each drive orders only its own cache. Every checkpoint a close takes now flushes the journal's device before its strata commit and the directory's device after it; a clean close flushes nothing (docs/mechanisms/group-close.md, `group_refound_test close-cut`). `group::flush_around_commits()` is gone: the re-found's close flushes as every close does.
+- A plain-mode power cut after a checkpoint or a `strata::group::close()` on two devices (the journal's host on one, the group's directory on another) could leave the group refused at its reopen, "the index is older than the journal" or "the journal is older than the index": each drive orders only its own cache. Every checkpoint that commits a new artifact, a close's or an ordinary one, now flushes the journal's device before its strata commit and the directory's device after it; a clean close flushes nothing (docs/mechanisms/group-close.md, `group_refound_test close-cut` and `checkpoint-cut`, both in ctest). `group::flush_around_commits()` is gone: the re-found's close flushes as every close does.
 
 ## 2026-11-30
 

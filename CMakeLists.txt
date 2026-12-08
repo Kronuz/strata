@@ -150,6 +150,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_crash_${mode} COMMAND group_refound_test crash ${mode})
     set_tests_properties(group_refound_crash_${mode} PROPERTIES TIMEOUT 1800)
   endforeach()
+  # A plain close, and an ordinary checkpoint under a clean close, then a power cut on one and two
+  # disks: each checkpoint commit flushes both devices (docs/mechanisms/group-close.md).
+  foreach(case close-cut checkpoint-cut)
+    add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 16)
+    set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
+  endforeach()
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)

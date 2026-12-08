@@ -1255,14 +1255,13 @@ private:
 	}
 	// Steps 2 and 3: the named files and the directory synced, then strata committed at P_b
 	// (P_H >= P_b). While a peer awaits an install and strata is at P_b, that commit is the pin
-	// of the bundle (make_pin's checkpoint commits and pins it). A close's checkpoint orders the two
-	// devices, as plain syncs stop in each drive's cache (group-close.md): the journal's flushed
-	// before the commit, so the index never names a log a cut loses, and the index's after it, so
-	// the close's records never forget a log the index lacks.
+	// of the bundle (make_pin's checkpoint commits and pins it). The commit orders the two devices,
+	// as plain syncs stop in each drive's cache (group-close.md): the journal's flushed before it,
+	// so the index never names a log a cut loses, and the index's after it, so the checkpoint's
+	// and the close's records never forget a log the index lacks.
 	void sync_and_commit(const bundle& b) {
-		const bool closing = closing_.load();
 		files_.sync(b.files);
-		if (closing) { loop_->host().flush_device(); }
+		loop_->host().flush_device();
 		std::shared_ptr<pinned> p;
 		if (!pin_wanted(b)) {
 			ix_->commit();
@@ -1277,7 +1276,7 @@ private:
 				throw;
 			}
 		}
-		if (closing) { files_.io().flush_device(); }
+		files_.io().flush_device();
 		if (p) {
 			std::lock_guard lock(mu_);
 			made_sources().pins.emplace(b.position, std::move(p));

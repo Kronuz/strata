@@ -828,13 +828,18 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool
 	fl::io(x.host_disk).flush_device();
 	fl::io(x.dir_disk).flush_device();
 	if (wrote && !written(w, x, *x.p->g, "P|w|before the close")) { return; }
+	const auto flushes = [](fl::filesystem& d) { return d.operations(fl::op::flush_device); };
 	if (checkpointed) {
+		const auto host_at = flushes(x.host_disk), dir_at = flushes(x.dir_disk);
 		auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
 		x.run();
 		for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
 		if (!check(c->done && !c->error, "the checkpoint completes: " + error_of(c))) { return; }
+		if (!one_disk) {  // its commit adds an artifact: one flush per device (group-close.md)
+			const auto journal = flushes(x.host_disk) - host_at, index = flushes(x.dir_disk) - dir_at;
+			check(journal == 1 && index == 1, "the checkpoint flushes each device once: journal " + std::to_string(journal) + ", index " + std::to_string(index));
+		}
 	}
-	const auto flushes = [](fl::filesystem& d) { return d.operations(fl::op::flush_device); };
 	const auto host_before = flushes(x.host_disk), dir_before = flushes(x.dir_disk);
 	auto s = start(x.p->loop_ref(), x.p->g->close(deferred ? cs::Close::deferred : cs::Close::now));
 	x.run();
