@@ -172,6 +172,31 @@ install and catalog rows not at all (this table's first form, strata:102e319a). 
 came from `release-cut`'s install case: with the stage in the index drive's cache, a cut that
 loses it reopened the learner at P_H = 0 under the journal's base 7 (job 261208-104112-c02956).
 
+### The install path on the index's device
+
+An install's steps after `validated` all run on the index's directory, one device, so what orders
+them is an ordering point (`IO::order_files_and_directory`), not a device flush: a cut keeps every
+epoch before some point whole and nothing after it. In plain mode a `sync_directory` orders nothing
+(faultfs: "a plain directory sync changes nothing"), so each step that removes a fallback or makes
+a later state visible needs the state it relies on ordered ahead of it. Every such step, from the
+stage to the end of the activation:
+
+| Step | File:line | Moves or makes visible | Must be on the device first | The call that puts it there |
+|---|---|---|---|---|
+| a stage's start drops an earlier stage's marker | install.hh:493 | no complete stage | nothing: a marker found there never names the journal's base (`resume` activated or swept it at open; consensus starts no install before the last one's activation) | not needed |
+| a stage's marker, `ip.tmp` -> `ip` | install.hh:594 | a complete stage | its staged bytes, only once consensus can take it as the base | the index flush before `validated` (next row); a marker a cut keeps without its bytes waits above the restored bundle and the restage refetches by CRC32C |
+| the answer `validated` | group.hh:1738, 1752 | the journal's base at the image (consensus's record) | the complete stage | `flush_device()`, 1738 |
+| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1388 |
+| the staged manifest's removal | install.hh:674 | the stage stops being a fallback for strata | strata's install (its rollover's manifest, its segment copies) | **none**: a cut keeps the removals after it and loses the install (`release-cut` install, coin: 28 of 2304, job 261208-115749-697ae3) |
+| the staged segments' removal | install.hh:676 | a stage without its strata files | the staged manifest's removal, so a repeat finds the whole staged checkpoint or none of it | **none** (`sync_directory`, 675): a repeat finds the manifest without a segment and marks the replica damaged |
+| the set's files, `ia.*` renamed into place | install.hh:681 | the set at the pin's bytes | nothing of its own: a repeat renames what is left | not needed |
+| the damage marker's removal, `clear_damaged` | install.hh:684 | the replica sound | strata's install and the renames | the stage's marker is removed only after it (next row); a repeat clears it again |
+| `sweep`'s marker removal at the activation's end | install.hh:632 | the install done: the stage no longer the fallback | strata's install, the renames, `clear_damaged` | **none** (`sync_directory`, 683): a cut keeps the marker's removal and loses a rename or the damage marker's removal |
+| `sweep` after a stage strata or the CRC32C refuses: `mark_damaged`, then the marker's removal | install.hh:655, 668 | the stage gone, the replica damaged | the damage marker (`rd`) | **none**: a cut keeps the stage's removal and loses the damage marker; the reopen finds strata below the journal's base |
+| `sweep`'s other names after the marker | install.hh:639 | nothing: names no marker vouches for | nothing | not needed |
+| `release_quarantine` after the activation | group.hh:1396 | a damaged index's set-aside bytes gone | the reinstall | ordered behind the activation's marker removal (the row above) |
+| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:698, group.hh:1743 | the stage gone | nothing: consensus never took it as the base | not needed |
+
 `refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
 (each drive losing its cache in turn, and the coin): a superseded pin's release (the voter's chore
 held while a write commits, so the write applies before the release), the stale pin's release after
