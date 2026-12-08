@@ -278,8 +278,9 @@ inline group::prepared create_namespace(const view& v, std::string_view path, st
 }
 
 // A namespace's record replaced (repair: members, roles, incarnations), the loads following:
-// refused when the path is absent or the new record names an unknown node.
-inline group::prepared replace_namespace(const view& v, std::string_view path, const namespace_record& next) {
+// refused when the path is absent or the new record names an unknown node. Its attributes stay
+// the current record's: replace_attributes alone changes them.
+inline group::prepared replace_namespace(const view& v, std::string_view path, namespace_record next) {
 	if (!valid_path(path)) { return detail::refuse(verdict::invalid); }
 	const auto cur = v.namespace_at(path);
 	if (!cur) { return detail::refuse(verdict::version_conflict, 0); }
@@ -288,12 +289,28 @@ inline group::prepared replace_namespace(const view& v, std::string_view path, c
 			if (!v.load(m.node)) { return detail::refuse(verdict::invalid); }
 		}
 	}
+	next.attributes = cur->record.attributes;
 	std::string bytes = encode(next);
 	if (!valid_record(namespace_key(path), bytes)) { return detail::refuse(verdict::invalid); }
 	command c;
 	c.writes.push_back(detail::put(namespace_key(path), cur->version, std::move(bytes)));
 	detail::load_changes(v, cur->record.shards, next.shards, c);
 	return detail::chosen(c);
+}
+
+// A namespace's attributes replaced, the application's compare-and-set: it applies only when the
+// record is at `read_version`, the version the caller read; otherwise it is refused
+// (`version_conflict`) naming the current version, 0 when the path is absent. Shards, rf and
+// settings version stay as they are.
+inline group::prepared replace_attributes(const view& v, std::string_view path, std::uint64_t read_version, std::string attributes) {
+	if (!valid_path(path)) { return detail::refuse(verdict::invalid); }
+	const auto cur = v.namespace_at(path);
+	if (!cur || cur->version != read_version) { return detail::refuse(verdict::version_conflict, cur ? cur->version : 0); }
+	auto next = cur->record;
+	next.attributes = std::move(attributes);
+	command c;
+	c.writes.push_back(detail::put(namespace_key(path), cur->version, encode(next)));
+	return {encode(c), false, std::nullopt};  // the caller's condition: a conflict at apply is its answer
 }
 
 // A namespace deleted, its members' loads decremented: refused when the path is absent.

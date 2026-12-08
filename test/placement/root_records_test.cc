@@ -2,12 +2,14 @@
 // bytes under D30): each record and a command against fixed fixtures, both ways; every strict
 // prefix and a trailing byte refused; each decoder rule refused by a record that breaks it alone;
 // keys and paths, with key order path order, nested paths distinct and a subtree one key range
-// right after its path.
+// right after its path. The namespace record's attributes (quest strata-index-attributes A1, A2):
+// round trip, records written before them, and every truncation and byte flip of one.
 #include "strata/placement/records.hh"
 
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -73,12 +75,96 @@ void fixtures() {
 	fixture("load", sp::load_record{5, 2}, bytes({1, 5, 2}), sp::decode_load);
 	sp::namespace_record ns{3, 2, {{9, 1, {{4, sp::role::voter}, {2, sp::role::voter}, {7, sp::role::witness}}}}};
 	fixture("namespace", ns, bytes({1, 3, 2, 1, 9, 1, 3, 4, 0, 2, 0, 7, 2}), sp::decode_namespace);
+	auto with = ns;
+	with.attributes = std::string("{\"f\":\0\xff}", 8);
+	fixture("namespace with attributes", with, bytes({2, 3, 2, 1, 9, 1, 3, 4, 0, 2, 0, 7, 2, 8, '{', '"', 'f', '"', ':', 0, 0xff, '}'}), sp::decode_namespace);
 	sp::command c{{{sp::write::put, sp::load_key(5), std::nullopt, sp::encode(sp::load_record{1, 0})}, {sp::write::erase, sp::node_key(5), 3, ""}}};
 	std::string cb = bytes({1, 2, 1, 9});
 	cb += key5_l + bytes({0, 3, 1, 1, 0, 2, 9}) + key5_n + bytes({1, 3});
 	fixture("command", c, cb, sp::decode_command);
 	check(sp::node_key(258) == bytes({'N', 0, 0, 0, 0, 0, 0, 1, 2}) && sp::load_key(5) == key5_l, "node and load keys are the tag and the id big-endian");
 	check(sp::directory_key() == "D" && sp::groups_key() == "G" && sp::namespace_key("twitter/user") == std::string("Ptwitter\0user", 13), "the directory, counter and namespace keys");
+}
+
+// A1: attributes round trip, whatever their bytes and size, and a record written before them
+// (format 1, its bytes ending after the shards) reads with empty attributes.
+void attributes() {
+	const sp::namespace_record base{2, 5, {{3, 2, {{1, sp::role::voter}, {2, sp::role::voter}}}, {4, 1, {{2, sp::role::voter}, {1, sp::role::learner}}}}};
+	std::vector<std::string> values = {"x", std::string(1, '\0'), std::string("\0\x01\x80\xff", 4), std::string(127, 'a'), std::string(128, 'b'), std::string(300'000, '\xfe')};
+	std::string all;
+	for (int c = 0; c < 256; ++c) { all.push_back(char(c)); }
+	values.push_back(all);
+	for (const auto& a : values) {
+		auto r = base;
+		r.attributes = a;
+		const auto e = sp::encode(r);
+		check(std::uint8_t(e[0]) == sp::namespace_attributes_format, "a record with attributes is format 2");
+		try {
+			const auto d = sp::decode_namespace(e);
+			check(d == r && d.attributes == a, "attributes of " + std::to_string(a.size()) + " bytes round trip");
+			check(sp::encode(d) == e, "attributes of " + std::to_string(a.size()) + " bytes re-encode to the same bytes");
+		} catch (const std::exception& x) {
+			check(false, std::string("attributes decode: ") + x.what());
+		}
+		check(sp::valid_record(sp::namespace_key("a/b"), e), "the root stores a record with attributes");
+	}
+	// The bytes a record had before attributes: format 1, the shards last.
+	const auto old = bytes({1, 2, 5, 2, 3, 2, 2, 1, 0, 2, 0, 4, 1, 2, 2, 0, 1, 1});
+	try {
+		const auto d = sp::decode_namespace(old);
+		check(d == base && d.attributes.empty(), "a record written before attributes reads with empty attributes");
+	} catch (const std::exception& x) {
+		check(false, std::string("a record written before attributes decodes: ") + x.what());
+	}
+	check(sp::encode(base) == old, "a record without attributes keeps those bytes");
+	const auto nsd = [](std::string_view s) { return sp::decode_namespace(s); };
+	auto empty2 = old;
+	empty2[0] = char(sp::namespace_attributes_format);
+	check(refuses(nsd, empty2), "format 2 without its attributes");
+	check(refuses(nsd, empty2 + '\0'), "format 2 with empty attributes: a second encoding of format 1");
+	check(refuses(nsd, old + bytes({1, 'x'})), "format 1 with attributes after its shards");
+	auto f3 = old;
+	f3[0] = 3;
+	check(refuses(nsd, f3 + bytes({1, 'x'})), "a namespace format past 2");
+	check(refuses(nsd, empty2 + bytes({5, 'a', 'b'})), "attributes past the record's end");
+}
+
+// A2: every truncation of a record with attributes is refused, and every byte of it replaced by
+// each other value is refused or decodes to a record that encodes to those same bytes; never a
+// read past the input (the job runs this under ASan).
+void attributes_corruption() {
+	sp::namespace_record r{3, 7, {{5, 2, {{9, sp::role::voter}, {300, sp::role::voter}, {4, sp::role::witness}}}, {6, 1, {{300, sp::role::voter}}}}};
+	r.attributes = std::string("{\"schema\":{\"id\":\"keyword\"}}\0\x80\xff", 30);
+	const auto good = sp::encode(r);
+	const auto nsd = [](std::string_view s) { return sp::decode_namespace(s); };
+	std::size_t truncations = 0, flips = 0, refused = 0, decoded = 0;
+	for (std::size_t n = 0; n < good.size(); ++n) {
+		// A copy of exactly n bytes, so ASan sees a read past it.
+		const std::unique_ptr<char[]> cut(new char[n ? n : 1]);
+		std::copy_n(good.data(), n, cut.get());
+		check(refuses(nsd, std::string_view(cut.get(), n)), "refuses its first " + std::to_string(n) + " of " + std::to_string(good.size()) + " bytes");
+		++truncations;
+	}
+	for (std::size_t i = 0; i < good.size(); ++i) {
+		for (int x = 1; x < 256; ++x) {
+			const std::unique_ptr<char[]> buf(new char[good.size()]);
+			std::copy_n(good.data(), good.size(), buf.get());
+			buf[i] = char(static_cast<unsigned char>(buf[i]) ^ x);
+			const std::string_view in(buf.get(), good.size());
+			++flips;
+			try {
+				const auto d = sp::decode_namespace(in);
+				++decoded;
+				check(sp::encode(d) == in, "byte " + std::to_string(i) + " xor " + std::to_string(x) + " decodes to a record with other bytes");
+			} catch (const sp::corrupt_record&) {
+				++refused;
+			} catch (const std::exception& e) {
+				check(false, "byte " + std::to_string(i) + " xor " + std::to_string(x) + " threw " + e.what() + ", not corrupt_record");
+			}
+		}
+	}
+	check(truncations == good.size() && flips == good.size() * 255 && refused > 0, "every truncation and flip ran");
+	std::printf("attributes corruption: %zu-byte record, %zu truncations refused, %zu flips: %zu refused, %zu decoded to their own bytes\n", good.size(), truncations, flips, refused, decoded);
 }
 
 // Each rule refused by a record that breaks it alone.
@@ -197,6 +283,8 @@ void paths() {
 
 int main() {
 	fixtures();
+	attributes();
+	attributes_corruption();
 	rules();
 	paths();
 	std::printf("root records: %s\n", failures ? "FAIL" : "ok");

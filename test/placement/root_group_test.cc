@@ -1,7 +1,8 @@
 // The root authority on strata::group (quest placement A1): node and namespace records created,
 // read and deleted through the leader's prepared commands, with `twitter` and `twitter/user`
 // distinct; and at 3 and 5 voters, every minority lost at a seeded event while writes run, the
-// survivors electing and taking more writes, with no acknowledged record lost.
+// survivors electing and taking more writes, with no acknowledged record lost. A namespace's
+// attributes replaced on the version its caller read (quest strata-index-attributes A3).
 // `root_group_test [schedules [first]]`; `0` schedules runs the lone-voter cases alone.
 #include "root_world.hh"
 
@@ -195,6 +196,94 @@ void lone() {
 	check(records(l.p->g->strata()) == replay(l.log, l.p->g->applied()), "the root's records equal a replay of its log");
 }
 
+// Two callers that read version v replace a namespace's attributes: exactly one applies, the
+// other is refused naming v + 1 and its retry at v + 1 applies; the record's shards, rf, settings
+// version and the loads stay as they were.
+void attributes() {
+	context = "attributes";
+	world w(1, 1);
+	if (!check(w.settle(), "the root settles")) { return; }
+	auto& l = *w.leader();
+	for (int i = 0; i < 3; ++i) {
+		auto s = add(w, l, "node-" + std::to_string(i));
+		w.run_until(s);
+		check(accepted(s), "node " + std::to_string(i) + " is added");
+	}
+	auto placed = std::make_shared<sp::namespace_record>();
+	auto c = w.submit(l, [placed](const sp::view& v) { return sp::create_namespace(v, "twitter", 2, 2, 9, placed.get()); });
+	w.run_until(c);
+	if (!check(accepted(c), "twitter is created")) { return; }
+	using loads_type = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+	const auto state = [&] {
+		return w.read(l, [](const sp::view& v) {
+			loads_type loads;
+			for (sp::node_id id = 1; id <= 3; ++id) { loads.push_back({v.load(id)->record.groups, v.load(id)->record.leaders}); }
+			return std::pair{v.namespace_at("twitter"), loads};
+		});
+	};
+	const auto before = state();
+	if (!check(before->value && before->value->first, "twitter reads")) { return; }
+	const auto v0 = before->value->first->version;
+	check(before->value->first->record == *placed && placed->attributes.empty(), "a created namespace has no attributes");
+	const auto replace = [&](std::uint64_t at, std::string attributes) {
+		return w.submit(l, [at, attributes](const sp::view& v) { return sp::replace_attributes(v, "twitter", at, attributes); });
+	};
+
+	// Both callers read v0; both submit before either applies.
+	auto a = replace(v0, "schema-a");
+	auto b = replace(v0, "schema-b");
+	w.run_until(a);
+	w.run_until(b);
+	const bool a_won = accepted(a), b_won = accepted(b);
+	check(a_won != b_won, "exactly one of two replaces at one version applies");
+	const auto& loser = a_won ? b : a;
+	const std::string won = a_won ? "schema-a" : "schema-b", lost = a_won ? "schema-b" : "schema-a";
+	check(refused(loser, strata::verdict::version_conflict) && loser->value->refused->current_version == v0 + 1, "the other is refused, naming the current version v + 1");
+	auto mid = state();
+	check(mid->value && mid->value->first && mid->value->first->version == v0 + 1 && mid->value->first->record.attributes == won, "the record holds the winner's attributes at v + 1");
+
+	// The loser retries at the version it was told.
+	auto retry = replace(loser->value && loser->value->refused ? loser->value->refused->current_version : 0, lost);
+	w.run_until(retry);
+	check(accepted(retry), "the loser's retry at the current version applies");
+	auto after = state();
+	if (check(after->value && after->value->first, "twitter reads after the replaces")) {
+		const auto& got = *after->value->first;
+		check(got.version == v0 + 2 && got.record.attributes == lost, "the record holds the retry's attributes at v + 2");
+		auto expected = *placed;
+		expected.attributes = lost;
+		check(got.record == expected && got.record.rf == 2 && got.record.settings_version == 9, "shards, rf and settings version are unchanged by attributes replaces");
+		check(after->value->second == before->value->second, "the loads are unchanged by attributes replaces");
+	}
+
+	// Two commands prepared from one view: strata refuses the second on its expected version.
+	auto prep = w.read(l, [](const sp::view& v) { return std::pair{sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->version, "x"), sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->version, "y")}; });
+	if (check(prep->value.has_value(), "two commands are prepared from one view")) {
+		auto first = start(l.p->loop_ref(), l.p->g->propose(prep->value->first.command));
+		w.run_until(first);
+		auto second = start(l.p->loop_ref(), l.p->g->propose(prep->value->second.command));
+		w.run_until(second);
+		check(first->done && !first->error && first->value->applied && first->value->applied->result == strata::verdict::accepted, "the first applies");
+		check(second->done && !second->error && second->value->applied && second->value->applied->result == strata::verdict::version_conflict && second->value->applied->current_version == v0 + 3,
+			"the second is refused at apply, naming the current version");
+	}
+
+	// A repair's replace keeps the attributes; a replace of an absent path names version 0.
+	auto keep = w.submit(l, [](const sp::view& v) {
+		auto r = v.namespace_at("twitter")->record;
+		r.attributes = "repair's";
+		return sp::replace_namespace(v, "twitter", r);
+	});
+	w.run_until(keep);
+	auto kept = w.read(l, [](const sp::view& v) { return v.namespace_at("twitter"); });
+	check(accepted(keep) && kept->value && *kept->value && (*kept->value)->record.attributes == "x" && (*kept->value)->version == v0 + 4, "replace_namespace keeps the attributes");
+	auto absent = w.submit(l, [](const sp::view& v) { return sp::replace_attributes(v, "absent", 0, "z"); });
+	w.run_until(absent);
+	check(refused(absent, strata::verdict::version_conflict) && absent->value->refused->current_version == 0, "an absent path is refused naming version 0");
+	check(w.settle(), "the root settles");
+	check(records(l.p->g->strata()) == replay(l.log, l.p->g->applied()), "the root's records equal a replay of its log");
+}
+
 // Voters: a minority (every one, across seeds) lost at a seeded event while writes run.
 struct outcome {
 	std::uint64_t acked = 0, applied = 0;
@@ -340,6 +429,7 @@ outcome minority(unsigned voters, std::uint64_t seed) {
 int main(int argc, char** argv) {
 	const std::uint64_t schedules = argc > 1 ? std::stoull(argv[1]) : 20, first = argc > 2 ? std::stoull(argv[2]) : 1;
 	lone();
+	attributes();
 	std::uint64_t acked = 0, applied = 0, runs = 0;
 	for (unsigned voters : {3u, 5u}) {
 		for (std::uint64_t seed = first; seed < first + schedules; ++seed) {
