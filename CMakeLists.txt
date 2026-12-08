@@ -140,6 +140,19 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # A damaged segment found at open: eager_segments maps every segment there.
   add_test(NAME group_repair_eager COMMAND group_repair_test segment)
   set_tests_properties(group_repair_eager PROPERTIES TIMEOUT 300 ENVIRONMENT STRATA_EAGER_SEGMENTS=1)
+  # The re-found through its marker; R's refusals change nothing (docs/design/refound.md, C4).
+  add_executable(group_refound_test test/group/refound_test.cc)
+  target_link_libraries(group_refound_test PRIVATE strata::group)
+  add_test(NAME group_refound COMMAND group_refound_test)
+  set_tests_properties(group_refound PROPERTIES TIMEOUT 600)
+  # C1: a crash at every write of the re-found and the target's open, per flush mode.
+  foreach(mode full plain)
+    add_test(NAME group_refound_crash_${mode} COMMAND group_refound_test crash ${mode})
+    set_tests_properties(group_refound_crash_${mode} PROPERTIES TIMEOUT 1800)
+  endforeach()
+  # Exit 77: every failing cut is a plain power cut that tore the journal's own records, which
+  # Detent's journal-record-order orders; any other failure exits 1.
+  set_tests_properties(group_refound_crash_plain PROPERTIES SKIP_RETURN_CODE 77)
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
@@ -162,6 +175,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(group_checkpoint_latency_base BEFORE PRIVATE ${STRATA_GROUP_BENCH_BASE})
     target_link_libraries(group_checkpoint_latency_base PRIVATE strata::group)
   endif()
+  # The re-found's cost (docs/design/refound.md, C6): lone voters re-founded on real directories.
+  add_executable(refound_cost bench/refound/refound_cost.cc)
+  target_link_libraries(refound_cost PRIVATE strata::group)
   # What an idle open group holds, on real directories (A6); frames counted, the frame pool off
   # so a freed frame leaves the heap count (the pool's cache is per thread, not per group).
   add_executable(group_footprint_test test/group/footprint_test.cc)
