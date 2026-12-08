@@ -653,15 +653,19 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		restart_refused(x, target);
 		return true;
 	}
-	if (!c.plain && acked) {
+	// The acknowledged write is applied: the target's base holds it at the open, while the old
+	// group opens at strata's head and applies its log's tail as it settles.
+	const auto acked_kept = [&] {
+		if (c.plain || !acked) { return; }
 		bool kept = false;
 		for (const auto& [i, e] : x.log) { kept = kept || (e.command == "P|w|in flight" && i <= x.p->g->applied()); }
 		check(kept, "the acknowledged write survives");
-	}
+	};
 	if (x.p->g->identity() == old_identity) {  // Serving old: a second re-found completes
 		check(!booted_marker, "the old group opens only without a marker");
 		check(of(*x.p->g, x.app) == replay(x.log, x.p->g->applied()), "the old group's records equal a replay");
 		if (!check(w.settle(false), "the old group settles")) { return true; }
+		acked_kept();
 		const auto again = x.p->host->entry(gid)->incarnation;
 		carry_on_boot(w, target, again);
 		if (!carried(w, x, target)) { return true; }
@@ -670,6 +674,7 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 		return true;
 	}
 	if (!check(booted_marker.has_value() || base.has_value(), "the target opens from a marker")) { return true; }
+	acked_kept();
 	const auto at = booted_marker ? sg::decode(booted_marker->bundle) : *base;
 	if (serving_new(x, target, gid, old_incarnation, at) && !c.power) { cut_serving(w, x, target, old_incarnation, at, 1); }
 	return true;
