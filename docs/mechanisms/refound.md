@@ -114,13 +114,15 @@ c49ac00 and 08d2242).
   then the gate goes.
 - `marker-cut`: the marker's write cut at each mutation in plain mode over 64 seeds: no marker or
   the whole one, never a torn one.
-- `close-cut [N]`: a plain close alone (no re-found), with and without a write before it, then a
-  power cut; the group must open (closed or stored). Not in ctest while journal's close tears.
-  The re-found's close flushes both devices only through `sync_and_commit`: a close whose
-  checkpoint is not fresh commits nothing, so its strata commit, an earlier ordinary checkpoint's,
-  is first index-flushed at the marker, and a split index cut before it refuses the old group
-  (index older). That is the ordinary checkpoint's hazard (strata-close-flush-both-devices); the
-  sweep's write in flight makes the close's checkpoint fresh.
+- `close-cut [N]`: a plain close alone (no re-found), made now or deferred, with and without a
+  write before it, then a power cut; the group must open (closed or stored), and on two devices
+  the close flushes each device once when it checkpoints a write, else never
+  ([group-close.md](group-close.md)). Not in ctest until strata pins journal-record-order, whose
+  close no longer tears. `checkpoint-cut [N]`: that write checkpointed by an ordinary checkpoint
+  before a clean close, which commits and flushes nothing: a split cut keeps the ordinary
+  checkpoint's journal record over an index drive that lost its commit, or the reverse, and the
+  group is refused. That is the ordinary checkpoint's hazard, open (strata-close-flush-both-devices'
+  journal); the crash sweep's write in flight makes the close's checkpoint fresh.
 - `points` (C3): writes at both ack levels and a re-found started at each event of their run.
 - `chained`: shard C re-founds to A's freed id; A's `refound_finish`, run after C's target
   founded there, leaves C's group alone.
