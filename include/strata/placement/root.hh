@@ -257,8 +257,9 @@ inline group::prepared remove_node(const view& v, node_id id) {
 
 // A namespace for `path`, its shards placed on the active nodes: refused (`version_conflict`)
 // when the path exists, `invalid` for a bad path, no shards, rf 0 or no active node.
-// `placed` hears the record.
-inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, std::uint64_t settings_version = 0, namespace_record* placed = nullptr) {
+// `placed` hears the record. `attributes` are the application's from the start, in the same
+// commit: no reader sees the record without them.
+inline group::prepared create_namespace(const view& v, std::string_view path, std::size_t shards, std::uint32_t rf, std::uint64_t settings_version = 0, namespace_record* placed = nullptr, std::string attributes = {}) {
 	if (!valid_path(path) || shards == 0 || rf == 0) { return detail::refuse(verdict::invalid); }
 	if (const auto cur = v.namespace_at(path)) { return detail::refuse(verdict::version_conflict, cur->version); }
 	auto nodes = v.active();
@@ -268,6 +269,7 @@ inline group::prepared create_namespace(const view& v, std::string_view path, st
 	namespace_record ns;
 	ns.rf = rf;
 	ns.settings_version = settings_version;
+	ns.attributes = std::move(attributes);
 	for (auto& members : place(nodes, shards, rf)) { ns.shards.push_back(shard{next++, 1, std::move(members)}); }
 	command c;
 	c.writes.push_back(detail::put(namespace_key(path), 0, encode(ns)));

@@ -213,6 +213,29 @@ void attributes() {
 	auto c = w.submit(l, [placed](const sp::view& v) { return sp::create_namespace(v, "twitter", 2, 2, 9, placed.get()); });
 	w.run_until(c);
 	if (!check(accepted(c), "twitter is created")) { return; }
+	// A create without attributes stores format 1, the bytes a record had before attributes; one
+	// with attributes stores them in the same commit, as format 2.
+	const std::string schema = std::string("{\"id\":\"keyword\"}\0\xff", 18);
+	auto with = std::make_shared<sp::namespace_record>();
+	auto cw = w.submit(l, [with, schema](const sp::view& v) { return sp::create_namespace(v, "indexed", 2, 2, 4, with.get(), schema); });
+	w.run_until(cw);
+	check(accepted(cw) && with->attributes == schema, "a create with attributes is accepted and places them");
+	auto raw = w.read(l, [](const sp::view& v) { return std::pair{v.get(sp::namespace_key("twitter")), v.get(sp::namespace_key("indexed"))}; });
+	if (check(raw->value && raw->value->first && raw->value->second, "both records read raw")) {
+		const auto& [plain, schema_on] = *raw->value;
+		auto old = *placed;
+		check(plain->bytes == sp::encode(old) && std::uint8_t(plain->bytes[0]) == sp::record_format, "a create without attributes stores format 1, byte for byte");
+		check(std::uint8_t(schema_on->bytes[0]) == sp::namespace_attributes_format && schema_on->version == 1, "a create with attributes stores format 2 at version 1, one commit");
+		const auto d = sp::decode_namespace(schema_on->bytes);
+		check(d == *with && d.attributes == schema && d.rf == 2 && d.settings_version == 4 && d.shards.size() == 2, "the created record reads back with its attributes");
+		auto stripped = d;
+		stripped.attributes.clear();
+		check(schema_on->bytes == sp::encode(d) && sp::encode(stripped).substr(1) == schema_on->bytes.substr(1, sp::encode(stripped).size() - 1), "format 2 is format 1's fields, then the attributes");
+	}
+	const auto replace = [&](std::uint64_t at, std::string attributes) {
+		return w.submit(l, [at, attributes](const sp::view& v) { return sp::replace_attributes(v, "twitter", at, attributes); });
+	};
+
 	using loads_type = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 	const auto state = [&] {
 		return w.read(l, [](const sp::view& v) {
@@ -225,10 +248,6 @@ void attributes() {
 	if (!check(before->value && before->value->first, "twitter reads")) { return; }
 	const auto v0 = before->value->first->version;
 	check(before->value->first->record == *placed && placed->attributes.empty(), "a created namespace has no attributes");
-	const auto replace = [&](std::uint64_t at, std::string attributes) {
-		return w.submit(l, [at, attributes](const sp::view& v) { return sp::replace_attributes(v, "twitter", at, attributes); });
-	};
-
 	// Both callers read v0; both submit before either applies.
 	auto a = replace(v0, "schema-a");
 	auto b = replace(v0, "schema-b");

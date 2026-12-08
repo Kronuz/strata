@@ -13,7 +13,7 @@ says where the index lives and carries the application's bytes beside it.
 | `rf` | data replicas wanted per shard, at least 1 | `set_rf` (repair) |
 | `settings_version` | the index settings' version | `create_namespace` |
 | `shards` | per shard: group id (nonzero, distinct), incarnation (at least 1), members (node, role; the first a voter, the preferred leader) | `create_namespace`, repair (`replace_namespace`) |
-| `attributes` | the application's opaque bytes: Xapiand stores a multi-shard index's schema there, so any node routes a write to its shard with no extra hop | `replace_attributes` alone |
+| `attributes` | the application's opaque bytes: Xapiand stores a multi-shard index's schema there, so any node routes a write to its shard with no extra hop | `create_namespace` (optional, in the creating commit), then `replace_attributes` alone |
 
 ## Bytes
 
@@ -50,10 +50,15 @@ The version is the record's, not the attributes': any change to the record, a re
 moves it, so a caller may retry after a repair that left the attributes as they were. The
 caller's loop is read, build, replace at the version read, and on `version_conflict` read again.
 
+`create_namespace` takes the attributes as an optional last argument, so an index created with
+its schema is one root commit and no reader sees the record without it; a create without them
+stores format 1.
+
 `replace_namespace` (repair's members, roles and incarnations) keeps the current attributes
 whatever record it is given, so repair never overwrites what the application wrote.
 
-`root_group_test`'s `attributes` case runs two writers at one version (one applies, the other is
+`root_group_test`'s `attributes` case creates with and without attributes (format 2 at version 1;
+format 1 byte for byte), runs two writers at one version (one applies, the other is
 refused naming v + 1, its retry at v + 1 applies, shards, rf, settings version and loads
 unchanged), two commands prepared from one view (the second refused at apply), and repair's
 replace keeping the attributes.
