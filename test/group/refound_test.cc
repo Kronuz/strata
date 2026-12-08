@@ -930,7 +930,8 @@ void running_cut(std::uint64_t seed, int k, int end) {
 //   the voter's chore held, so the write applies first and the pin's release commits strata at it;
 // - stale: a kill with writes past the pin's checkpoint; the reopen's release of the earlier
 //   process's pin runs after replay applied them;
-// - install: the learner's activation commits strata at the image's boundary.
+// - install: the learner's activation commits strata at the image's boundary, from a stage the
+//   answer `validated` found flushed (install-unflushed).
 // The node opens; the release's journal flush is checked by value.
 std::uint64_t release_moved = 0;
 void release_cut(std::uint64_t seed, const std::string& how, int end) {

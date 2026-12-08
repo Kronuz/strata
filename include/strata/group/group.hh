@@ -1733,6 +1733,9 @@ private:
 				(void)co_await ::strata::group::stage(files_.io(), pin, fetch, install_window);
 				complete = true;
 				check_stage<layout>(files_.io(), pin);  // a refusal here: the source checks its pin
+				// The answer lets consensus record the image as the journal's base: the stage
+				// leaves the index drive's cache first (group-close.md, D197).
+				files_.io().flush_device();
 				ok = true;
 			} catch (...) {
 				if (complete) {

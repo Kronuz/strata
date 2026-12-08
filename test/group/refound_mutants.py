@@ -49,6 +49,10 @@ MUTANTS = {
         "commit_at(0, [&] { release_pin(*ix_, gone->pin); });"), (GROUP,
         "commit_at(ix_->applied().index, [&] { ix_->release(g); });",
         "commit_at(0, [&] { ix_->release(g); });")]),
+    # D197: a learner's complete stage left in the index drive's cache when it answers validated,
+    # so consensus records the image as the journal's base: a cut loses the stage (index older).
+    "install-unflushed": ("release-cut 2", [(GROUP,
+        "\t\t\t\tfiles_.io().flush_device();\n\t\t\t\tok = true;\n", "\t\t\t\tok = true;\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone.
     "unlink-unbarriered": ("crash plain kill", [(GROUP,

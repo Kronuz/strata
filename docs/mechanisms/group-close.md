@@ -140,9 +140,11 @@ two-disk cut that keeps the index drive's cache and loses the journal's then lea
 records is past `manifest().applied_index`), the journal's device is flushed; a commit that keeps
 the head flushes nothing.
 
-The index's flush after a commit orders it before a journal record that relies on it. Only a
-checkpoint's publication moves the journal's base, so only a checkpoint needs it: a later commit
-that a cut loses leaves P_H at an earlier head, which the base never passed.
+The index's flush orders its bytes before a journal record that relies on them. Two records move
+the journal's base: a checkpoint's publication, after the checkpoint's commit, and an install,
+after the learner answers validated, which consensus takes as the stage being the image. So the
+index's device is flushed after a checkpoint's commit and after a complete stage, before the
+answer; a later commit that a cut loses leaves P_H at an earlier head, which the base never passed.
 
 Every site that commits strata a group's index sees. "Moves P_H" says when the head the commit
 records can pass the durable one; the group's sites all commit through `commit_at(head, commit)`
@@ -155,14 +157,17 @@ records can pass the durable one; the group's sites all commit through `commit_a
 | `make_pin`'s release after a failed listing | install.hh:378 | no: the head its checkpoint just recorded | not needed | not needed |
 | a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1501 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (flushes nothing) | not needed |
 | `release_superseded`: the stale pins of an earlier process | group.hh:1624 | yes: queued at `recover` (1378), it can run after replay applied past P_H | `commit_at` | not needed |
-| `release_superseded`: a superseded pin | group.hh:1647 | yes: queued at a publication (1252), a refused one (1244), an activation (1762) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
+| `release_superseded`: a superseded pin | group.hh:1647 | yes: queued at a publication (1252), a refused one (1244), an activation (1765) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
 | `release_pins_held`: a close's, made now or deferred | group.hh:1706 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | `commit_at` | not needed |
-| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: until activation sweeps it, the complete stage is an accepted base (`binding`) |
+| a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1733, 1738, 1752 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1738, before the answer |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: until activation sweeps it, the flushed complete stage is an accepted base (`binding`) |
 | an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
 | the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no**: the hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group | not needed |
 
 At strata:a6e6973b the checkpoint's two rows flushed the journal unconditionally and the release,
-install and catalog rows not at all (this table's first form, strata:102e319a).
+install and catalog rows not at all (this table's first form, strata:102e319a). The stage's row
+came from `release-cut`'s install case: with the stage in the index drive's cache, a cut that
+loses it reopened the learner at P_H = 0 under the journal's base 7 (job 261208-104112-c02956).
 
 `refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
 (each drive losing its cache in turn, and the coin): a superseded pin's release (the voter's chore
