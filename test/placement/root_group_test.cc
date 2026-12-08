@@ -232,8 +232,12 @@ void attributes() {
 		stripped.attributes.clear();
 		check(schema_on->bytes == sp::encode(d) && sp::encode(stripped).substr(1) == schema_on->bytes.substr(1, sp::encode(stripped).size() - 1), "format 2 is format 1's fields, then the attributes");
 	}
-	const auto replace = [&](std::uint64_t at, std::string attributes) {
-		return w.submit(l, [at, attributes](const sp::view& v) { return sp::replace_attributes(v, "twitter", at, attributes); });
+	const auto replace = [&](sp::namespace_stamp at, std::string attributes, std::shared_ptr<sp::namespace_stamp> heard = nullptr, std::string path = "twitter") {
+		return w.submit(l, [at, attributes, heard, path](const sp::view& v) { return sp::replace_attributes(v, path, at, attributes, heard.get()); });
+	};
+	const auto stamp_of = [&](std::string path) {
+		auto r = w.read(l, [path](const sp::view& v) { return v.namespace_at(path); });
+		return r->value && *r->value ? std::optional<sp::versioned<sp::namespace_record>>(**r->value) : std::nullopt;
 	};
 
 	using loads_type = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
@@ -246,23 +250,28 @@ void attributes() {
 	};
 	const auto before = state();
 	if (!check(before->value && before->value->first, "twitter reads")) { return; }
-	const auto v0 = before->value->first->version;
+	const auto s0 = before->value->first->stamp();
+	const auto v0 = s0.version;
+	check(s0.group == placed->shards.front().group, "a namespace's stamp is its first shard's group and its version");
 	check(before->value->first->record == *placed && placed->attributes.empty(), "a created namespace has no attributes");
 	// Both callers read v0; both submit before either applies.
-	auto a = replace(v0, "schema-a");
-	auto b = replace(v0, "schema-b");
+	auto heard_a = std::make_shared<sp::namespace_stamp>(), heard_b = std::make_shared<sp::namespace_stamp>();
+	auto a = replace(s0, "schema-a", heard_a);
+	auto b = replace(s0, "schema-b", heard_b);
 	w.run_until(a);
 	w.run_until(b);
 	const bool a_won = accepted(a), b_won = accepted(b);
 	check(a_won != b_won, "exactly one of two replaces at one version applies");
 	const auto& loser = a_won ? b : a;
+	const auto loser_heard = a_won ? *heard_b : *heard_a;
 	const std::string won = a_won ? "schema-a" : "schema-b", lost = a_won ? "schema-b" : "schema-a";
 	check(refused(loser, strata::verdict::version_conflict) && loser->value->refused->current_version == v0 + 1, "the other is refused, naming the current version v + 1");
+	check(loser_heard == sp::namespace_stamp{s0.group, v0 + 1}, "the refusal names the current stamp: the same group at v + 1");
 	auto mid = state();
 	check(mid->value && mid->value->first && mid->value->first->version == v0 + 1 && mid->value->first->record.attributes == won, "the record holds the winner's attributes at v + 1");
 
 	// The loser retries at the version it was told.
-	auto retry = replace(loser->value && loser->value->refused ? loser->value->refused->current_version : 0, lost);
+	auto retry = replace(loser_heard, lost);
 	w.run_until(retry);
 	check(accepted(retry), "the loser's retry at the current version applies");
 	auto after = state();
@@ -276,7 +285,7 @@ void attributes() {
 	}
 
 	// Two commands prepared from one view: strata refuses the second on its expected version.
-	auto prep = w.read(l, [](const sp::view& v) { return std::pair{sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->version, "x"), sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->version, "y")}; });
+	auto prep = w.read(l, [](const sp::view& v) { return std::pair{sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), "x"), sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), "y")}; });
 	if (check(prep->value.has_value(), "two commands are prepared from one view")) {
 		auto first = start(l.p->loop_ref(), l.p->g->propose(prep->value->first.command));
 		w.run_until(first);
@@ -296,9 +305,69 @@ void attributes() {
 	w.run_until(keep);
 	auto kept = w.read(l, [](const sp::view& v) { return v.namespace_at("twitter"); });
 	check(accepted(keep) && kept->value && *kept->value && (*kept->value)->record.attributes == "x" && (*kept->value)->version == v0 + 4, "replace_namespace keeps the attributes");
-	auto absent = w.submit(l, [](const sp::view& v) { return sp::replace_attributes(v, "absent", 0, "z"); });
+	auto heard_absent = std::make_shared<sp::namespace_stamp>(sp::namespace_stamp{7, 7});
+	auto absent = replace({}, "z", heard_absent, "absent");
 	w.run_until(absent);
-	check(refused(absent, strata::verdict::version_conflict) && absent->value->refused->current_version == 0, "an absent path is refused naming version 0");
+	check(refused(absent, strata::verdict::version_conflict) && absent->value->refused->current_version == 0 && *heard_absent == sp::namespace_stamp{}, "an absent path is refused naming version 0, stamp {0, 0}");
+
+	// A repair prepared before an attributes replace applies conflicts at apply, is prepared
+	// again from the view holding the new attributes, and keeps them (R4's interleaving).
+	auto stale = w.read(l, [](const sp::view& v) {
+		auto r = v.namespace_at("twitter")->record;
+		r.rf = 3;
+		return sp::replace_namespace(v, "twitter", r);
+	});
+	const auto before_repair = stamp_of("twitter");
+	if (check(stale->value && !stale->value->refused && before_repair, "a repair is prepared before the replace")) {
+		auto between = replace(before_repair->stamp(), "between");
+		w.run_until(between);
+		check(accepted(between), "the replace applies after the repair was prepared");
+		auto calls = std::make_shared<int>(0);
+		auto repair = w.submit(l, [calls, first = *stale->value](const sp::view& v) -> sg::prepared {
+			if ((*calls)++ == 0) { return first; }
+			auto r = v.namespace_at("twitter")->record;
+			r.rf = 3;
+			return sp::replace_namespace(v, "twitter", r);
+		});
+		w.run_until(repair);
+		check(accepted(repair) && *calls == 2 && repair->value->placements == 2, "the stale repair conflicts at apply and is prepared again");
+		const auto got = stamp_of("twitter");
+		check(got && got->record.rf == 3 && got->record.attributes == "between" && got->version == before_repair->version + 2, "the record holds the repair and the attributes replaced between");
+	}
+
+	// A path deleted and created again restarts its version at 1, but not its group: a replace
+	// at the deleted index's stamp is refused and the new index's attributes stay.
+	auto c_old = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, 0, nullptr, "schema-old"); });
+	w.run_until(c_old);
+	const auto old_rec = stamp_of("aba");
+	auto del = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "aba"); });
+	w.run_until(del);
+	auto c_new = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, 0, nullptr, "schema-new"); });
+	w.run_until(c_new);
+	const auto new_rec = stamp_of("aba");
+	if (check(accepted(c_old) && accepted(del) && accepted(c_new) && old_rec && new_rec, "aba is created, deleted and created again")) {
+		const auto so = old_rec->stamp(), sn = new_rec->stamp();
+		check(so.version == sn.version && so.group != sn.group, "the version restarts, the group does not");
+		auto heard = std::make_shared<sp::namespace_stamp>();
+		auto stale_replace = replace(so, "schema-old+field", heard, "aba");
+		w.run_until(stale_replace);
+		check(refused(stale_replace, strata::verdict::version_conflict) && *heard == sn, "a replace at the deleted index's stamp is refused, naming the new stamp");
+		const auto kept_new = stamp_of("aba");
+		check(kept_new && kept_new->record.attributes == "schema-new" && kept_new->stamp() == sn, "the new index's attributes stay");
+		auto fresh = replace(*heard, "schema-new+field", nullptr, "aba");
+		w.run_until(fresh);
+		check(accepted(fresh), "a replace at the new stamp applies");
+	}
+
+	// Attributes past the command ceiling are refused `invalid` at prepare: nothing is placed.
+	auto huge = w.read(l, [](const sp::view& v) {
+		const std::string big(::strata::command::max_bytes, 'a');
+		sp::namespace_record placed_huge;
+		const auto r = sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), big);
+		const auto cr = sp::create_namespace(v, "huge", 1, 1, 0, &placed_huge, big);
+		return r.refused && r.refused->result == strata::verdict::invalid && cr.refused && cr.refused->result == strata::verdict::invalid && placed_huge.shards.empty();
+	});
+	check(huge->value && *huge->value, "attributes past the command ceiling are refused invalid at prepare, by replace and by create");
 	check(w.settle(), "the root settles");
 	check(records(l.p->g->strata()) == replay(l.log, l.p->g->applied()), "the root's records equal a replay of its log");
 }

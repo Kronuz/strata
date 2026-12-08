@@ -35,20 +35,36 @@ record by strata's stored-record cap (`format::max_stored_record`, 64 MiB) when 
 
 ## The conditional replace
 
-`replace_attributes(view, path, read_version, attributes)` is the application's compare-and-set:
+`replace_attributes(view, path, read, attributes, current)` is the application's compare-and-set.
+`read` is a `namespace_stamp`, `{group, version}`: the record's first shard's group id and its
+strata version, as `view::namespace_at(path)->stamp()` returns them.
+
+The version alone does not name a record: a path deleted and created again starts its record at
+version 1 again, since a put on an absent key starts at 1. The first shard's group id names the
+incarnation, because group ids are never reused (a command may not erase the `G` counter) and
+repair changes a shard's members, never its group. So the stamp names one incarnation's one
+version, and a cache of the attributes keys by `(path, stamp)`, never by version alone.
 
 1. The leader prepares it from its view (the index plus its own commands placed and not applied).
-   When the record's version there is not `read_version`, it is refused at prepare
-   (`version_conflict`, `current_version` the record's version, 0 when the path is absent), and
-   nothing is placed.
-2. Otherwise the command puts the record with only `attributes` changed, expecting
-   `read_version`. Strata applies it only at that version; a command prepared from a stale view is
+   When the record's stamp there is not `read`, it is refused at prepare (`version_conflict`,
+   `current_version` the record's version) and `current` hears the current stamp (`{0, 0}` when
+   the path is absent). Nothing is placed.
+2. Otherwise the command puts the record with only `attributes` changed, expecting the version
+   read. Strata applies it only at that version, so a command prepared from a stale view is
    refused at apply with the version it found. The condition is the caller's, so that refusal is
-   the caller's answer, not a re-prepare.
+   the caller's answer, not a re-prepare. Apply checks the version only. The group was checked at
+   prepare, against a view that holds every command ordered before this one: the leader's applied
+   state plus its own pending commands.
 
-The version is the record's, not the attributes': any change to the record, a repair's included,
-moves it, so a caller may retry after a repair that left the attributes as they were. The
-caller's loop is read, build, replace at the version read, and on `version_conflict` read again.
+The stamp is the record's, not the attributes': any change to the record, a repair's included,
+moves it, so a caller may have to retry after a repair that left the attributes as they were. The
+caller's loop is: read, build, replace at the stamp read, and on `version_conflict` retry at the
+stamp `current` names, or read again.
+
+**Ceiling.** Every root command is refused `invalid` at prepare when its bytes pass
+`strata::command::max_bytes` (64 MiB, consensus's command ceiling and strata's stored-record cap),
+so an oversized attributes replace or create is never placed. Out-parameters (`placed`,
+`assigned`) hear nothing from a refused command.
 
 `create_namespace` takes the attributes as an optional last argument, so an index created with
 its schema is one root commit and no reader sees the record without it; a create without them
@@ -61,4 +77,8 @@ whatever record it is given, so repair never overwrites what the application wro
 format 1 byte for byte), runs two writers at one version (one applies, the other is
 refused naming v + 1, its retry at v + 1 applies, shards, rf, settings version and loads
 unchanged), two commands prepared from one view (the second refused at apply), and repair's
-replace keeping the attributes.
+replace keeping the attributes. It also covers a repair prepared before a replace and applied
+after it (it conflicts, is prepared again and keeps the attributes), a delete and re-create (a
+replace at the old stamp is refused, naming the new stamp), and attributes past the ceiling
+refused at prepare by both replace and create. The fuzz corpus holds a format-2 seed
+(`root_corpus/namespace-attributes`).
