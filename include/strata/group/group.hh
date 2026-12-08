@@ -1255,17 +1255,17 @@ private:
 	}
 	// Steps 2 and 3: the named files and the directory synced, then strata committed at P_b
 	// (P_H >= P_b). While a peer awaits an install and strata is at P_b, that commit is the pin
-	// of the bundle (make_pin's checkpoint commits and pins it). The commit orders the two devices,
-	// as plain syncs stop in each drive's cache (group-close.md): the journal's flushed before it,
-	// so the index never names a log a cut loses, and the index's after it, so the checkpoint's
-	// and the close's records never forget a log the index lacks.
+	// of the bundle (make_pin's checkpoint commits and pins it). The index's device is flushed
+	// after the commit, so the checkpoint's and the close's records never forget a log the index
+	// lacks (group-close.md); commit_at flushed the journal's before it.
 	void sync_and_commit(const bundle& b) {
 		files_.sync(b.files);
-		loop_->host().flush_device();
 		std::shared_ptr<pinned> p;
-		if (!pin_wanted(b)) {
-			ix_->commit();
-		} else {
+		commit_at(b.position, [&] {
+			if (!pin_wanted(b)) {
+				ix_->commit();
+				return;
+			}
 			try {
 				p = std::make_shared<pinned>(pinned{make_pin(*ix_, files_.io(), b), {}});
 			} catch (...) {
@@ -1275,12 +1275,22 @@ private:
 				if (damage(e) && become_damaged("strata::group: the checkpoint's pin met damage: " + error_text(e))) { throw replica_damaged(error_text(e)); }
 				throw;
 			}
-		}
+		});
 		files_.io().flush_device();
 		if (p) {
 			std::lock_guard lock(mu_);
 			made_sources().pins.emplace(b.position, std::move(p));
 		}
+	}
+
+	// Every strata commit of the group's, at the head `head` it records (D197, group-close.md): past
+	// strata's durable head, the journal's device is flushed first, as plain syncs stop in each
+	// drive's cache, so the index never names a log a cut loses. A commit that keeps the head
+	// flushes nothing.
+	template <class F>
+	decltype(auto) commit_at(cs::Index head, F&& commit) {
+		if (head > ix_->manifest().applied_index) { loop_->host().flush_device(); }
+		return std::forward<F>(commit)();
 	}
 
 	// --- recovery (D16) -------------------------------------------------------------------
@@ -1375,7 +1385,7 @@ private:
 	void adopt(const bundle& b, bool restored) {
 		recovered_ = b;
 		try {
-			if (::strata::group::resume(files_.io(), b, *ix_)) {
+			if (commit_at(b.position, [&] { return ::strata::group::resume(files_.io(), b, *ix_); })) {
 				installs_.fetch_add(1);
 				installed_at_.store(b.position);
 			}
@@ -1488,7 +1498,7 @@ private:
 	// a read that met it would (it hands leadership off first).
 	std::shared_ptr<pinned> make_pinned(const bundle& b) {
 		try {
-			return std::make_shared<pinned>(pinned{make_pin(*ix_, files_.io(), b), {}});
+			return std::make_shared<pinned>(pinned{commit_at(b.position, [&] { return make_pin(*ix_, files_.io(), b); }), {}});
 		} catch (...) {
 			const auto e = std::current_exception();
 			if (damage(e) && !become_damaged("strata::group: the pin met damage: " + error_text(e))) { fence(error_text(e)); }
@@ -1611,7 +1621,7 @@ private:
 				generation = sources_->stale.back();
 			}
 			try {
-				ix_->release(generation);
+				commit_at(ix_->applied().index, [&] { ix_->release(generation); });
 			} catch (const std::system_error& x) {
 				if (x.code() == std::errc::no_space_on_device) { return step::stall; }
 				throw;
@@ -1634,7 +1644,7 @@ private:
 			}
 			if (!gone) { break; }
 			try {
-				release_pin(*ix_, gone->pin);
+				commit_at(ix_->applied().index, [&] { release_pin(*ix_, gone->pin); });
 			} catch (const std::system_error& x) {
 				if (x.code() == std::errc::no_space_on_device) { return step::stall; }
 				throw;
@@ -1693,7 +1703,7 @@ private:
 		for (const auto& [at, p] : held) { stale.push_back(p->pin.generation); }
 		for (const auto g : stale) {
 			try {
-				ix_->release(g);
+				commit_at(ix_->applied().index, [&] { ix_->release(g); });
 			} catch (...) {}
 		}
 	}

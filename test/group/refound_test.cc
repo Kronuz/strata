@@ -865,6 +865,173 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool
 	++cases;
 }
 
+// The two ends of a plain two-disk cut: the journal's drive loses its cache and the index's
+// keeps it (the end that refuses "the journal is older than the index"), or the reverse.
+constexpr fl::crash_policy cache_lost{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
+constexpr fl::crash_policy cache_kept{fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh};
+const char* const cut_ends[] = {"journal drive loses its cache", "index drive loses its cache", "both by the coin"};
+void cut_at(world& w, node& x, int end) {
+	if (end == 0) {
+		w.shut(x, true, cache_lost, cache_kept);
+	} else if (end == 1) {
+		w.shut(x, true, cache_kept, cache_lost);
+	} else {
+		w.shut(x, true);
+	}
+	w.boot(x);
+}
+void plain(node& x) {
+	x.host_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+	x.dir_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+}
+void flush_both(node& x) {
+	fl::io(x.host_disk).flush_device();
+	fl::io(x.dir_disk).flush_device();
+}
+
+// D196 on a running group (review F2's probe): a write, an ordinary checkpoint with a second write
+// placed `k` steps after it starts, a write past the checkpoint, then a power cut with no close,
+// plain, two disks, each end. The group opens. The turn log's own loss of a running group at the
+// coin's end ("the turn log lost this group", journal-side) is quest journal-running-cut's: it is
+// counted apart, not failed, until that quest lands.
+std::uint64_t turn_log_lost = 0;
+void running_cut(std::uint64_t seed, int k, int end) {
+	context = std::string("running cut, k ") + std::to_string(k) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, false);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	plain(x);
+	if (!prepared(w, gen, 4)) { return; }
+	flush_both(x);
+	if (!written(w, x, *x.p->g, "P|w|one")) { return; }
+	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
+	x.run();
+	for (int i = 0; i < k && !c->done; ++i) { w.step(); }
+	auto p = start(x.p->loop_ref(), x.p->g->propose("P|w|racing"));
+	x.run();
+	for (int i = 0; i < 400000 && !(c->done && p->done); ++i) { w.step(); }
+	if (!check(c->done && !c->error, "the checkpoint completes: " + error_of(c))) { return; }
+	if (!check(p->done && !p->error, "the racing write completes: " + error_of(p))) { return; }
+	if (!written(w, x, *x.p->g, "P|w|after")) { return; }
+	cut_at(w, x, end);
+	++cases;
+	if (opened(w, x)) { return; }
+	if (end == 2 && error_of(x.p->opening).find("the turn log lost this group") != std::string::npos) {
+		++turn_log_lost;
+		return;
+	}
+	check(false, "the group opens after a running power cut: " + error_of(x.p->opening));
+}
+
+// A7 (D197): a lone voter and a learner (node 2) that installed the voter's pinned bundle, plain,
+// two disks; then the commit under test moves strata's head past the journal's last device flush,
+// and a power cut (each end) follows. `how`:
+// - superseded: a checkpoint supersedes the pin while a write it does not cover is committed with
+//   the voter's chore held, so the write applies first and the pin's release commits strata at it;
+// - stale: a kill with writes past the pin's checkpoint; the reopen's release of the earlier
+//   process's pin runs after replay applied them;
+// - install: the learner's activation commits strata at the image's boundary.
+// The node opens; the release's journal flush is checked by value.
+std::uint64_t release_moved = 0;
+void release_cut(std::uint64_t seed, const std::string& how, int end) {
+	context = "release cut, " + how + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, false);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	plain(x);
+	if (!prepared(w, gen, 6)) { return; }
+	auto& j = w.add_joiner(2);
+	plain(j);
+	if (!change(w, 1, [&](cs::Membership& m) {
+		m.members.push_back({j.id, j.id, cs::MemberRole::Learner});
+		m.next_incarnation = j.id + 1;
+	}, 1)) { return; }
+	if (!check(w.settle(), "the learner joins") || !check(j.p->g->installs() >= 1, "the learner installs")) { return; }
+	if (how == "install") {
+		cut_at(w, j, end);
+		check(opened(w, j), "the learner opens after a power cut: " + error_of(j.p->opening));
+		++cases;
+		return;
+	}
+	auto& g = *x.p->g;
+	if (!check(!g.strata().manifest().pins.empty(), "the voter holds the installed bundle's pin")) { return; }
+	flush_both(x);
+	const auto pins = g.strata().manifest().pins.size();
+	const auto flushes = [&] { return x.host_disk.operations(fl::op::flush_device); };
+	cs::Index checkpoint_at = 0;
+	std::uint64_t release_flushes = 0;
+	if (how == "superseded") {
+		if (!written(w, x, g, "P|w|for the checkpoint")) { return; }
+		// The checkpoint's chore item (capture, syncs, commit), then the chore held.
+		const auto generation = g.strata().manifest().generation;
+		auto c = start(x.p->loop_ref(), g.checkpoint());
+		x.run();
+		for (int r = 0; r < 4000 && g.strata().manifest().generation == generation; ++r) {
+			std::size_t n = 0;
+			x.p->chore_s.run_until([&] { return n++ == 1; });
+			x.run();
+			while (x.p->held.held()) {
+				x.p->held.complete(x.p->held.tickets().front());
+				x.run();
+			}
+		}
+		checkpoint_at = g.strata().manifest().applied_index;
+		if (!check(checkpoint_at == g.strata().applied().index, "the checkpoint committed strata at its applied position")) { return; }
+		// A write committed while the chore is held: its apply queues ahead of the release.
+		auto p = start(x.p->loop_ref(), g.propose("P|w|past the checkpoint", sg::ack::none));
+		const auto committed = [&] {
+			auto s = x.p->lp->driver().state(gid);
+			return s && s->committed > checkpoint_at;
+		};
+		for (int r = 0; r < 4000 && !(p->done && committed()); ++r) {
+			w.advance(1);
+			while (!w.net.empty()) {
+				auto e = std::move(w.net.front());
+				w.net.pop_front();
+				w.deliver(std::move(e));
+			}
+			for (auto& [id, y] : w.nodes) {
+				while (y->p->held.held()) {
+					y->p->held.complete(y->p->held.tickets().front());
+					y->run();
+				}
+				if (y.get() != &x) { y->p->chore_s.run(); }
+				y->run();
+			}
+		}
+		if (!check(p->done && !p->error && committed(), "the write commits with the chore held: " + error_of(p))) { return; }
+		const auto before = flushes();
+		for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
+		if (!check(c->done && !c->error, "the checkpoint publishes: " + error_of(c))) { return; }
+		for (int i = 0; i < 2000; ++i) { w.step(); }  // the release's notice
+		release_flushes = flushes() - before;
+	} else {
+		for (int i = 0; i < 2; ++i) {
+			if (!written(w, x, g, "P|w|past the pin " + std::to_string(i))) { return; }
+		}
+		checkpoint_at = g.strata().manifest().applied_index;
+		w.shut(x, false);
+		const auto before = flushes();
+		w.boot(x);
+		if (!check(opened(w, x), "the voter reopens after a kill: " + error_of(x.p->opening))) { return; }
+		for (int i = 0; i < 2000; ++i) { w.step(); }  // replay, then the stale pin's release
+		release_flushes = flushes() - before;
+	}
+	const auto& m = x.p->g->strata().manifest();
+	if (!check(m.pins.size() < pins, "the pin is released: " + std::to_string(m.pins.size()) + " of " + std::to_string(pins) + " left")) { return; }
+	const bool moved = m.applied_index > checkpoint_at;
+	if (moved) {
+		++release_moved;
+		check(release_flushes >= 1, "the release that moves strata's head flushes the journal's device first: " + std::to_string(release_flushes));
+	}
+	if (seed == 1) {
+		std::printf("refound: %s: head %llu after the checkpoint at %llu, journal flushes %llu\n", context.c_str(), ull(m.applied_index), ull(checkpoint_at), ull(release_flushes));
+	}
+	cut_at(w, x, end);
+	check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening));
+	++cases;
+}
+
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
 // founded there, deletes nothing of it.
 void chained(std::uint64_t seed) {
@@ -1213,6 +1380,30 @@ int main(int argc, char** argv) {
 					}
 				}
 			}
+		}
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	// `running-cut [N]`: seeds 1 to N (default 8), each k and cut end. `release-cut [N]`: seeds 1
+	// to N (default 8), each release (superseded, stale) and the install, each cut end; at least
+	// one release moves strata's head, or the case proves nothing.
+	if (only == "running-cut" || only == "release-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 8;
+		failures_shown = failures_fatal = 1000000;
+		for (std::uint64_t seed = 1; seed <= n; ++seed) {
+			for (int end = 0; end < 3; ++end) {
+				if (only == "running-cut") {
+					for (const int k : {0, 1, 2, 3, 5, 8, 13, 21, 34}) { running_cut(seed, k, end); }
+					continue;
+				}
+				for (const auto* how : {"superseded", "stale", "install"}) { release_cut(seed, how, end); }
+			}
+		}
+		if (only == "running-cut") {
+			std::printf("refound: running cut: %llu of the coin's cuts lost to the turn log (journal-running-cut)\n", ull(turn_log_lost));
+		} else {
+			std::printf("refound: release cut: %llu releases moved strata's head\n", ull(release_moved));
+			check(release_moved > 0, "a release moves strata's head");
 		}
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;

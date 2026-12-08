@@ -28,7 +28,7 @@ MUTANTS = {
     # (journal older): the close's or an ordinary one's. Also kills `close-cut 16` and
     # `checkpoint-cut 16` (plain, two disks).
     "close-unbarriered": ("crash plain", [(GROUP,
-        "\t\tfiles_.sync(b.files);\n\t\tloop_->host().flush_device();\n", "\t\tfiles_.sync(b.files);\n")]),
+        "\t\tcommit_at(b.position, [&] {\n", "\t\tcommit_at(0, [&] {\n")]),
     # C1: a checkpoint's strata commit left in the index drive's cache while the journal's drive
     # writes its record out (the checkpoint's or the close's): the log forgets what the index
     # lacks (index older). Also kills `close-cut 16` and `checkpoint-cut 16`.
@@ -37,9 +37,18 @@ MUTANTS = {
     # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
     # write placed during the close's checkpoints is past it.
     "close-flush-early": ("crash plain", [(GROUP,
-        "\t\tfiles_.sync(b.files);\n\t\tloop_->host().flush_device();\n", "\t\tfiles_.sync(b.files);\n"), (GROUP,
+        "\t\tcommit_at(b.position, [&] {\n", "\t\tcommit_at(0, [&] {\n"), (GROUP,
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),
+    # D197: a pin's release commits strata at the applied position, past the checkpoint, with no
+    # journal flush first (journal older): the superseded pin's, the stale one's and the close's.
+    "release-unflushed": ("release-cut 8", [(GROUP,
+        "commit_at(ix_->applied().index, [&] { ix_->release(generation); });",
+        "commit_at(0, [&] { ix_->release(generation); });"), (GROUP,
+        "commit_at(ix_->applied().index, [&] { release_pin(*ix_, gone->pin); });",
+        "commit_at(0, [&] { release_pin(*ix_, gone->pin); });"), (GROUP,
+        "commit_at(ix_->applied().index, [&] { ix_->release(g); });",
+        "commit_at(0, [&] { ix_->release(g); });")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone.
     "unlink-unbarriered": ("crash plain kill", [(GROUP,
