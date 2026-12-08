@@ -25,19 +25,22 @@ JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/jo
 
 # name: (the case's arguments that kill it, [(file, old, new), ...])
 MUTANTS = {
-    # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache.
+    # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache
+    # (journal older). Also kills `close-cut 16` (a plain close alone, two disks, a write).
     "close-unbarriered": ("crash plain one power equal", [(GROUP,
-        "\t\tif (flush_around_.load()) { loop_->host().flush_device(); }\n",
+        "\t\tif (closing) { loop_->host().flush_device(); }\n",
         "")]),
     # C1: the close's strata commit left in the index drive's cache while the journal's drive
-    # writes the close's record out: the log forgets what the index lacks (index older).
+    # writes the close's record out: the log forgets what the index lacks (index older). Also
+    # kills `close-cut 16`.
     "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
-        "\t\t\tif (flush_around_.load()) { files_.io().flush_device(); }\n", ""), (GROUP,
-        "\t\tif (flush_around_.load()) { files_.io().flush_device(); }\n", "")]),
-    # C1: the journal flushed before the close's checkpoints: a write placed during them is past it.
-    "close-flush-early": ("crash plain one power equal", [(REFOUND,
-        "\told.flush_around_commits();\n",
-        "\tl.host().flush_device();\n")]),
+        "\t\tif (closing) { files_.io().flush_device(); }\n", "")]),
+    # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
+    # write placed during the close's checkpoints is past it.
+    "close-flush-early": ("crash plain one power equal", [(GROUP,
+        "\t\tif (closing) { loop_->host().flush_device(); }\n", ""), (GROUP,
+        "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
+        "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone. `later` also fails without
     # it while the journal recovers a kill's unsynced bytes as durable (docs/mechanisms/refound.md).

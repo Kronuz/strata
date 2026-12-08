@@ -11,9 +11,8 @@ its rationale are `docs/design/refound.md` (D188); this note is how the code doe
 `include/strata/group/refound.hh`:
 
 - `refound(old, target)`, on the old group's loop: R (the refusals, below), then the old group's
-  close with the journal's device flushed before each of its checkpoints' strata commits and the
-  index's after it (`group::flush_around_commits`), the
-  close-at-bundle check, the marker, and Left (`Driver::leave` of the old id while the host holds
+  close (whose checkpoints flush the journal's device before each strata commit and the index's
+  after it, as every close's do: [group-close.md](group-close.md)), the close-at-bundle check, the marker, and Left (`Driver::leave` of the old id while the host holds
   the marker's incarnation). Answers the base (P_b, T_b).
 - `refound_pending(directory)`: at start, the marker's target id, if any.
 - `refound_finish(directory, loop)`: Left again, for a restart that found the marker; nothing

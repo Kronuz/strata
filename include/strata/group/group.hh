@@ -526,10 +526,6 @@ public:
 	// consensus's closed state (RFTCLOS1) at the close, if it rested: the host hands it to the
 	// reopen's config.closed, so the reopened replica resumes its term (quiescence.md).
 	const std::optional<std::string>& closed_record() const noexcept { return closed_record_; }
-	// From here each checkpoint flushes the journal's device before its strata commit, so the log
-	// through P_b settles before the index names it, and the index's device after it, so the
-	// close's table record never forgets a log the index lacks (the re-found's close, refound.md D3).
-	void flush_around_commits() noexcept { flush_around_.store(true); }
 	files::position durable_head() const noexcept { return head_; }
 
 	// --- the loop's notices ---------------------------------------------------------------
@@ -1259,28 +1255,33 @@ private:
 	}
 	// Steps 2 and 3: the named files and the directory synced, then strata committed at P_b
 	// (P_H >= P_b). While a peer awaits an install and strata is at P_b, that commit is the pin
-	// of the bundle (make_pin's checkpoint commits and pins it).
+	// of the bundle (make_pin's checkpoint commits and pins it). A close's checkpoint orders the two
+	// devices, as plain syncs stop in each drive's cache (group-close.md): the journal's flushed
+	// before the commit, so the index never names a log a cut loses, and the index's after it, so
+	// the close's records never forget a log the index lacks.
 	void sync_and_commit(const bundle& b) {
+		const bool closing = closing_.load();
 		files_.sync(b.files);
-		if (flush_around_.load()) { loop_->host().flush_device(); }
+		if (closing) { loop_->host().flush_device(); }
+		std::shared_ptr<pinned> p;
 		if (!pin_wanted(b)) {
 			ix_->commit();
-			if (flush_around_.load()) { files_.io().flush_device(); }
-			return;
+		} else {
+			try {
+				p = std::make_shared<pinned>(pinned{make_pin(*ix_, files_.io(), b), {}});
+			} catch (...) {
+				// A segment that fails its footer check: damaged, as make_pinned's; else the commit
+				// failed, and the checkpoint fences.
+				const auto e = std::current_exception();
+				if (damage(e) && become_damaged("strata::group: the checkpoint's pin met damage: " + error_text(e))) { throw replica_damaged(error_text(e)); }
+				throw;
+			}
 		}
-		std::shared_ptr<pinned> p;
-		try {
-			p = std::make_shared<pinned>(pinned{make_pin(*ix_, files_.io(), b), {}});
-		} catch (...) {
-			// A segment that fails its footer check: damaged, as make_pinned's; else the commit
-			// failed, and the checkpoint fences.
-			const auto e = std::current_exception();
-			if (damage(e) && become_damaged("strata::group: the checkpoint's pin met damage: " + error_text(e))) { throw replica_damaged(error_text(e)); }
-			throw;
+		if (closing) { files_.io().flush_device(); }
+		if (p) {
+			std::lock_guard lock(mu_);
+			made_sources().pins.emplace(b.position, std::move(p));
 		}
-		if (flush_around_.load()) { files_.io().flush_device(); }
-		std::lock_guard lock(mu_);
-		made_sources().pins.emplace(b.position, std::move(p));
 	}
 
 	// --- recovery (D16) -------------------------------------------------------------------
@@ -1983,7 +1984,7 @@ private:
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
 	bool running_ = false, stalled_ = false, closed_ = false;  // closed_: torn down, chore items refused
-	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false}, flush_around_{false};
+	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer

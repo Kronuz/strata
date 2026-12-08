@@ -838,8 +838,11 @@ void points(std::uint64_t seed) {
 // must open the group (closed, or stored when the cut lost the close). `settled` flushes both
 // devices after the close, as a re-found's marker flush would if it flushed every device.
 // `wrote`: a write after the settled history, so the close checkpoints it (a new artifact).
-void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote) {
-	context = std::string("close cut, ") + (one_disk ? "one" : "two") + " disk" + (settled ? ", settled" : "") + (wrote ? ", a write" : "") + ", seed " + std::to_string(seed);
+// `checkpointed`: that write checkpointed before the close, so the close is clean over an
+// ordinary checkpoint's commit. `deferred`: the close stages its record, no commit_closes.
+void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool checkpointed = false, bool deferred = false) {
+	context = std::string("close cut, ") + (one_disk ? "one" : "two") + " disk" + (settled ? ", settled" : "") + (wrote ? ", a write" : "") +
+		(checkpointed ? ", checkpointed" : "") + (deferred ? ", deferred" : "") + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
@@ -849,11 +852,26 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote) {
 	fl::io(x.host_disk).flush_device();
 	fl::io(x.dir_disk).flush_device();
 	if (wrote && !written(w, x, *x.p->g, "P|w|before the close")) { return; }
-	auto s = start(x.p->loop_ref(), x.p->g->close());
+	if (checkpointed) {
+		auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
+		x.run();
+		for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
+		if (!check(c->done && !c->error, "the checkpoint completes: " + error_of(c))) { return; }
+	}
+	const auto flushes = [](fl::filesystem& d) { return d.operations(fl::op::flush_device); };
+	const auto host_before = flushes(x.host_disk), dir_before = flushes(x.dir_disk);
+	auto s = start(x.p->loop_ref(), x.p->g->close(deferred ? cs::Close::deferred : cs::Close::now));
 	x.run();
 	for (int i = 0; i < 400000 && !s->done; ++i) { w.step(); }
 	if (!check(s->done && !s->error, "the close completes: " + error_of(s))) { return; }
-	if (!check(x.p->host->status(gid) == j::GroupStatus::closed, "the host holds the group closed")) { return; }
+	const auto held = deferred ? j::GroupStatus::stored : j::GroupStatus::closed;
+	if (!check(x.p->host->status(gid) == held, std::string("the host holds the group ") + (deferred ? "stored" : "closed"))) { return; }
+	if (!one_disk) {  // the minimum (group-close.md): one flush per device for a close that checkpoints, else none
+		const auto journal = flushes(x.host_disk) - host_before, index = flushes(x.dir_disk) - dir_before;
+		const std::uint64_t want = wrote && !checkpointed ? 1 : 0;
+		check(journal == want && index == want, "the close flushes each device " + std::to_string(want) + " times: journal " + std::to_string(journal) + ", index " + std::to_string(index));
+		if (!settled && seed == 1) { std::printf("refound: %s: device flushes: journal %llu, index %llu\n", context.c_str(), ull(journal), ull(index)); }
+	}
 	if (settled) {
 		fl::io(x.host_disk).flush_device();
 		fl::io(x.dir_disk).flush_device();
@@ -1196,12 +1214,23 @@ int main(int argc, char** argv) {
 		if (blocked) { std::printf("refound: %llu cuts BLOCKED on Detent's journal-record-order (the journal's table or artifact torn)\n", ull(blocked)); }
 		return failures || !cases ? 1 : blocked ? 77 : 0;
 	}
-	if (only == "close-cut") {  // `close-cut [N]`: seeds 1 to N (default 16), each disk layout, unsettled and settled
+	// `close-cut [N]`: seeds 1 to N (default 16), each disk layout, unsettled and settled, each
+	// close mode, clean and with a write. `checkpoint-cut [N]`: the same with that write
+	// checkpointed before the close (an ordinary checkpoint's commit under a clean close).
+	if (only == "close-cut" || only == "checkpoint-cut") {
 		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 16;
+		failures_shown = failures_fatal = 1000000;  // a sweep over seeds tallies every failure
 		for (std::uint64_t seed = 1; seed <= n; ++seed) {
 			for (const bool one_disk : {false, true}) {
 				for (const bool settled : {false, true}) {
-					for (const bool wrote : {false, true}) { close_cut(seed, one_disk, settled, wrote); }
+					for (const bool deferred : {false, true}) {
+						if (only == "checkpoint-cut") {
+							close_cut(seed, one_disk, settled, true, true, deferred);
+							continue;
+						}
+						close_cut(seed, one_disk, settled, false, false, deferred);
+						close_cut(seed, one_disk, settled, true, false, deferred);
+					}
 				}
 			}
 		}
