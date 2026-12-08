@@ -65,7 +65,10 @@ it the old group reads closed, or released when a cut lost the close's record, a
 forward, provided the journal's close commit keeps its table shard whole (old or new) under a
 plain power cut. At journal a2f10bf it does not: a plain close alone, then a power cut, leaves
 the group `lost` (`close-cut`), and the crash sweep's "the journal holds no group" refusals are
-that tear.
+that tear. Nor does it order a checkpoint's artifact ahead of the record naming it, so a cut of
+the journal's drive alone can leave the old group's checkpoint naming an empty artifact
+("artifact metadata read made invalid progress"). journal-record-order orders both (journal
+c49ac00 and 08d2242).
 
 ## How it is checked
 
@@ -85,7 +88,11 @@ that tear.
   `split` (plain, two devices, power) loses only the cut device's cache, the other's drive having
   written its own out: each drive orders its own cache, never one against the other. `seed=N[-M]`
   sweeps crash seeds; `journal` or `index` cuts one disk only; a failed restart names the marker
-  it found and the host's status of both ids.
+  it found and the host's status of both ids. A plain power cut whose restart meets the journal's
+  own torn records (an id `lost` in its table, or a checkpoint naming a missing or torn artifact)
+  prints `BLOCKED on journal-record-order` and counts apart: a run with only those exits 77, which
+  ctest reports as skipped, and any other failure exits 1. Detent's journal-record-order orders
+  both records; strata pins it next, and then the run has none.
 - `marker-cut`: the marker's write cut at each mutation in plain mode over 64 seeds: no marker or
   the whole one, never a torn one.
 - `close-cut [N]`: a plain close alone (no re-found), with and without a write before it, then a

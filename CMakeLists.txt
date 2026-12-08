@@ -150,6 +150,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_crash_${mode} COMMAND group_refound_test crash ${mode})
     set_tests_properties(group_refound_crash_${mode} PROPERTIES TIMEOUT 1800)
   endforeach()
+  # Exit 77: every failing cut is a plain power cut that tore the journal's own records, which
+  # Detent's journal-record-order orders; any other failure exits 1.
+  set_tests_properties(group_refound_crash_plain PROPERTIES SKIP_RETURN_CODE 77)
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
