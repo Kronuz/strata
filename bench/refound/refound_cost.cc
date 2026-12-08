@@ -8,7 +8,10 @@
 // file syncs and device flushes, in total and per group, and the time spent in the flushes.
 // `checkpoint` times an ordinary checkpoint over each group's write, then a close over a second
 // write (a checkpointing close), one group at a time, and re-founds nothing (group-close.md).
-// `refound_cost COUNT serial|batched|checkpoint [full|plain] [root] [host root]`: the directories
+// `release` times a superseded pin's release that moves strata's head (D197): each group pins
+// its bundle for a flight, checkpoints and writes past that, then the flight ends and the pin's
+// release commits strata at the write (untimed before it).
+// `refound_cost COUNT serial|batched|checkpoint|release [full|plain] [root] [host root]`: the directories
 // under `root` (a new one under the current directory, removed at the end); the journal's host
 // under `host root` when given (another device), else under `root`.
 #include "../../test/group/blob_app.hh"
@@ -131,11 +134,11 @@ group_type::config config(cs::GroupId id, char cluster) {
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: refound_cost COUNT serial|batched|checkpoint [full|plain] [root] [host root]\n");
+		std::fprintf(stderr, "usage: refound_cost COUNT serial|batched|checkpoint|release [full|plain] [root] [host root]\n");
 		return 2;
 	}
 	const std::size_t count = std::stoull(argv[1]);
-	const bool batched = std::string(argv[2]) == "batched", checkpoints = std::string(argv[2]) == "checkpoint";
+	const bool batched = std::string(argv[2]) == "batched", checkpoints = std::string(argv[2]) == "checkpoint", releases = std::string(argv[2]) == "release";
 	mode = argc > 3 && std::string(argv[3]) == "plain" ? j::FlushMode::plain : j::FlushMode::full;
 	const fs::path root = argc > 4 ? fs::path(argv[4]) : fs::current_path() / ("refound-cost-" + std::to_string(::getpid()));
 	const fs::path host_root = argc > 5 ? fs::path(argv[5]) / ("refound-cost-host-" + std::to_string(::getpid())) : root / "host";
@@ -211,11 +214,57 @@ int main(int argc, char** argv) {
 		const auto ds = syncs.load() - s0, df = flushes.load() - f0;
 		const double flush_ms = double(flush_ns.load() - n0) / 1e6;
 		std::printf("%-10s %-10s %-5s %zu groups: %.1f ms (%.3f ms per group), %llu syncs (%.2f per group), %llu device flushes (%.2f per group, %.3f ms per group in them)\n", name,
-			checkpoints ? "checkpoint" : batched ? "batched" : "serial", mode == j::FlushMode::full ? "full" : "plain", count, ms, ms / double(count), (unsigned long long)ds, double(ds) / double(count), (unsigned long long)df,
+			checkpoints ? "checkpoint" : releases ? "release" : batched ? "batched" : "serial", mode == j::FlushMode::full ? "full" : "plain", count, ms, ms / double(count), (unsigned long long)ds, double(ds) / double(count), (unsigned long long)df,
 			double(df) / double(count), flush_ms / double(count));
 	};
 
-	if (checkpoints) {
+	// Untimed: every group checkpointed, or a write at every group.
+	const auto checkpoint_each = [&] {
+		std::size_t done = 0;
+		for (std::size_t i = 0; i < count; ++i) {
+			task::spawn(loop_ref, members[i]->checkpoint(), [&done](std::exception_ptr e, std::optional<cs::CheckpointPublished>) {
+				check(!e, "the checkpoint: " + why(e));
+				++done;
+			});
+		}
+		wait([&] { return done == count; }, "checkpoint");
+	};
+	const auto write_each = [&](const char* command) {
+		std::size_t written = 0;
+		for (std::size_t i = 0; i < count; ++i) {
+			task::spawn(loop_ref, members[i]->propose(command), [&written](std::exception_ptr e, std::optional<sg::answer>) {
+				check(!e, "the write: " + why(e));
+				++written;
+			});
+		}
+		wait([&] { return written == count; }, "write");
+	};
+
+	if (releases) {
+		// A flight to peer 9 pins each group's bundle at strata's head; a write and a checkpoint
+		// supersede it, and a second write applies past that checkpoint.
+		checkpoint_each();
+		std::vector<cs::SnapshotKey> keys(count);
+		for (std::size_t i = 0; i < count; ++i) {
+			const auto& b = members[i]->recovered();
+			keys[i] = cs::SnapshotKey{b.term, 1, cs::LogBoundary{b.position, b.term}};
+			members[i]->install_needed(9, keys[i]);
+		}
+		settle();
+		for (std::size_t i = 0; i < count; ++i) { check(members[i]->strata().manifest().pins.size() == 1, "the flight pins the bundle"); }
+		write_each("P|b|beta");
+		checkpoint_each();
+		write_each("P|c|gamma");
+		phase("release", [&](std::size_t i, std::size_t& done) {
+			const auto& m = members[i]->strata().manifest();
+			const auto head = m.applied_index;
+			const auto pins = m.pins.size();
+			members[i]->install_released(9, keys[i], cs::SnapshotReleaseReason::Installed);
+			settle();
+			check(m.pins.size() < pins && m.applied_index > head, "the release commits strata past its head");
+			++done;
+		});
+	} else if (checkpoints) {
 		phase("checkpoint", [&](std::size_t i, std::size_t& done) {
 			task::spawn(loop_ref, members[i]->checkpoint(), [&done](std::exception_ptr e, std::optional<cs::CheckpointPublished> p) {
 				check(!e && p && p->through > 0, "the checkpoint publishes a new artifact: " + why(e));
