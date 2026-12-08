@@ -117,6 +117,40 @@ faultfs devices in plain mode (each row checked by value, every seed):
 `IO::flush_device` flushes in any mode, so a full-mode checkpoint pays the two flushes too, after
 syncs that already flushed; the IO does not name its mode.
 
+## Two devices: strata's head never passes the journal's flushed log (D197)
+
+A checkpoint is one of several strata commits. Every commit records strata's applied position as
+the durable head P_H (`basic_index::commit`, `target_scalars`), so a commit made while the group
+has applied past its last checkpoint moves P_H past the journal's last device flush. A plain
+two-disk cut that keeps the index drive's cache and loses the journal's then leaves P_H > E:
+"the journal is older than the index". The rule: before a commit that moves P_H (the head it
+records is past `manifest().applied_index`), the journal's device is flushed; a commit that keeps
+the head flushes nothing.
+
+The index's flush after a commit orders it before a journal record that relies on it. Only a
+checkpoint's publication moves the journal's base, so only a checkpoint needs it: a later commit
+that a cut loses leaves P_H at an earlier head, which the base never passed.
+
+Every site that commits strata, at strata:a6e6973b (before D197). "Moves P_H" says when the head
+the commit records can pass the durable one:
+
+| Site | File:line | Moves P_H | Journal flush before | Index flush after |
+|---|---|---|---|---|
+| a checkpoint's commit, `sync_and_commit` | group.hh:1267 | a fresh checkpoint: yes | yes, 1264 | yes, 1279 |
+| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1270, install.hh:372 | as the checkpoint | yes, 1264 | yes, 1279 |
+| `make_pin`'s release after a failed listing | install.hh:378 | no: the head its checkpoint just recorded | not needed | not needed |
+| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1481, 1491 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | no | not needed |
+| `release_superseded`: the stale pins of an earlier process | group.hh:1614 | yes: queued at `recover` (1368), it can run after replay applied past P_H | **no** | not needed |
+| `release_superseded`: a superseded pin | group.hh:1637 | yes: queued at a publication (1252), a refused one (1244), an activation (1752) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | **no** | not needed |
+| `release_pins_held`: a close's, made now or deferred | group.hh:1696 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | **no** | not needed |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1378, install.hh:663 | yes: to the image's boundary, which consensus holds before it activates | **no** | not needed: until activation sweeps it, the complete stage is an accepted base (`binding`) |
+| an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
+| the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no** | not needed |
+
+D197's sweep routes every group site above through one path, `group::commit_at(head, commit)`:
+the journal's device flushed when `head` is past `manifest().applied_index`, then the commit. The
+catalog's hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group.
+
 ## A created, never-written group
 
 A group created in this process and closed before its first write closes over its founding record:
