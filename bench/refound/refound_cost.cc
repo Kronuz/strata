@@ -5,9 +5,12 @@
 // re-founds (R, the close with its flushes, the marker, Left) and the targets' opens (the found
 // and the unlink). `serial` runs one group's phase at a time, `batched` the whole
 // phase at once, so the journal's turns are shared; each re-found and found flushes its own devices. Per phase it prints wall time,
-// file syncs and device flushes, in total and per group.
-// `refound_cost COUNT serial|batched [full|plain] [root]`: the directories under `root` (a new one
-// under the current directory, removed at the end).
+// file syncs and device flushes, in total and per group, and the time spent in the flushes.
+// `checkpoint` times an ordinary checkpoint over each group's write, then a close over a second
+// write (a checkpointing close), one group at a time, and re-founds nothing (group-close.md).
+// `refound_cost COUNT serial|batched|checkpoint [full|plain] [root] [host root]`: the directories
+// under `root` (a new one under the current directory, removed at the end); the journal's host
+// under `host root` when given (another device), else under `root`.
 #include "../../test/group/blob_app.hh"
 #include "../../test/group/group_catalog_borrow.hh"
 #include "strata/group/refound.hh"
@@ -54,15 +57,24 @@ std::string why(std::exception_ptr e) {
 	return "unknown";
 }
 
-// Every file sync and every device flush PosixIO issues, counted apart.
-std::atomic<std::uint64_t> syncs{0}, flushes{0};
+// Every file sync and every device flush PosixIO issues, counted apart; the flushes also timed.
+std::atomic<std::uint64_t> syncs{0}, flushes{0}, flush_ns{0};
+template <class F>
+int timed_flush(F&& call) {
+	++flushes;
+	const auto t0 = std::chrono::steady_clock::now();
+	const int r = call();
+	flush_ns += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	return r;
+}
 int counted_fsync(int fd) {
 	++syncs;
 	return ::fsync(fd);
 }
 #ifdef __APPLE__
 int counted_fcntl(int fd, int command) {
-	++(command == F_FULLFSYNC ? flushes : syncs);
+	if (command == F_FULLFSYNC) { return timed_flush([&] { return ::fcntl(fd, command); }); }
+	++syncs;
 	return ::fcntl(fd, command);
 }
 #elif defined(__linux__)
@@ -71,8 +83,7 @@ int counted_fdatasync(int fd) {
 	return ::fdatasync(fd);
 }
 int counted_syncfs(int fd) {  // flush_device's call on Linux
-	++flushes;
-	return ::syncfs(fd);
+	return timed_flush([&] { return ::syncfs(fd); });
 }
 #endif
 j::FlushMode mode = j::FlushMode::full;
@@ -120,15 +131,17 @@ group_type::config config(cs::GroupId id, char cluster) {
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: refound_cost COUNT serial|batched [full|plain] [root]\n");
+		std::fprintf(stderr, "usage: refound_cost COUNT serial|batched|checkpoint [full|plain] [root] [host root]\n");
 		return 2;
 	}
 	const std::size_t count = std::stoull(argv[1]);
-	const bool batched = std::string(argv[2]) == "batched";
+	const bool batched = std::string(argv[2]) == "batched", checkpoints = std::string(argv[2]) == "checkpoint";
 	mode = argc > 3 && std::string(argv[3]) == "plain" ? j::FlushMode::plain : j::FlushMode::full;
 	const fs::path root = argc > 4 ? fs::path(argv[4]) : fs::current_path() / ("refound-cost-" + std::to_string(::getpid()));
+	const fs::path host_root = argc > 5 ? fs::path(argv[5]) / ("refound-cost-host-" + std::to_string(::getpid())) : root / "host";
 	fs::remove_all(root);
 	fs::create_directories(root);
+	fs::remove_all(host_root);
 	strata::byte_budget storage{std::uint64_t(1) << 40};
 	blob::app app;
 
@@ -152,7 +165,7 @@ int main(int argc, char** argv) {
 	j::InlineCompletion inline_io;
 	task::cancel_source stop;
 	bool turns_done = false, driver_done = false;
-	auto host = std::make_unique<j::Host>(std::shared_ptr<j::IO>(directory(root / "host")), j::Identity{'R', 'F', 'N', 'D'}, j::HostOptions{1, turn_options});
+	auto host = std::make_unique<j::Host>(std::shared_ptr<j::IO>(directory(host_root)), j::Identity{'R', 'F', 'N', 'D'}, j::HostOptions{1, turn_options});
 	auto lp = std::make_unique<sg::loop>(loop_ref, j::completion_ref::of(inline_io), *host, 0, 7);
 	task::spawn(loop_ref, host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done = true; });
 	task::spawn(loop_ref, lp->run(stop.token()), [&](std::exception_ptr) { driver_done = true; });
@@ -185,7 +198,7 @@ int main(int argc, char** argv) {
 
 	// One phase over every group, one at a time or all at once: wall time, syncs and flushes.
 	const auto phase = [&](const char* name, const std::function<void(std::size_t, std::size_t&)>& begin) {
-		const auto s0 = syncs.load(), f0 = flushes.load();
+		const auto s0 = syncs.load(), f0 = flushes.load(), n0 = flush_ns.load();
 		const auto t0 = std::chrono::steady_clock::now();
 		std::size_t done = 0;
 		const std::size_t step = batched ? count : 1;
@@ -196,29 +209,54 @@ int main(int argc, char** argv) {
 		}
 		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		const auto ds = syncs.load() - s0, df = flushes.load() - f0;
-		std::printf("%-8s %-7s %-5s %zu groups: %.1f ms (%.3f ms per group), %llu syncs (%.2f per group), %llu device flushes (%.2f per group)\n", name, batched ? "batched" : "serial",
-			mode == j::FlushMode::full ? "full" : "plain", count, ms, ms / double(count), (unsigned long long)ds, double(ds) / double(count), (unsigned long long)df,
-			double(df) / double(count));
+		const double flush_ms = double(flush_ns.load() - n0) / 1e6;
+		std::printf("%-10s %-10s %-5s %zu groups: %.1f ms (%.3f ms per group), %llu syncs (%.2f per group), %llu device flushes (%.2f per group, %.3f ms per group in them)\n", name,
+			checkpoints ? "checkpoint" : batched ? "batched" : "serial", mode == j::FlushMode::full ? "full" : "plain", count, ms, ms / double(count), (unsigned long long)ds, double(ds) / double(count), (unsigned long long)df,
+			double(df) / double(count), flush_ms / double(count));
 	};
 
-	phase("refound", [&](std::size_t i, std::size_t& done) {
-		task::spawn(loop_ref, sg::refound(*members[i].get(), target_of(i)), [&done](std::exception_ptr e, std::optional<cs::LogBoundary>) {
-			check(!e, "refound: " + why(e));
-			++done;
+	if (checkpoints) {
+		phase("checkpoint", [&](std::size_t i, std::size_t& done) {
+			task::spawn(loop_ref, members[i]->checkpoint(), [&done](std::exception_ptr e, std::optional<cs::CheckpointPublished> p) {
+				check(!e && p && p->through > 0, "the checkpoint publishes a new artifact: " + why(e));
+				++done;
+			});
 		});
-	});
-	phase("open", [&](std::size_t i, std::size_t& done) {
-		const auto t = target_of(i);
-		members[i].emplace(*lp, group_type::config{t.id, t.options, t.identity}, directory(root / "groups" / std::to_string(i)), storage, {'r', 'f'}, app, chore_ref);
-		task::spawn(loop_ref, members[i]->open(), [&done](std::exception_ptr e) {
-			check(!e, "the target's open: " + why(e));
-			++done;
+		std::size_t written = 0;
+		for (std::size_t i = 0; i < count; ++i) {
+			task::spawn(loop_ref, members[i]->propose("P|b|beta"), [&](std::exception_ptr e, std::optional<sg::answer>) {
+				check(!e, "the second write: " + why(e));
+				++written;
+			});
+		}
+		wait([&] { return written == count; }, "second write");
+		phase("close", [&](std::size_t i, std::size_t& done) {
+			task::spawn(loop_ref, members[i]->close(), [&done](std::exception_ptr e) {
+				check(!e, "the close: " + why(e));
+				++done;
+			});
 		});
-	});
-	for (std::size_t i = 0; i < count; ++i) {
-		const auto t = target_of(i);
-		check(members[i]->id() == t.id && members[i]->identity() == t.identity && !sg::read_marker(members[i]->files().io()), "the target serves, its marker gone");
-		check(host->status(cs::GroupId(i + 1)) == j::GroupStatus::none, "the old group is gone");
+		for (std::size_t i = 0; i < count; ++i) { check(host->status(cs::GroupId(i + 1)) == j::GroupStatus::closed, "the group closed"); }
+	} else {
+		phase("refound", [&](std::size_t i, std::size_t& done) {
+			task::spawn(loop_ref, sg::refound(*members[i].get(), target_of(i)), [&done](std::exception_ptr e, std::optional<cs::LogBoundary>) {
+				check(!e, "refound: " + why(e));
+				++done;
+			});
+		});
+		phase("open", [&](std::size_t i, std::size_t& done) {
+			const auto t = target_of(i);
+			members[i].emplace(*lp, group_type::config{t.id, t.options, t.identity}, directory(root / "groups" / std::to_string(i)), storage, {'r', 'f'}, app, chore_ref);
+			task::spawn(loop_ref, members[i]->open(), [&done](std::exception_ptr e) {
+				check(!e, "the target's open: " + why(e));
+				++done;
+			});
+		});
+		for (std::size_t i = 0; i < count; ++i) {
+			const auto t = target_of(i);
+			check(members[i]->id() == t.id && members[i]->identity() == t.identity && !sg::read_marker(members[i]->files().io()), "the target serves, its marker gone");
+			check(host->status(cs::GroupId(i + 1)) == j::GroupStatus::none, "the old group is gone");
+		}
 	}
 
 	for (auto& m : members) {
@@ -232,6 +270,7 @@ int main(int argc, char** argv) {
 	lp.reset();
 	host.reset();
 	fs::remove_all(root);
+	fs::remove_all(host_root);
 	std::printf("refound_cost: %s\n", failures ? "FAIL" : "ok");
 	return failures ? 1 : 0;
 }
