@@ -56,7 +56,7 @@ MUTANTS = {
         "\t\t\t\tfiles_.io().flush_device();\n\t\t\t\tok = true;\n", "\t\t\t\tok = true;\n")]),
     # D197: the activation's strata install not ordered ahead of the stage's removal: a cut keeps
     # the removals and loses the install (the learner below the journal's base, or P_b > P_H).
-    "activation-unordered": ("release-cut 8", [(INSTALL,
+    "activation-unordered": ("release-cut 64", [(INSTALL,
         "\t\tdir.order_files_and_directory({});\n\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n",
         "\t\tdir.remove(std::string(d::strata_prefix) + p.strata.front().name);\n")]),
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
