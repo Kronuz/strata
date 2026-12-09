@@ -192,16 +192,43 @@ void bundle_codec() {
 	const auto bytes = sg::encode(b);
 	check(bytes == want, "a bundle with a membership is version 2's bytes");
 	check(sg::decode(bytes) == b && sg::encoded_size(b) == bytes.size(), "it round-trips at its encoded size");
-	sg::bundle wide = b;
+	// rf = 2 + witness (D9), and its replacement window 2 + 2 while the witness leaves.
+	sg::bundle witness = b;
+	witness.membership->members.push_back({2, 2, cs::MemberRole::Voter});
+	witness.membership->members.push_back({3, 3, cs::MemberRole::Witness});
+	witness.membership->next_incarnation = 4;
+	sg::bundle wide = witness;
 	wide.files["vol-0"] = {12, 0xabcdef01u};
 	wide.membership->members.push_back({4, 4, cs::MemberRole::Learner});
-	wide.membership->members.push_back({5, 3, cs::MemberRole::Witness});
+	wide.membership->members.push_back({5, 5, cs::MemberRole::Witness});
 	wide.membership->next_incarnation = 6;
-	wide.membership->leaving = 1;
+	wide.membership->leaving = 3;
 	wide.membership->limits = cs::Limits{};
-	for (const auto& x : {wide, sg::bundle{}}) {
-		const auto e = sg::encode(x);
-		check(sg::decode(e) == x && sg::encoded_size(x) == e.size(), "a bundle (" + std::to_string(x.membership ? x.membership->members.size() : 0) + " members) round-trips at its encoded size");
+	for (const auto& x : {witness, wide, sg::bundle{}}) {
+		try {
+			const auto e = sg::encode(x);
+			check(sg::decode(e) == x && sg::encoded_size(x) == e.size(), "a bundle (" + std::to_string(x.membership ? x.membership->members.size() : 0) + " members) round-trips at its encoded size");
+		} catch (const std::exception& e) {
+			check(false, "a bundle (" + std::to_string(x.membership ? x.membership->members.size() : 0) + " members) round-trips: " + e.what());
+		}
+	}
+	// A witness beside one data voter is no membership consensus holds: encode refuses to write
+	// it, and decode refuses its bytes.
+	sg::bundle lone = b;
+	lone.membership->members.push_back({2, 3, cs::MemberRole::Witness});
+	lone.membership->next_incarnation = 3;
+	try {
+		(void)sg::encode(lone);
+		check(false, "a witness beside one data voter is refused at encode");
+	} catch (const std::invalid_argument&) {}
+	{
+		const auto lm = cs::encode_membership(*lone.membership);
+		std::string x = std::string("STGBND\0\x02", 8) + le(41, 8) + le(3, 8) + le(0, 4) + le(1, 4) + "s" + le(1, 1) + le(lm.size(), 4) + lm;
+		x += le(kronuz::crc32c::crc32c(x), 4);
+		try {
+			(void)sg::decode(x);
+			check(false, "a witness beside one data voter is refused at decode");
+		} catch (const sg::corrupt_bundle&) {}
 	}
 	std::size_t refused = 0;
 	for (std::size_t n = 0; n < bytes.size(); ++n) {

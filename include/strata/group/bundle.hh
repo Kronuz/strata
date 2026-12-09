@@ -104,6 +104,8 @@ inline std::string encode(const bundle& b) {
 	out += b.state;
 	d::put(out, b.membership ? 1 : 0, 1);
 	if (b.membership) {
+		// decode's own check: never write a membership recovery would refuse
+		kronuz::consensus::validate_membership(*b.membership, kronuz::consensus::ceilings);
 		const auto m = kronuz::consensus::encode_membership(*b.membership);
 		d::put(out, m.size(), 4);
 		out += m;
