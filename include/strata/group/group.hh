@@ -1404,8 +1404,11 @@ private:
 		release_quarantine(files_.io());
 		head_ = ix_->applied();
 		if (b.position > head_.index) { throw group_fenced("strata::group: the bundle is past strata's durable head (P_b > P_H)"); }
+		// The restored bundle may be in the journal drive's cache only (a kill's reopen): the journal's
+		// device is flushed before recovery removes a name it omits, so no cut restores an older
+		// bundle that names it (group-close.md, the removals' row 3).
 		try {
-			files_.recover(b.files);
+			files_.recover(b.files, [this] { flush_journal(); });
 		} catch (const file_set_damage& e) {
 			mark_damaged(files_.io(), e.what());
 			return adopt_damaged(b, e.what());

@@ -13,6 +13,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <algorithm>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace strata::group {
@@ -114,8 +116,9 @@ public:
 
 	// The set as the bundle names it: each named file truncated to its length (missing, short or,
 	// sealed, failing its CRC32C fails closed), every other name deleted, the directory synced.
-	// Repeats converge.
-	void recover(const file_map& named) {
+	// `before_first_removal` runs once, ahead of the first deletion: the caller makes the bundle
+	// durable there (group-close.md, the removals' row 3). Repeats converge.
+	void recover(const file_map& named, const std::function<void()>& before_first_removal = {}) {
 		std::vector<std::string> names;
 		for (auto cursor = io_->scan_directory(); auto name = cursor->next();) {
 			if (name->starts_with(bundle_detail::prefix)) { names.push_back(name->substr(bundle_detail::prefix.size())); }
@@ -131,8 +134,11 @@ public:
 			}
 			if (f.crc && crc32c_of(*file, f.length) != *f.crc) { throw file_set_damage("strata::group: a sealed file fails its CRC32C: " + name); }
 		}
+		bool first = true;
 		for (const auto& name : names) {
-			if (!named.count(name)) { io_->remove(path(name)); }
+			if (named.count(name)) { continue; }
+			if (std::exchange(first, false) && before_first_removal) { before_first_removal(); }
+			io_->remove(path(name));
 		}
 		io_->sync_directory();
 		live_ = named;
