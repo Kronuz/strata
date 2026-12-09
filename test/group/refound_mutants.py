@@ -72,14 +72,20 @@ MUTANTS = {
     # Removals rows 5-9 (F3): the damage marker's reason synced, not ordered ahead of its rename: a
     # cut keeps the marker without its reason.
     "damage-reason-unordered": ("quarantine-cut 64", [(REPAIR,
-        "\t\tkronuz::journal::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",
-        "\t\tf->sync();\n")]),
+        "\t\t\tkronuz::journal::File* const written[] = {f.get()};\n\t\t\tdir.order_files_and_directory(written);\n",
+        "\t\t\tf->sync();\n")]),
     # Removals rows 5-6 (F3): the damage marker's rename not ordered ahead of the quarantine's
     # set-aside renames: a cut keeps them and loses the marker (refused: the index is older than
     # the journal).
     "damage-rename-unordered": ("quarantine-cut 32", [(REPAIR,
-        "\tdir.replace(d::marker_tmp, d::marker);\n\tdir.order_files_and_directory({});\n",
-        "\tdir.replace(d::marker_tmp, d::marker);\n")]),
+        "\t\tdir.replace(d::marker_tmp, d::marker);\n\t}\n\tdir.order_files_and_directory({});\n",
+        "\t\tdir.replace(d::marker_tmp, d::marker);\n\t}\n")]),
+    # Removals rows 5-6 on the restart (review v5 C1): a replica found already marked returns with
+    # no ordering point, so a killed open's unordered rename falls in the reopen's quarantine's
+    # epoch: a cut keeps the set-aside renames and loses the marker (refused).
+    "damage-marked-unordered": ("quarantine-kill-cut", [(REPAIR,
+        "\tif (!marked_damaged(dir)) {\n",
+        "\tif (marked_damaged(dir)) { return; }\n\t{\n")]),
     # Removals rows 16-18 (F4): strata's reclaim removes what an edit dropped with the edit only
     # synced, not ordered ahead: a cut keeps the removal and loses the edit (damaged). Also kills
     # `release-cut 64` (the superseded release's reclaim, which the damage check sees: F5).
@@ -120,6 +126,16 @@ MUTANTS = {
     "marker-unsynced": ("crash plain", [(MARKER,
         "\tdir.sync_directory();\n\tdir.flush_device();\n",
         "\tdir.sync_directory();\n")]),
+    # Removals row 24 (review v5 C5): refound_finish leaves the old group with a killed re-found's
+    # marker in the index drive's cache: a cut loses the marker after the old group's delete.
+    "finish-unflushed": ("refound-kill-cut", [(REFOUND,
+        "\tif (!m) { co_return; }\n\tdirectory.sync_directory();\n\tdirectory.flush_device();\n",
+        "\tif (!m) { co_return; }\n")]),
+    # D197 row 7 (review N2): a close's release of its held pins commits strata past its head with
+    # no journal flush first (journal older).
+    "held-unflushed": ("held-cut", [(GROUP,
+        "commit_at(ix_->applied().index, [&] { ix_->release(g); });",
+        "commit_at(0, [&] { ix_->release(g); });")]),
     # C1: the marker's bytes synced, not ordered ahead of its rename: a plain power cut keeps a torn `rf`.
     "marker-unordered": ("marker-cut", [(MARKER,
         "\t\tjn::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",

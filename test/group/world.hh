@@ -138,6 +138,7 @@ struct node {
 	fl::filesystem& journal_disk() { return one_disk ? dir_disk : host_disk; }
 	std::unique_ptr<fl::io> index_io() { return std::make_unique<fl::io>(dir_disk, one_disk ? "index" : ""); }
 	strata::byte_budget storage{std::uint64_t(1) << 30};
+	std::optional<std::uint64_t> replacement_pool;  // the admission's, when not the world's
 	std::map<std::uint64_t, blob::app::seen_entry> log;
 	blob::app app;
 
@@ -286,6 +287,7 @@ struct world {
 			return;
 		}
 		auto c = config(x.id, x.joiner ? 0 : voters, x.storage, x.joiner ? std::optional<cs::Membership>{} : founding);
+		if (x.replacement_pool) { c.options.admission.replacement_pool.logical_bytes = *x.replacement_pool; }
 		if (x.witness) {
 			p.w = std::make_unique<sg::witness>(*p.lp, sg::witness::config{c.id, std::move(c.options), c.identity, std::nullopt});
 			p.opening = start(p.loop_ref(), p.w->open());

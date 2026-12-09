@@ -168,6 +168,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 4)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()
+  # The restart twins: a kill inside the damaged open's marking, and a killed re-found's
+  # refound_finish, then a cut; and row 7, a close's release that moves strata's head (each case's
+  # own seeds; group-close.md, "Every removal and rename").
+  foreach(case quarantine-kill-cut refound-kill-cut held-cut)
+    add_test(NAME group_refound_${case} COMMAND group_refound_test ${case})
+    set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
+  endforeach()
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)

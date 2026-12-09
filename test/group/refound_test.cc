@@ -10,9 +10,11 @@
 #include "consensus/transport/hello.h"
 
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1234,6 +1236,210 @@ void quarantine_cut(std::uint64_t seed, bool one_disk, int end) {
 		"the reopened replica is still damaged, with the marker's reason: " + std::to_string(x.p->g->damage_reason().size()) + " bytes, '" + x.p->g->damage_reason() + "'");
 }
 
+// Rows 5-6 on the restart (review v5 C1): the first damaged `open_index` of a stopped node (every
+// manifest log's header flipped) killed `n` index mutations in (~0: uncut), only the index's
+// directory touched; the reopen's `mark_damaged` finds the marker. Returns the open's mutations.
+std::uint64_t damaged_open(node& x, std::uint64_t n) {
+	const auto before = x.dir_disk.mutations();
+	if (n != ~std::uint64_t(0)) { x.dir_disk.power_off_after(n); }
+	{
+		auto io = x.index_io();
+		strata::byte_budget storage{std::uint64_t(1) << 30};
+		group_type::index_type::options o;
+		o.keyed = true;
+		o.storage = &storage;
+		try {
+			auto ix = group_type::open_index(*io, o, group_uuid);
+			(void)ix;
+		} catch (...) {}
+	}
+	const auto made = x.dir_disk.mutations() - before;
+	x.dir_disk.power_on();  // the process dies as at kill(): every byte stays
+	return made;
+}
+// The stopped node's index directory holds the damage marker and no set-aside name: a kill between
+// the marker's rename and the quarantine's first rename.
+bool marker_alone(node& x) {
+	auto io = x.index_io();
+	bool marker = false, aside = false;
+	for (auto c = io->scan_directory(); auto n = c->next();) {
+		if (*n == sg::repair_detail::marker) { marker = true; }
+		if (n->rfind(std::string(sg::repair_detail::quarantine_prefix), 0) == 0) { aside = true; }
+	}
+	return marker && !aside;
+}
+bool damaged_stopped(world& w, node& x, std::mt19937_64& gen) {
+	plain(x);
+	if (!prepared(w, gen, 4)) { return false; }
+	flush_both(x);
+	w.shut(x, false);
+	flush_both(x);
+	if (!damage(x, kind::manifest, std::string())) { return false; }
+	flush_both(x);  // the damage durable: only the opens' own writes are in the caches
+	return true;
+}
+std::uint64_t damaged_open_mutations(std::uint64_t seed, bool one_disk) {
+	context = "quarantine kill cut, the damaged open, " + disks(one_disk) + ", uncut, seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	if (!damaged_stopped(w, x, gen)) { return 0; }
+	return damaged_open(x, ~std::uint64_t(0));
+}
+// The damaged open killed `n` index mutations in, the reopen, a power cut at `end`: the replica
+// reopens damaged, never refused. Returns whether the kill left the marker alone.
+std::uint64_t marker_alone_runs = 0;
+bool quarantine_kill_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
+	context = "quarantine kill cut, " + disks(one_disk) + ", the damaged open killed at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	if (!damaged_stopped(w, x, gen)) { return false; }
+	damaged_open(x, n);
+	const bool alone = marker_alone(x);
+	if (alone) { ++marker_alone_runs; }
+	w.boot(x);
+	if (!check(opened(w, x, true) && x.p->g->damaged(), "the damaged replica opens damaged after the kill: " + error_of(x.p->opening))) { return alone; }
+	cut_at(w, x, end);
+	++cases;
+	check(opened(w, x, true) && x.p->g->damaged(), "the damaged replica reopens damaged after the power cut, never refused: " + error_of(x.p->opening));
+	return alone;
+}
+
+// Row 24 on the restart (review v5 C5): a lone voter's re-found killed `k` index mutations in (~0:
+// uncut). With its marker renamed and the re-found unfinished, the restart (refound_finish, then
+// the target's open) cut `j` journal mutations in (~0: uncut); `end` 0 the index's drive losing its
+// cache and the journal's keeping it, 1 both by the coin. Then a restart that opens the old group
+// or the target, never refused. False once `k` or `j` is past the run's mutations.
+struct kill_span {
+	std::uint64_t index = 0, journal = 0;  // the re-found's index mutations (k uncut), the restart's journal ones (j uncut)
+	bool reached = false;                 // the kill left the marker with the re-found unfinished
+};
+constexpr std::uint64_t uncut = ~std::uint64_t(0);
+std::uint64_t refound_kill_runs = 0;
+bool refound_kill_cut(std::uint64_t seed, bool full, bool one_disk, bool equal_ids, std::uint64_t k, std::uint64_t j, int end, kill_span* span) {
+	std::optional<std::uint64_t> arm;  // the restart's cut, armed once its host is up
+	std::uint64_t armed_at = 0;
+	context = std::string("refound kill cut, ") + (full ? "full, " : "plain, ") + disks(one_disk) + (equal_ids ? ", equal ids" : ", distinct ids") + ", re-found killed at index mutation " +
+		(k == uncut ? std::string("none") : std::to_string(k)) + ", restart cut at journal mutation " + (j == uncut ? std::string("none") : std::to_string(j)) +
+		(end == 0 ? ", the index's drive loses its cache, the journal's keeps it" : ", both by the coin") + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	if (!full) { plain(x); }
+	if (!prepared(w, gen, 4)) { return false; }
+	flush_both(x);
+	const auto target = fresh(equal_ids ? gid : 9);
+	const auto old_incarnation = x.p->host->entry(gid)->incarnation;
+	carry_on_boot(w, target, old_incarnation);
+	auto inner = w.opens;
+	w.opens = [&arm, &armed_at, inner](node& y) {
+		armed_at = y.journal_disk().mutations();
+		if (arm) {
+			y.journal_disk().power_off_after(*arm);
+			arm.reset();
+		}
+		return inner(y);
+	};
+	booted_marker.reset();
+	// Process 1: the re-found, killed k index mutations in.
+	const auto index_at = x.dir_disk.mutations();
+	if (k != uncut) { x.dir_disk.power_off_after(k); }
+	auto s = start(x.p->loop_ref(), sg::refound(*x.p->g, target));
+	x.run();
+	for (int i = 0; i < 400000 && !s->done && !x.dir_disk.powered_off(); ++i) { w.step(); }
+	if (k == uncut) {
+		span->index = x.dir_disk.mutations() - index_at;
+		return check(s->done && !s->error, "the uncut re-found completes: " + error_of(s));
+	}
+	const bool finished = s->done && !s->error;
+	if (!x.dir_disk.powered_off() && !finished) { return false; }  // past the run's mutations
+	w.shut(x, false);
+	x.host_disk.power_on();
+	x.dir_disk.power_on();
+	span->reached = !finished && sg::read_marker(*x.index_io()).has_value();
+	if (!span->reached) { return true; }  // `crash`'s kill rows reach the rest
+	if (j == uncut) {
+		++refound_kill_runs;
+	} else {
+		arm = j;
+	}
+	// Process 2: the restart, refound_finish then the target's open, cut j journal mutations in.
+	w.boot(x);
+	for (int i = 0; i < 400000 && x.p->opening && !x.p->opening->done && !x.journal_disk().powered_off(); ++i) { w.step(); }
+	if (j == uncut) {
+		span->journal = x.journal_disk().mutations() - armed_at;
+		return check(x.open() && x.p->g->identity() == target.identity, "the uncut restart serves the target: " + error_of(x.p->opening));
+	}
+	const bool restarted = x.open();
+	if (end == 0) {
+		w.shut(x, true, cache_kept, cache_lost);
+	} else {
+		w.shut(x, true);
+	}
+	// Process 3: a restart after the power cut.
+	booted_marker.reset();
+	w.boot(x);
+	++cases;
+	if (!opened(w, x)) { restart_refused(x, target); }
+	return !restarted;  // once the restart served the target before the cut, later cuts are past it
+}
+
+// Row 7 (D197, review N2): a voter holds the installed bundle's pin while uploads apply past its
+// checkpoint; its close's checkpoint cannot fit the voter's replacement pool, so the close
+// publishes nothing and `release_pins_held` releases the pin with strata applied past its head.
+// That commit moves the head, the journal's device flushed first. A power cut, each end: the
+// voter opens and replays.
+std::uint64_t held_moved = 0;
+void held_cut(std::uint64_t seed, bool one_disk, int end) {
+	context = "held cut, " + disks(one_disk) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	plain(x);
+	if (!prepared(w, gen, 6) || !checkpointed(w, x, "the voter's")) { return; }
+	// A pool that holds the log's bound and this bundle with some room, not a bundle with more uploads.
+	strata::byte_budget storage{std::uint64_t(1) << 30};
+	const auto bound = cs::checkpoint_detail::maximum_size(config(1, 1, storage).options.limits);
+	x.replacement_pool = bound + sg::encode(x.p->g->recovered()).size() + 256;
+	w.shut(x, false);
+	w.boot(x);
+	if (!check(opened(w, x), "the voter reopens with its pool: " + error_of(x.p->opening))) { return; }
+	auto& j = w.add_joiner(2);
+	plain(j);
+	if (!change(w, 1, [&](cs::Membership& m) {
+		m.members.push_back({j.id, j.id, cs::MemberRole::Learner});
+		m.next_incarnation = j.id + 1;
+	}, 1)) { return; }
+	if (!check(w.settle(), "the learner joins") || !check(j.p->g->installs() >= 1, "the learner installs")) { return; }
+	auto& g = *x.p->g;
+	if (!check(!g.strata().manifest().pins.empty(), "the voter holds the installed bundle's pin")) { return; }
+	flush_both(x);
+	const auto floor = g.applied();
+	const auto head = g.strata().manifest().applied_index;
+	for (int i = 0; i < 24; ++i) {
+		if (!written(w, x, g, "U|" + std::to_string(700 + i) + "|0|held")) { return; }
+	}
+	if (!check(!g.fenced() && !g.damaged() && g.applied() > head, "the uploads apply past strata's head, the voter sound")) { return; }
+	const auto flushes = [&] { return x.journal_disk().operations(fl::op::flush_device); };
+	const auto before_close = flushes();
+	auto c = start(x.p->loop_ref(), g.close());
+	x.run();
+	for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
+	if (!check(c->done && c->error, "the close's checkpoint does not fit the pool: " + error_of(c))) { return; }
+	const auto& m = g.strata().manifest();
+	if (!check(m.pins.empty(), "the close releases the pin: " + std::to_string(m.pins.size()) + " left")) { return; }
+	if (m.applied_index > head) {
+		++held_moved;
+		check(flushes() > before_close, "the close's release that moves strata's head flushes the journal's device");
+	}
+	if (seed == 1) { std::printf("refound: %s: head %llu after the release, %llu before; %s\n", context.c_str(), ull(m.applied_index), ull(head), error_of(c).c_str()); }
+	const auto before = cut_past(w, x, end, floor);
+	++cases;
+	if (!check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening))) { return; }
+	replayed(w, x, floor, before);
+}
+
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
 // founded there, deletes nothing of it.
 void chained(std::uint64_t seed) {
@@ -1615,6 +1821,87 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	// `quarantine-kill-cut [N] [M]` (review v5 C1): seeds 1 to N (default 4) each kill of the damaged
+	// open and each cut end, then seeds N+1 to M (default 400) the coin's end at the kills that left
+	// the marker alone, one disk and two.
+	if (only == "quarantine-kill-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 4, m = argc > 3 ? std::stoull(argv[3]) : 400;
+		failures_shown = failures_fatal = 1000000;
+		std::map<bool, std::set<std::uint64_t>> alone;  // per disk layout: the kills that left the marker alone
+		for (std::uint64_t seed = 1; seed <= m; ++seed) {
+			for (const bool one_disk : {false, true}) {
+				if (seed > n) {
+					for (const auto k : alone[one_disk]) { quarantine_kill_cut(seed, one_disk, k, 2); }
+					continue;
+				}
+				const auto total = damaged_open_mutations(seed, one_disk);
+				if (seed == 1) { std::printf("refound: quarantine kill cut, %s: the damaged open makes %llu index mutations\n", disks(one_disk).c_str(), ull(total)); }
+				for (std::uint64_t k = 0; k <= total; ++k) {
+					for (int end = 0; end < 4; ++end) {
+						if (quarantine_kill_cut(seed, one_disk, k, end)) { alone[one_disk].insert(k); }
+					}
+				}
+			}
+		}
+		std::printf("refound: quarantine kill cut: %llu runs left the marker alone\n", ull(marker_alone_runs));
+		check(marker_alone_runs > 0, "a kill leaves the marker alone");
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	// `refound-kill-cut [N]` (review v5 C5): seeds 1 to N (default 1), plain and full, one disk and
+	// two, distinct and equal ids; each kill of the re-found that leaves its marker unfinished, each
+	// journal mutation of the restart, both ends.
+	if (only == "refound-kill-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 1;
+		failures_shown = failures_fatal = 1000000;
+		for (std::uint64_t seed = 1; seed <= n; ++seed) {
+			for (const bool full : {false, true}) {
+				for (const bool one_disk : {false, true}) {
+					for (const bool equal_ids : {false, true}) {
+						kill_span whole;
+						if (!refound_kill_cut(seed, full, one_disk, equal_ids, uncut, uncut, 0, &whole)) { continue; }
+						std::uint64_t kills = 0, runs = 0;
+						for (std::uint64_t k = 0; k <= whole.index + 1; ++k) {
+							kill_span at;
+							if (!refound_kill_cut(seed, full, one_disk, equal_ids, k, uncut, 0, &at)) { break; }
+							if (!at.reached) { continue; }
+							++kills;
+							for (int end = 0; end < 2; ++end) {
+								for (std::uint64_t j = 0; j <= at.journal + 1; ++j) {
+									kill_span cut;
+									++runs;
+									if (!refound_kill_cut(seed, full, one_disk, equal_ids, k, j, end, &cut)) { break; }
+								}
+							}
+						}
+						if (seed == 1) {
+							std::printf("refound: refound kill cut, %s, %s, %s ids: the re-found makes %llu index mutations; %llu kills left the marker unfinished; %llu restart cuts\n",
+								full ? "full" : "plain", disks(one_disk).c_str(), equal_ids ? "equal" : "distinct", ull(whole.index), ull(kills), ull(runs));
+						}
+					}
+				}
+			}
+		}
+		std::printf("refound: refound kill cut: %llu kills reached the restart with the marker unfinished\n", ull(refound_kill_runs));
+		check(refound_kill_runs > 0, "a kill leaves the marker with the re-found unfinished");
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	// `held-cut [N]` (row 7, review N2): seeds 1 to N (default 8), one disk and two, each cut end; at
+	// least one close's release moves strata's head, or the case proves nothing.
+	if (only == "held-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 8;
+		failures_shown = failures_fatal = 1000000;
+		for (std::uint64_t seed = 1; seed <= n; ++seed) {
+			for (const bool one_disk : {false, true}) {
+				for (int end = 0; end < 3; ++end) { held_cut(seed, one_disk, end); }
+			}
+		}
+		std::printf("refound: held cut: %llu closes' releases moved strata's head\n", ull(held_moved));
+		check(held_moved > 0, "a close's release moves strata's head");
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;
 	}
