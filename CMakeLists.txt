@@ -162,6 +162,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 8)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
   endforeach()
+  # Every removal and rename after the record it relies on, cut on one and two plain disks
+  # (docs/mechanisms/group-close.md, "Every removal and rename"); the reopen is sound and replays.
+  foreach(case retire-cut quarantine-cut mid-cut kill-cut)
+    add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 4)
+    set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
+  endforeach()
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)

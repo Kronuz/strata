@@ -484,9 +484,39 @@ void carry_on_boot(world& w, const sg::refound_target& target, std::uint64_t old
 	};
 }
 
-bool opened(world& w, node& x) {
+// The group opens after a stop. A reopen that comes up damaged is a failure here unless the case
+// expects damage: a cut leaves a consistent prefix, never damaged bytes (review F5).
+bool opened(world& w, node& x, bool damage_expected = false) {
 	for (int i = 0; i < 400000 && !x.p->opening->done; ++i) { w.step(); }
-	return x.open();
+	if (!x.open()) { return false; }
+	auto& g = *x.p->g;
+	if (!damage_expected && g.damaged()) {  // false: the caller's check names the case
+		return check(false, "the reopened replica is not damaged: " + g.damage_reason() + " (restored bundle at " + std::to_string(g.recovered().position) + ", strata's head " +
+			std::to_string(g.durable_head().index) + ")");
+	}
+	return true;
+}
+
+// A plain cut may lose the entries past what both devices flushed (`floor`, the applied position
+// then), and the reopen reuse their indexes: between the stop and the boot, the node's record of
+// what it applied keeps the entries through `floor`, and the rest comes back as `before`.
+using applied_log = std::map<std::uint64_t, blob::app::seen_entry>;
+applied_log forget_past(node& x, cs::Index floor) {
+	auto before = x.log;
+	x.log.erase(x.log.upper_bound(floor), x.log.end());
+	return before;
+}
+
+// The value check after a cut (review F5), right after the reopen: the entries through the restored
+// bundle, which the reopen does not apply again, are `before`'s; the replica, settled, holds what
+// both devices flushed and records equal to a replay of what it applied.
+void replayed(world& w, node& x, cs::Index floor, const applied_log& before) {
+	if (!x.open() || x.p->g->damaged()) { return; }
+	auto& g = *x.p->g;
+	for (auto it = before.upper_bound(floor); it != before.end() && it->first <= g.recovered().position; ++it) { x.log.insert_or_assign(it->first, it->second); }
+	if (!check(w.settle(false), "the reopened group settles")) { return; }
+	check(g.applied() >= floor, "what both devices flushed survives: applied " + std::to_string(g.applied()) + ", flushed at " + std::to_string(floor));
+	check(of(g, x.app) == replay(x.log, g.applied()), "the reopened records equal a replay of the log through " + std::to_string(g.applied()));
 }
 
 // The re-found and the target's open, uncut: the node serves the target.
@@ -827,6 +857,7 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool
 	if (!prepared(w, gen, 4)) { return; }
 	fl::io(x.host_disk).flush_device();
 	fl::io(x.dir_disk).flush_device();
+	auto floor = x.p->g->applied();
 	if (wrote && !written(w, x, *x.p->g, "P|w|before the close")) { return; }
 	const auto flushes = [](fl::filesystem& d) { return d.operations(fl::op::flush_device); };
 	if (checkpointed) {
@@ -856,12 +887,15 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool
 	if (settled) {
 		fl::io(x.host_disk).flush_device();
 		fl::io(x.dir_disk).flush_device();
+		floor = x.p->g->applied();
 	}
 	w.shut(x, true);
+	const auto before = forget_past(x, floor);
 	w.boot(x);
 	const auto status = x.p->host->status(gid);
 	check(status == j::GroupStatus::closed || status == j::GroupStatus::stored, "the power cut leaves the group closed or stored, not lost: status " + std::to_string(static_cast<int>(status)));
 	check(opened(w, x), "the group opens after the power cut: " + error_of(x.p->opening));
+	replayed(w, x, floor, before);
 	++cases;
 }
 
@@ -869,16 +903,29 @@ void close_cut(std::uint64_t seed, bool one_disk, bool settled, bool wrote, bool
 // keeps it (the end that refuses "the journal is older than the index"), or the reverse.
 constexpr fl::crash_policy cache_lost{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
 constexpr fl::crash_policy cache_kept{fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::current, fl::sector_pick::fresh};
-const char* const cut_ends[] = {"journal drive loses its cache", "index drive loses its cache", "both by the coin"};
-void cut_at(world& w, node& x, int end) {
+// End 3: the index's drive (the one drive, on one disk) keeps every ordering point's epoch and every
+// name and none of its unflushed bytes, a state faultfs allows (each fixed pick is one).
+constexpr fl::crash_policy names_kept{fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::durable, fl::sector_pick::old};
+const char* const cut_ends[] = {"journal drive loses its cache", "index drive loses its cache", "both by the coin", "index drive keeps its names, loses its unflushed bytes"};
+// The power cut at `end`; `between` runs after the stop, before the boot.
+void cut_at(world& w, node& x, int end, const std::function<void()>& between = {}) {
 	if (end == 0) {
 		w.shut(x, true, cache_lost, cache_kept);
 	} else if (end == 1) {
 		w.shut(x, true, cache_kept, cache_lost);
+	} else if (end == 3) {
+		w.shut(x, true, cache_kept, names_kept);
 	} else {
 		w.shut(x, true);
 	}
+	if (between) { between(); }
 	w.boot(x);
+}
+// The cut at `end` for a case that checks values after it: the node's record forgets past `floor`.
+applied_log cut_past(world& w, node& x, int end, cs::Index floor) {
+	applied_log before;
+	cut_at(w, x, end, [&] { before = forget_past(x, floor); });
+	return before;
 }
 void plain(node& x) {
 	x.host_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
@@ -903,6 +950,7 @@ void running_cut(std::uint64_t seed, int k, int end) {
 	plain(x);
 	if (!prepared(w, gen, 4)) { return; }
 	flush_both(x);
+	const auto floor = x.p->g->applied();
 	if (!written(w, x, *x.p->g, "P|w|one")) { return; }
 	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
 	x.run();
@@ -913,9 +961,9 @@ void running_cut(std::uint64_t seed, int k, int end) {
 	if (!check(c->done && !c->error, "the checkpoint completes: " + error_of(c))) { return; }
 	if (!check(p->done && !p->error, "the racing write completes: " + error_of(p))) { return; }
 	if (!written(w, x, *x.p->g, "P|w|after")) { return; }
-	cut_at(w, x, end);
+	const auto before = cut_past(w, x, end, floor);
 	++cases;
-	if (opened(w, x)) { return; }
+	if (opened(w, x)) { return replayed(w, x, floor, before); }
 	if (end == 2 && error_of(x.p->opening).find("the turn log lost this group") != std::string::npos) {
 		++turn_log_lost;
 		return;
@@ -957,6 +1005,7 @@ void release_cut(std::uint64_t seed, const std::string& how, int end) {
 	auto& g = *x.p->g;
 	if (!check(!g.strata().manifest().pins.empty(), "the voter holds the installed bundle's pin")) { return; }
 	flush_both(x);
+	const auto floor = g.applied();
 	const auto pins = g.strata().manifest().pins.size();
 	const auto flushes = [&] { return x.host_disk.operations(fl::op::flush_device); };
 	cs::Index checkpoint_at = 0;
@@ -1028,9 +1077,149 @@ void release_cut(std::uint64_t seed, const std::string& how, int end) {
 	if (seed == 1) {
 		std::printf("refound: %s: head %llu after the checkpoint at %llu, journal flushes %llu\n", context.c_str(), ull(m.applied_index), ull(checkpoint_at), ull(release_flushes));
 	}
-	cut_at(w, x, end);
+	const auto before = cut_past(w, x, end, floor);
 	check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening));
+	replayed(w, x, floor, before);
 	++cases;
+}
+
+// --- removals and renames (group-close.md, "Every removal and rename") ------------------------
+
+bool checkpointed(world& w, node& x, const char* which) {
+	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
+	x.run();
+	for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
+	return check(c->done && !c->error, std::string(which) + " checkpoint completes: " + error_of(c));
+}
+std::string disks(bool one_disk) { return one_disk ? "one disk" : "two disks"; }
+
+// Rows 1-2 (F1): an upload's staging file `up-900`, named by the first checkpoint, retired by the
+// upload's final; the second checkpoint's publication keeps it (no journal flush covers a bundle
+// past its retire yet), the third's unlinks it (its commit's flush covered the second). A power
+// cut after the second (`after` 2) or the third (3), each end: the reopen is sound and replays.
+void retire_cut(std::uint64_t seed, bool one_disk, int after, int end) {
+	context = "retire cut, " + disks(one_disk) + ", after checkpoint " + std::to_string(after) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	plain(x);
+	if (!prepared(w, gen, 4)) { return; }
+	if (!written(w, x, *x.p->g, "U|900|0|the staged bytes of upload nine hundred") || !checkpointed(w, x, "the first")) { return; }
+	if (!check(x.p->g->recovered().files.count("up-900") == 1, "the first checkpoint names up-900")) { return; }
+	flush_both(x);
+	const auto floor = x.p->g->applied();
+	if (!written(w, x, *x.p->g, "F|900|a") || !checkpointed(w, x, "the second")) { return; }
+	for (int i = 0; i < 2000; ++i) { w.step(); }
+	check(x.p->g->files().retired_count() == 1, "the second checkpoint's publication keeps up-900: retired " + std::to_string(x.p->g->files().retired_count()));
+	if (after == 3) {
+		if (!written(w, x, *x.p->g, "P|w|for the third") || !checkpointed(w, x, "the third")) { return; }
+		for (int i = 0; i < 2000; ++i) { w.step(); }
+		check(x.p->g->files().retired_count() == 0, "the third checkpoint's publication unlinks up-900");
+	}
+	const auto before = cut_past(w, x, end, floor);
+	++cases;
+	if (!check(opened(w, x), "the group opens after the cut: " + error_of(x.p->opening))) { return; }
+	replayed(w, x, floor, before);
+}
+
+// The history of `kill-cut` and `mid-cut`: a key alone in its segment and `up-900`, checkpointed
+// and flushed; the upload's final retires `up-900` and the second checkpoint commits it; the key
+// deleted. The checkpoint under test then drops the key's segment (strata's commit and its reclaim,
+// rows 15-16) and unlinks `up-900` (row 1). Returns the applied position both devices flushed.
+std::optional<cs::Index> retiring(world& w, node& x, std::mt19937_64& gen) {
+	plain(x);
+	if (!prepared(w, gen, 4)) { return std::nullopt; }
+	if (!written(w, x, *x.p->g, "P|cut-key|the first version") || !written(w, x, *x.p->g, "U|900|0|the staged bytes of upload nine hundred")) { return std::nullopt; }
+	if (!checkpointed(w, x, "the first")) { return std::nullopt; }
+	flush_both(x);
+	const auto floor = x.p->g->applied();
+	if (!written(w, x, *x.p->g, "F|900|a") || !checkpointed(w, x, "the second")) { return std::nullopt; }
+	if (!written(w, x, *x.p->g, "D|cut-key")) { return std::nullopt; }
+	return floor;
+}
+// The checkpoint under test, the index's drive cut `n` mutations in (~0: uncut). Its mutations.
+std::uint64_t retiring_checkpoint(world& w, node& x, std::uint64_t n) {
+	const auto before = x.dir_disk.mutations();
+	if (n != ~std::uint64_t(0)) { x.dir_disk.power_off_after(n); }
+	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
+	x.run();
+	for (int i = 0; i < 100000 && !c->done; ++i) { w.step(); }
+	for (int i = 0; i < 2000; ++i) { w.step(); }
+	if (n == ~std::uint64_t(0)) {
+		check(c->done && !c->error, "the checkpoint under test completes: " + error_of(c));
+		check(x.p->g->files().retired_count() == 0 && !x.p->g->files().live("up-900"), "the checkpoint under test unlinks up-900");
+	}
+	return x.dir_disk.mutations() - before;
+}
+
+// Rows 1 and 15-16 (F1, F4): a power cut at each index mutation `n` of the retiring checkpoint and
+// after its end, each end. The reopen is sound and replays.
+void mid_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
+	context = "mid cut, " + disks(one_disk) + ", at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	const auto floor = retiring(w, x, gen);
+	if (!floor) { return; }
+	retiring_checkpoint(w, x, n);
+	const auto before = cut_past(w, x, end, *floor);
+	++cases;
+	if (!check(opened(w, x), "the group opens after the cut: " + error_of(x.p->opening))) { return; }
+	replayed(w, x, *floor, before);
+}
+
+// Rows 3-4 and 19 (F2, F4): a kill at each index mutation `n` of the retiring checkpoint, a reopen
+// whose recovery acts on what the caches hold (the set's removals, strata's retention), then a
+// power cut at each end. Both reopens are sound and the last replays.
+void kill_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
+	context = "kill cut, " + disks(one_disk) + ", kill at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	const auto floor = retiring(w, x, gen);
+	if (!floor) { return; }
+	retiring_checkpoint(w, x, n);
+	w.shut(x, false);
+	x.dir_disk.power_on();
+	w.boot(x);
+	if (!check(opened(w, x), "the group opens after the kill: " + error_of(x.p->opening))) { return; }
+	for (int i = 0; i < 2000; ++i) { w.step(); }  // the reopen's retention and releases
+	const auto before = cut_past(w, x, end, *floor);
+	++cases;
+	if (!check(opened(w, x), "the group opens after the cut: " + error_of(x.p->opening))) { return; }
+	replayed(w, x, *floor, before);
+}
+// The retiring checkpoint's index mutations, uncut.
+std::uint64_t retiring_mutations(std::uint64_t seed, bool one_disk) {
+	context = "retiring checkpoint, " + disks(one_disk) + ", uncut, seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	if (!retiring(w, x, gen)) { return 0; }
+	return retiring_checkpoint(w, x, ~std::uint64_t(0));
+}
+
+// Rows 5-6 (F3): a damaged index at open (every manifest log's header flipped): `open_index` marks
+// the replica damaged and sets strata's names aside. A power cut, each end, then a reopen: it opens,
+// still damaged, never refused.
+void quarantine_cut(std::uint64_t seed, bool one_disk, int end) {
+	context = "quarantine cut, " + disks(one_disk) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
+	std::mt19937_64 gen(seed);
+	auto& x = *w.nodes.at(1);
+	plain(x);
+	if (!prepared(w, gen, 4)) { return; }
+	flush_both(x);
+	w.shut(x, false);
+	flush_both(x);
+	if (!damage(x, kind::manifest, std::string())) { return; }
+	flush_both(x);  // the damage durable: only the open's own writes are in the caches
+	w.boot(x);
+	if (!check(opened(w, x, true) && x.p->g->damaged(), "the damaged replica opens damaged: " + error_of(x.p->opening))) { return; }
+	cut_at(w, x, end);
+	++cases;
+	if (!check(opened(w, x, true), "the damaged replica reopens after a power cut: " + error_of(x.p->opening))) { return; }
+	check(x.p->g->damaged() && !x.p->g->damage_reason().empty(), "the reopened replica is still damaged, with its reason: '" + x.p->g->damage_reason() + "'");
 }
 
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
@@ -1378,6 +1567,37 @@ int main(int argc, char** argv) {
 						}
 						close_cut(seed, one_disk, settled, false, false, deferred);
 						close_cut(seed, one_disk, settled, true, false, deferred);
+					}
+				}
+			}
+		}
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
+	// The removals' cut cases (group-close.md, "Every removal and rename"), seeds 1 to N, one disk
+	// and two, each end: `retire-cut [N]` (default 8) after the second and the third checkpoint;
+	// `mid-cut [N]` and `kill-cut [N]` (default 4) at each index mutation of the retiring
+	// checkpoint and after its end; `quarantine-cut [N]` (default 8).
+	if (only == "retire-cut" || only == "mid-cut" || only == "kill-cut" || only == "quarantine-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : only == "retire-cut" || only == "quarantine-cut" ? 8 : 4;
+		failures_shown = failures_fatal = 1000000;
+		for (std::uint64_t seed = 1; seed <= n; ++seed) {
+			for (const bool one_disk : {false, true}) {
+				const std::uint64_t total = only == "mid-cut" || only == "kill-cut" ? retiring_mutations(seed, one_disk) : 0;
+				if (seed == 1 && total) { std::printf("refound: %s, %s: the retiring checkpoint makes %llu index mutations\n", only.c_str(), disks(one_disk).c_str(), ull(total)); }
+				for (int end = 0; end < 4; ++end) {
+					if (only == "retire-cut") {
+						for (const int after : {2, 3}) { retire_cut(seed, one_disk, after, end); }
+					} else if (only == "quarantine-cut") {
+						quarantine_cut(seed, one_disk, end);
+					} else {
+						for (std::uint64_t k = 0; k <= total; ++k) {
+							if (only == "mid-cut") {
+								mid_cut(seed, one_disk, k, end);
+							} else {
+								kill_cut(seed, one_disk, k, end);
+							}
+						}
 					}
 				}
 			}
