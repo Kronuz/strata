@@ -275,6 +275,7 @@ bool basic_index<Layout>::roll_over(std::vector<kronuz::journal::File*> files, f
 		ledger_.rename(tmp, name);
 		sync_dir();
 	});
+	reclaim_ordered_ = false;  // a new head: reclaim orders it ahead of its removals
 	// Durable: the new log is the head's.
 	appender_.reset();
 	log_ = std::move(log);
@@ -317,6 +318,7 @@ void basic_index<Layout>::append_edit(std::vector<kronuz::journal::File*>& files
 	}
 	durable([&] { appender_->sync(); });
 	inherited_owed_ = false;  // ordered ahead of the edit, durable with it
+	reclaim_ordered_ = false;  // a new head: reclaim orders it ahead of its removals
 	try {
 		log_end_ = appender_->end();
 		ledger_.track(index_detail::manifest_name(log_g_), log_end_);

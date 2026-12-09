@@ -128,7 +128,24 @@ std::uint64_t basic_index<Layout>::reclaim_posted(std::uint64_t bytes) {
 }
 
 template <class Layout>
+bool basic_index<Layout>::order_reclaim() {
+	if (reclaim_ordered_) { return true; }
+	if (inherited_owed_) {
+		sync_inherited();
+		return true;
+	}
+	try {
+		io_->order_files_and_directory({});
+	} catch (const std::system_error&) {
+		return false;  // the commits stand; the files stay queued for a later round
+	}
+	reclaim_ordered_ = true;
+	return true;
+}
+
+template <class Layout>
 std::uint64_t basic_index<Layout>::reclaim_files(std::uint64_t bytes) {
+	if (!reclaim_.empty() && bytes && !order_reclaim()) { return 0; }
 	if (del_group_) { return reclaim_posted(bytes); }
 	std::uint64_t freed = 0;
 	while (!reclaim_.empty() && freed < bytes) {
@@ -185,19 +202,28 @@ void basic_index<Layout>::remove_file(const std::string& name) {
 
 template <class Layout>
 void basic_index<Layout>::sync_dir() {
-	if (inherited_owed_) { return sync_inherited(); }
+	if (inherited_owed_) { return sync_inherited(true); }
 	io_->sync_directory();
 	ledger_.synced();
 }
 
 template <class Layout>
-void basic_index<Layout>::sync_inherited() {
+void basic_index<Layout>::sync_inherited(bool durably) {
+	if (!durably && reclaim_ordered_) { return; }
 	durable([&] {
 		std::unique_ptr<kronuz::journal::File> opened;  // a demotion closed the log
 		kronuz::journal::File* f = log_.get();
 		if (!f) { f = (opened = io_->open_existing(index_detail::manifest_name(log_g_))).get(); }
-		io_->sync_files_and_directory({&f, 1});
+		if (durably) {
+			io_->sync_files_and_directory({&f, 1});
+		} else {
+			io_->order_files_and_directory({&f, 1});
+		}
 	});
+	if (!durably) {
+		reclaim_ordered_ = true;
+		return;
+	}
 	ledger_.synced();
 	inherited_owed_ = false;
 }

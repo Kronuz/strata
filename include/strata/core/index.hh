@@ -2552,8 +2552,13 @@ private:
 	// removal is synced), and posts the delete.
 	std::uint64_t reclaim_posted(std::uint64_t bytes);
 
-	// reclaim()'s file half: the queue, about `bytes` of it.
+	// reclaim()'s file half: the queue, about `bytes` of it, behind order_reclaim().
 	std::uint64_t reclaim_files(std::uint64_t bytes);
+	// The head that dropped the queue's files ordered ahead of their first truncation or removal,
+	// once per head (an edit, a rollover, the open's): in plain mode the edit's sync orders nothing,
+	// and a cut that kept a removal and lost the edit would reopen damaged (group-close.md, the
+	// removals' rows 16-19). The open's head goes through sync_inherited. False: the round waits.
+	bool order_reclaim();
 
 	// --- storage accounting (T5) -------------------------------------------------------------
 
@@ -2578,9 +2583,10 @@ private:
 	// While the open's head is owed its sync, every directory sync is that sync, so no
 	// writeback error is taken outside it (sync-at-first-commit D4).
 	void sync_dir();
-	// The open's head made durable: the log and the directory under one device flush. A failure
-	// fences: after a failed fsync a retry proves nothing.
-	void sync_inherited();
+	// The open's head, the log and the directory under one call: ordered ahead of what follows
+	// (retention's gate, D4: a file it dropped goes only after it), or with `durably` made durable
+	// and owed no more (sync_dir). A failure fences: after a failed fsync a retry proves nothing.
+	void sync_inherited(bool durably = false);
 	// A file an earlier process's generation may name: a log, or a segment on disk at open.
 	bool inherited(const std::string& name) const;
 	// A bound on a segment's fixed bytes, apart from its documents and terms: the header,
@@ -2975,6 +2981,7 @@ private:
 	std::map<std::uint64_t, std::vector<std::string>> kept_files_;  // a kept generation's files, its log included
 	bool retain_owed_ = false;  // an open's: retention waits for the first commit, reclaim() or a drain (D6.6)
 	bool inherited_owed_ = false;  // the open's head awaits its sync (sync-at-first-commit D1)
+	bool reclaim_ordered_ = false;  // the head is ordered ahead of reclaim's removals (order_reclaim)
 	std::uint64_t inherited_below_ = 0;  // segments below this id were on disk at open
 	std::deque<std::string> reclaim_;  // obsolete data files, oldest first
 	std::set<std::string> queued_;
