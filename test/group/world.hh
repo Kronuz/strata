@@ -196,6 +196,7 @@ struct world {
 	std::vector<acknowledged> acks;
 	std::uint64_t stalls = 0, crashes = 0;
 	bool hand_off;  // the hosts know their peers' applied positions: a stalled leader hands off
+	bool one_disk;  // every node's journal and index in two directories of its dir_disk
 	std::optional<cs::Membership> founding;  // with witnesses: the founders' roles
 	// A test's own open at boot and after a close (a re-found's target): true when it opened one.
 	std::function<bool(node&)> opens;
@@ -203,7 +204,8 @@ struct world {
 	std::function<bool(const envelope&, node&)> admits;
 
 	// `witnesses`: founders that are witnesses (rf = 2 + witness, D9), the rest data voters.
-	world(unsigned n, std::uint64_t s, bool handing_off = false, const std::set<cs::NodeId>& witnesses = {}, bool one_disk = false) : voters(n), seed(s), rng(s), hand_off(handing_off) {
+	world(unsigned n, std::uint64_t s, bool handing_off = false, const std::set<cs::NodeId>& witnesses = {}, bool on_one_disk = false)
+		: voters(n), seed(s), rng(s), hand_off(handing_off), one_disk(on_one_disk) {
 		if (!witnesses.empty()) {
 			cs::Membership m;
 			for (cs::NodeId id = 1; id <= n; ++id) { m.members.push_back({id, id, witnesses.count(id) ? cs::MemberRole::Witness : cs::MemberRole::Voter}); }
@@ -215,11 +217,7 @@ struct world {
 			x->id = id;
 			x->witness = witnesses.count(id) > 0;
 			x->app.seen = &x->log;
-			if (one_disk) {
-				x->one_disk = true;
-				x->dir_disk.make_directory("journal");
-				x->dir_disk.make_directory("index");
-			}
+			lay_out(*x);
 			nodes.emplace(id, std::move(x));
 		}
 		for (auto& [id, x] : nodes) { boot(*x); }
@@ -230,6 +228,13 @@ struct world {
 		}
 	}
 	std::uint64_t pick(std::uint64_t n) { return n ? rng() % n : 0; }
+	// A node's disks in the world's layout.
+	void lay_out(node& x) {
+		if (!one_disk) { return; }
+		x.one_disk = true;
+		x.dir_disk.make_directory("journal");
+		x.dir_disk.make_directory("index");
+	}
 	// A joiner on a node of its own, its incarnation its id, booted with no voters.
 	node& add_joiner(cs::NodeId id, bool as_witness = false) {
 		auto x = std::make_unique<node>();
@@ -237,6 +242,7 @@ struct world {
 		x->joiner = true;
 		x->witness = as_witness;
 		x->app.seen = &x->log;
+		lay_out(*x);
 		auto& out = *x;
 		nodes.emplace(id, std::move(x));
 		boot(out);
@@ -669,23 +675,17 @@ inline void write_and_compact(world& w, std::mt19937_64& gen, int writes) {
 enum class kind { segment, manifest, file };
 inline const char* name_of(kind k) { return k == kind::segment ? "segment" : k == kind::manifest ? "manifest" : "file"; }
 
+// The helpers below read and write the index's directory (on one disk, `index/`).
 inline std::vector<std::string> names_in(node& x) {
 	std::vector<std::string> out;
-	fl::io io(x.dir_disk);
-	for (auto c = io.scan_directory(); auto n = c->next();) { out.push_back(*n); }
+	for (auto c = x.index_io()->scan_directory(); auto n = c->next();) { out.push_back(*n); }
 	return out;
 }
-inline bool marked(node& x) {
-	fl::io io(x.dir_disk);
-	return sg::marked_damaged(io);
-}
-inline std::uint64_t size_of(node& x, const std::string& name) {
-	fl::io io(x.dir_disk);
-	return io.open_existing(name)->size();
-}
+inline bool marked(node& x) { return sg::marked_damaged(*x.index_io()); }
+inline std::uint64_t size_of(node& x, const std::string& name) { return x.index_io()->open_existing(name)->size(); }
 inline void flip(node& x, const std::string& name, std::uint64_t at) {
-	fl::io io(x.dir_disk);
-	auto f = io.open_existing(name);
+	const auto io = x.index_io();
+	auto f = io->open_existing(name);
 	char c = 0;
 	f->read_at(at, std::span<char>(&c, 1));
 	c = char(c ^ 0x5a);

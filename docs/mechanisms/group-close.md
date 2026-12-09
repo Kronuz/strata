@@ -212,10 +212,11 @@ activation-unordered` on `release-cut`). An ordering point is a barrier, not a d
 (`F_BARRIERFSYNC` on macOS plain), and runs once per activation.
 
 `refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
-(each drive losing its cache in turn, and the coin): a superseded pin's release (the voter's chore
-held while a write commits, so the write applies before the release), the stale pin's release after
-a kill and replay, and a learner's install. A head-moving release flushes the journal's device
-(checked by value). `running-cut` cuts a running group after a checkpoint raced by a write.
+(each drive losing its cache in turn, and the coin), on one disk and two: a superseded pin's release
+(the voter's chore held while a write commits, so the write applies before the release), the stale
+pin's release after a kill and replay, and a learner's install. A head-moving release flushes the
+journal's device (checked by value). `running-cut` cuts a running group after a checkpoint raced
+by a write, on one disk and two.
 
 ## Every removal and rename, and the record it relies on
 

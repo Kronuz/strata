@@ -908,6 +908,7 @@ constexpr fl::crash_policy cache_kept{fl::epoch_pick::all, fl::name_pick::all, f
 // name and none of its unflushed bytes, a state faultfs allows (each fixed pick is one).
 constexpr fl::crash_policy names_kept{fl::epoch_pick::all, fl::name_pick::all, fl::size_pick::durable, fl::sector_pick::old};
 const char* const cut_ends[] = {"journal drive loses its cache", "index drive loses its cache", "both by the coin", "index drive keeps its names, loses its unflushed bytes"};
+std::string disks(bool one_disk) { return one_disk ? "one disk" : "two disks"; }
 // The power cut at `end`; `between` runs after the stop, before the boot.
 void cut_at(world& w, node& x, int end, const std::function<void()>& between = {}) {
 	if (end == 0) {
@@ -939,13 +940,13 @@ void flush_both(node& x) {
 
 // D196 on a running group (review F2's probe): a write, an ordinary checkpoint with a second write
 // placed `k` steps after it starts, a write past the checkpoint, then a power cut with no close,
-// plain, two disks, each end. The group opens. The turn log's own loss of a running group at the
+// plain, one disk and two, each end. The group opens. The turn log's own loss of a running group at the
 // coin's end ("the turn log lost this group", journal-side) is quest journal-running-cut's: it is
 // counted apart, not failed, until that quest lands.
 std::uint64_t turn_log_lost = 0;
-void running_cut(std::uint64_t seed, int k, int end) {
-	context = std::string("running cut, k ") + std::to_string(k) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
-	world w(1, seed, false, {}, false);
+void running_cut(std::uint64_t seed, bool one_disk, int k, int end) {
+	context = "running cut, " + disks(one_disk) + ", k " + std::to_string(k) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
 	plain(x);
@@ -973,7 +974,7 @@ void running_cut(std::uint64_t seed, int k, int end) {
 }
 
 // A7 (D197): a lone voter and a learner (node 2) that installed the voter's pinned bundle, plain,
-// two disks; then the commit under test moves strata's head past the journal's last device flush,
+// one disk and two; then the commit under test moves strata's head past the journal's last device flush,
 // and a power cut (each end) follows. `how`:
 // - superseded: a checkpoint supersedes the pin while a write it does not cover is committed with
 //   the voter's chore held, so the write applies first and the pin's release commits strata at it;
@@ -983,9 +984,9 @@ void running_cut(std::uint64_t seed, int k, int end) {
 //   answer `validated` found flushed (install-unflushed).
 // The node opens; the release's journal flush is checked by value.
 std::uint64_t release_moved = 0;
-void release_cut(std::uint64_t seed, const std::string& how, int end) {
-	context = "release cut, " + how + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
-	world w(1, seed, false, {}, false);
+void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int end) {
+	context = "release cut, " + disks(one_disk) + ", " + how + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
 	plain(x);
@@ -1008,7 +1009,7 @@ void release_cut(std::uint64_t seed, const std::string& how, int end) {
 	flush_both(x);
 	const auto floor = g.applied();
 	const auto pins = g.strata().manifest().pins.size();
-	const auto flushes = [&] { return x.host_disk.operations(fl::op::flush_device); };
+	const auto flushes = [&] { return x.journal_disk().operations(fl::op::flush_device); };
 	cs::Index checkpoint_at = 0;
 	std::uint64_t release_flushes = 0;
 	if (how == "superseded") {
@@ -1092,7 +1093,6 @@ bool checkpointed(world& w, node& x, const char* which) {
 	for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
 	return check(c->done && !c->error, std::string(which) + " checkpoint completes: " + error_of(c));
 }
-std::string disks(bool one_disk) { return one_disk ? "one disk" : "two disks"; }
 
 // Rows 1-2 (F1): an upload's staging file `up-900`, named by the first checkpoint, retired by the
 // upload's final; the second checkpoint's publication keeps it (no journal flush covers a bundle
@@ -1613,19 +1613,22 @@ int main(int argc, char** argv) {
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;
 	}
-	// `running-cut [N]`: seeds 1 to N (default 8), each k and cut end. `release-cut [N]`: seeds 1
-	// to N (default 8), each release (superseded, stale) and the install, each cut end; at least
-	// one release moves strata's head, or the case proves nothing.
+	// `running-cut [N]`: seeds 1 to N (default 8), one disk and two, each k and cut end.
+	// `release-cut [N]`: seeds 1 to N (default 8), one disk and two, each release (superseded,
+	// stale) and the install, each cut end; at least one release moves strata's head, or the case
+	// proves nothing.
 	if (only == "running-cut" || only == "release-cut") {
 		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : 8;
 		failures_shown = failures_fatal = 1000000;
 		for (std::uint64_t seed = 1; seed <= n; ++seed) {
-			for (int end = 0; end < 3; ++end) {
-				if (only == "running-cut") {
-					for (const int k : {0, 1, 2, 3, 5, 8, 13, 21, 34}) { running_cut(seed, k, end); }
-					continue;
+			for (const bool one_disk : {false, true}) {
+				for (int end = 0; end < 3; ++end) {
+					if (only == "running-cut") {
+						for (const int k : {0, 1, 2, 3, 5, 8, 13, 21, 34}) { running_cut(seed, one_disk, k, end); }
+						continue;
+					}
+					for (const auto* how : {"superseded", "stale", "install"}) { release_cut(seed, one_disk, how, end); }
 				}
-				for (const auto* how : {"superseded", "stale", "install"}) { release_cut(seed, how, end); }
 			}
 		}
 		if (only == "running-cut") {

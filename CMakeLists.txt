@@ -157,7 +157,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
   endforeach()
   # D196 and D197: a running group's power cut, and a pin release or an install that moves strata's
-  # head, on two plain disks: the journal's device is flushed before every commit that moves it.
+  # head, on one and two plain disks: the journal's device is flushed before every commit that moves it.
   foreach(case running-cut release-cut)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 8)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
