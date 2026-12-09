@@ -114,6 +114,7 @@ void basic_index<Layout>::start_merges() {
 		runs_group_ = exec_->open();  // scan runs' builds, beside the merges (D9, D12)
 		del_group_ = exec_->open();  // reclaim's deletes, apart from the merges
 		del_chan_ = std::make_shared<delete_chan>();
+		build_group_ = exec_->open_for(work_kind::flush);  // segment builds (parallel-ingest D4)
 	}
 }
 
@@ -406,6 +407,7 @@ void basic_index<Layout>::carry_pending(const merge_job& job) {
 
 template <class Layout>
 void basic_index<Layout>::end_merges() noexcept {
+	end_builds();
 	runs_group_.reset();
 	group_.reset();
 	end_deletes();

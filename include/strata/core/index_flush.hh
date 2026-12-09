@@ -16,8 +16,8 @@ void basic_index<Layout>::refresh() {
 }
 
 template <class Layout>
-auto basic_index<Layout>::streamed_segment(std::unique_ptr<kronuz::journal::File> file, files::segment_ref ref, flush_charge* held) -> std::unique_ptr<open_segment> {
-	auto seg = std::make_unique<open_segment>(ref, load_);
+auto basic_index<Layout>::streamed_segment(std::unique_ptr<kronuz::journal::File> file, files::segment_ref ref, const std::shared_ptr<load_context>& load, flush_charge* held) -> std::unique_ptr<open_segment> {
+	auto seg = std::make_unique<open_segment>(ref, load);
 	std::shared_ptr<const kronuz::journal::Mapping> m = map_output(*file);
 	if (m && m->bytes().size() == ref.size) {
 		seg->ref.footer_crc = format::decode_footer(m->bytes()).toc_crc;
@@ -101,6 +101,11 @@ void basic_index<Layout>::freeze() {
 		j->ids.push_back(cur_.next_segment++);  // never reused while a file of its name may exist
 		j->identities.push_back(new_identity());
 	}
+	j->bytes = buffered_bytes_of(b) + map_bytes_of(b);
+	if constexpr (requires(inverter& x) { x.drain_for_flush(); }) {
+		if (b.inv) { b.inv->buf.drain_for_flush(); }  // the build reads only what the freeze drained
+	}
+	frozen_bytes_ += j->bytes;
 	b.job = std::move(j);
 	frozen_.push_back(std::move(wb_));
 }
@@ -138,8 +143,7 @@ void basic_index<Layout>::flush() {
 	if (!m_.generation && buffer_size()) { commit_empty(); }  // the first manifest before any data file
 	freeze();
 	while (!frozen_.empty()) {
-		const buffer& b = *frozen_.front();
-		if (b.job->state.load(std::memory_order_acquire) != build_job::built) { build(b); }
+		await_build(*frozen_.front());
 		install_built();
 	}
 	if (permit_) { permit_.settle(); }
@@ -148,31 +152,193 @@ void basic_index<Layout>::flush() {
 }
 
 template <class Layout>
-void basic_index<Layout>::build(const buffer& b) {
-	build_job& j = *b.job;
-	j.state.store(build_job::running, std::memory_order_relaxed);
+void basic_index<Layout>::run_build(const buffer& b, build_job& j, const build_env& env) noexcept {
 	try {
-		if (inverting()) {
-			flush_active(b, j);
+		if (env.inverting) {
+			flush_active(b, j, env);
 		} else {
-			flush_documents(b, j);
+			flush_documents(b, j, env);
 		}
+		j.state.store(build_job::built, std::memory_order_release);
 	} catch (...) {
+		j.error = std::current_exception();
 		j.out.clear();
 		j.files.clear();
 		j.charges.clear();
 		j.state.store(build_job::failed, std::memory_order_release);
-		throw;
 	}
-	j.state.store(build_job::built, std::memory_order_release);
+	j.state.notify_all();
+}
+
+template <class Layout>
+void basic_index<Layout>::await_build(const buffer& b) {
+	build_job& j = *b.job;
+	for (;;) {
+		auto s = j.state.load(std::memory_order_acquire);
+		if (s == build_job::built) { return; }
+		if (s == build_job::failed) {
+			// The retry, with the freeze's ids: the partial files' removal is durable first.
+			sync_dir();
+			j.error = nullptr;
+			j.state.store(build_job::queued, std::memory_order_relaxed);
+			s = build_job::queued;
+		}
+		if (s == build_job::queued && j.claim()) {
+			run_build(b, j, build_env_now());
+			if (j.state.load(std::memory_order_acquire) == build_job::failed) { build_failed(b); }
+			return;
+		}
+		if (s == build_job::running) { j.state.wait(build_job::running, std::memory_order_acquire); }
+	}
+}
+
+template <class Layout>
+void basic_index<Layout>::build_failed(const buffer& b) {
+	const build_job& j = *b.job;
+	sync_dir();  // the partial files' space returns once their removal is durable
+	try {
+		std::rethrow_exception(j.error);
+	} catch (const space_error&) {
+		throw;
+	} catch (const std::system_error& e) {
+		if (e.code().value() != ENOSPC) { throw; }
+		throw space_error(e.code(), e.what());
+	}
+}
+
+template <class Layout>
+void basic_index<Layout>::start_build() {
+	const std::shared_ptr<buffer>& b = frozen_.back();
+	if (!build_group_) { return; }  // the flush point runs it
+	build_group_->post([b, j = b->job, env = build_env_now(), sig = built_](const task::cancel_token&) {
+		if (j->claim()) { run_build(*b, *j, env); }
+		sig->finished.fetch_add(1, std::memory_order_acq_rel);
+		const std::lock_guard l(sig->mu);
+		if (sig->notify) { sig->notify(); }
+	});
+}
+
+template <class Layout>
+bool basic_index<Layout>::install_ready() {
+	while (!frozen_.empty()) {
+		const auto s = frozen_.front()->job->state.load(std::memory_order_acquire);
+		if (s == build_job::failed) { return true; }
+		if (s != build_job::built) { return false; }
+		install_built();
+	}
+	return false;
+}
+
+template <class Layout>
+bool basic_index<Layout>::over_stall() const {
+	if (frozen_.empty()) { return false; }
+	const std::uint64_t limit = buffer_limit(), held = frozen_bytes_ + active_bytes() + active_map_bytes();
+	if (opts_.budget && opts_.budget->pressure()) { return held >= limit; }
+	return held >= 2 * limit;
+}
+
+template <class Layout>
+auto basic_index<Layout>::rotate() -> rotation {
+	if (!build_group_) {
+		refresh();  // no executor: the flush runs here, as it always has
+		return rotation::ready;
+	}
+	return settle_builds(false);
+}
+
+template <class Layout>
+auto basic_index<Layout>::drain_builds() -> rotation {
+	if (!build_group_ || frozen_.empty()) { return rotation::ready; }
+	return settle_builds(true);
+}
+
+template <class Layout>
+auto basic_index<Layout>::settle_builds(bool all) -> rotation {
+	const writer_scope leased{*this};
+	live();
+	guarded([&] {
+		await_log();
+		if (!m_.generation && buffer_size()) { commit_empty(); }
+	});
+	const auto failed = [&] {
+		// ENOSPC stalls the group as a no_space verdict does, its removal durable; resume() retries
+		// it with the freeze's ids ("A failed build"). Any other error fences.
+		build_job& j = *frozen_.front()->job;
+		try {
+			std::rethrow_exception(j.error);
+		} catch (const std::system_error& e) {
+			if (e.code().value() != ENOSPC) { fence(std::string("strata: a segment build failed: ") + e.what()); }
+		} catch (...) {
+			fence("strata: a segment build failed");
+		}
+		guarded([&] { sync_dir(); });
+		j.reported = true;
+		return rotation::stall;
+	};
+	if (!frozen_.empty()) {
+		// The retry after resume(): on the writer, as a synchronous caller runs a queued build.
+		const buffer& b = *frozen_.front();
+		if (b.job->state.load(std::memory_order_acquire) == build_job::failed && b.job->reported) {
+			b.job->error = nullptr;
+			b.job->reported = false;
+			b.job->state.store(build_job::running, std::memory_order_relaxed);
+			run_build(b, *b.job, build_env_now());
+		}
+	}
+	if (install_ready()) { return failed(); }
+	if (!all && (std::exchange(freeze_owed_, false) || holds_rejected())) {
+		const std::size_t before = frozen_.size();
+		freeze();
+		if (frozen_.size() != before) { start_build(); }
+	}
+	// Rule 4 (or every build, for a checkpoint): the writer runs queued builds itself, oldest
+	// first, and waits only for ones a worker runs.
+	while (all ? !frozen_.empty() : over_stall()) {
+		const auto queued = std::find_if(frozen_.begin(), frozen_.end(), [](const auto& f) { return f->job->claim(); });
+		if (queued != frozen_.end()) {
+			run_build(**queued, *(*queued)->job, build_env_now());
+		} else if (frozen_.front()->job->state.load(std::memory_order_acquire) == build_job::running) {
+			return rotation::wait;
+		}
+		if (install_ready()) { return failed(); }
+	}
+	charge();
+	return rotation::ready;
+}
+
+template <class Layout>
+void basic_index<Layout>::end_builds() noexcept {
+	drop_builds();
+	build_group_.reset();
+}
+
+template <class Layout>
+void basic_index<Layout>::drop_builds() noexcept {
+	for (const auto& b : frozen_) {
+		build_job& j = *b->job;
+		if (!j.claim()) {
+			while (j.state.load(std::memory_order_acquire) == build_job::running) { j.state.wait(build_job::running, std::memory_order_acquire); }
+		}
+		// A built buffer's files go: no edit names them.
+		if (j.state.load(std::memory_order_acquire) == build_job::built) {
+			j.out.clear();
+			for (const auto& f : j.files) {
+				try { io_->remove(f.first); } catch (...) {}
+			}
+			j.files.clear();
+		}
+	}
 }
 
 template <class Layout>
 void basic_index<Layout>::install_built() {
-	require_buffers_unpinned();
+	// Nothing may change a buffer a flush borrows from; later frozen buffers' builds may hold theirs.
 	const std::shared_ptr<buffer> fb = frozen_.front();
+	fb->lane.require_unpinned();
+	if (wb_) { wb_->lane.require_unpinned(); }
 	build_job& j = *fb->job;
 	assert(j.state.load(std::memory_order_acquire) == build_job::built);
+	frozen_bytes_ -= j.bytes;
 	for (const auto& [name, size] : j.files) { ledger_.track(name, size); }
 	for (std::size_t k = 0; k < j.out.size(); ++k) {
 		// In id order, which the manifest requires: a merge scheduled after the freeze holds a larger id.
@@ -254,10 +420,10 @@ auto basic_index<Layout>::landing(const buffer& b, wbuf::ref_t r) const -> std::
 }
 
 template <class Layout>
-void basic_index<Layout>::flush_active(const buffer& b, build_job& j) {
+void basic_index<Layout>::flush_active(const buffer& b, build_job& j, const build_env& env) {
 	if (j.ids.empty()) { return; }  // no newest record: the freeze took no id
 	auto& a = *b.inv;
-	flush_charge run(opts_.budget);  // the flush's sort, scratch, and output, until published
+	flush_charge run(env.budget);  // the flush's sort, scratch, and output, until published
 	std::vector<ordinal_t> order;
 	order.reserve(j.newest.size());
 	for (const wbuf::ref_t r : j.newest) { order.push_back(b.lane.at(r).ordinal()); }
@@ -271,19 +437,18 @@ void basic_index<Layout>::flush_active(const buffer& b, build_job& j) {
 	const std::uint64_t id = j.ids.front();
 	const std::array<std::uint8_t, 16>& header = j.identities.front();
 	// The segment goes to its file as it is written. ENOSPC removes the partial file and
-	// keeps the buffer, as write_unsynced does.
+	// keeps the buffer; the writer makes the removal durable, as write_unsynced does.
 	const std::string name = index_detail::segment_name(id);
-	auto file = io_->create_exclusive(name);
+	auto file = env.io->create_exclusive(name);
 	index_detail::file_sink sink(*file);
 	try {
-		index_detail::io_spill positions(*io_, index_detail::spill_name(id), &run);
-		a.buf.flush(header, order, builder_settings{&run, nullptr, configured_structures(), segment_policy<Layout>::stored_block, segment_policy<Layout>::stored_codec}, sink, positions);
+		index_detail::io_spill positions(*env.io, index_detail::spill_name(id), &run);
+		a.buf.flush(header, order, builder_settings{&run, nullptr, env.structures, segment_policy<Layout>::stored_block, segment_policy<Layout>::stored_codec}, sink, positions);
 		sink.finish();
 	} catch (const std::system_error& e) {
 		if (e.code().value() != ENOSPC) { throw; }
 		file.reset();
-		io_->remove(name);
-		sync_dir();
+		env.io->remove(name);
 		throw space_error(e.code(), e.what());
 	}
 	files::segment_ref ref;
@@ -292,22 +457,22 @@ void basic_index<Layout>::flush_active(const buffer& b, build_job& j) {
 	ref.size = sink.size();
 	ref.doc_count = as_is ? a.buf.doc_count() : order.size();
 	j.files.emplace_back(name, sink.size());
-	j.out.push_back(streamed_segment(std::move(file), ref));
+	j.out.push_back(streamed_segment(std::move(file), ref, env.load));
 	j.charges.push_back(std::move(run));
 	j.order = std::move(order);
 }
 
 template <class Layout>
-void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
+void basic_index<Layout>::flush_documents(const buffer& b, build_job& j, const build_env& env) {
 	if (j.ids.empty()) { return; }  // no newest record: the freeze took no id
 	// The owner's lease from before `docs` points into the buffer to the end of the flush.
 	const auto owner = b.lane.pin();
-	flush_charge sorting(opts_.budget);
+	flush_charge sorting(env.budget);
 	std::vector<const record*> docs;
 	docs.reserve(j.newest.size());
 	for (const wbuf::ref_t r : j.newest) { docs.push_back(&b.lane.at(r)); }
 	sorting.grow(docs.capacity() * sizeof(docs[0]));
-	if (configured_structures() & format::bit::index_sort) {
+	if (env.structures & format::bit::index_sort) {
 		std::sort(docs.begin(), docs.end(), [](const record* a, const record* c) {
 			const std::string_view x = a->key(), y = c->key();
 			if (x.empty() != y.empty()) { return y.empty(); }
@@ -330,14 +495,14 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
 	auto stream = [&](std::size_t k) {
 		try {
 			const std::size_t begin = docs.size() * k / runs, end = docs.size() * (k + 1) / runs;
-			flush_charge charge(opts_.budget);  // on the run's own thread
+			flush_charge charge(env.budget);  // on the run's own thread
 			{
 				// The writer's views into the buffer (stored records, keys) live as long as it does,
 				// and the lease, declared before it, outlives it: the buffer cannot change under them.
 				auto lease = b.lane.pin();
 				basic_segment_writer<Layout> w;
-				if (opts_.budget) { w.memory = &charge; }
-				w.structures = configured_structures();
+				if (env.budget) { w.memory = &charge; }
+				w.structures = env.structures;
 				w.borrow_stored(lease);
 				w.reserve(end - begin, 0);  // the stored bytes stay in the buffer
 				for (std::size_t i = begin; i < end; ++i) {
@@ -351,7 +516,7 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
 					w.add({x->docid, x->version, x->key()}, x->whole_document(), true);
 				}
 				index_detail::file_sink sink(*files[k]);
-				index_detail::io_spill positions(*io_, index_detail::spill_name(ids[k]), &charge);
+				index_detail::io_spill positions(*env.io, index_detail::spill_name(ids[k]), &charge);
 				w.flush(identities[k], sink, positions);
 				sink.finish();
 				sizes[k] = sink.size();
@@ -367,7 +532,7 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
 	try {
 		for (std::size_t k = 0; k < runs; ++k) {
 			names[k] = index_detail::segment_name(ids[k]);
-			files[k] = io_->create_exclusive(names[k]);
+			files[k] = env.io->create_exclusive(names[k]);
 		}
 		std::vector<std::thread> threads;
 		for (std::size_t k = 1; k < runs; ++k) { threads.emplace_back(stream, k); }
@@ -378,13 +543,11 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
 		failure = std::current_exception();
 	}
 	if (failure) {
-		bool removed = false;
 		for (std::size_t k = 0; k < runs; ++k) {
 			if (!files[k]) { continue; }
 			files[k].reset();
-			try { remove_file(names[k]); removed = true; } catch (...) {}  // best effort: the failure is the news
+			try { env.io->remove(names[k]); } catch (...) {}  // best effort: the failure is the news; the writer syncs
 		}
-		if (removed) { try { sync_dir(); } catch (...) {} }
 		try {
 			std::rethrow_exception(failure);
 		} catch (const std::system_error& e) {
@@ -399,10 +562,33 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j) {
 		ref.size = sizes[k];
 		ref.doc_count = docs.size() * (k + 1) / runs - docs.size() * k / runs;
 		j.files.emplace_back(names[k], sizes[k]);
-		j.out.push_back(streamed_segment(std::move(files[k]), ref, &charges[k]));
+		j.out.push_back(streamed_segment(std::move(files[k]), ref, env.load, &charges[k]));
 	}
 	j.charges = std::move(charges);
 	j.docs = std::move(docs);
 }
+
+}  // namespace strata
+
+namespace strata {
+
+// strata::group's members of the index (parallel-ingest "Host API"): not for hosts.
+template <class Layout>
+struct group_access {
+	using index = basic_index<Layout>;
+	using rotation = typename index::rotation;
+	// A flush_owed answer's flush point; and, before a checkpoint's capture, every frozen buffer's
+	// build run or awaited and installed.
+	static rotation rotate(index& ix) { return ix.rotate(); }
+	static rotation drain_builds(index& ix) { return ix.drain_builds(); }
+	// Read before rotate() or drain_builds(): a wait parks until it moves.
+	static std::uint64_t builds_finished(const index& ix) noexcept { return ix.built_->finished.load(std::memory_order_acquire); }
+	// Called on a builder's thread after each build ends; set before the first apply, cleared
+	// before the notifier's target goes.
+	static void on_built(index& ix, std::function<void()> f) {
+		const std::lock_guard l(ix.built_->mu);
+		ix.built_->notify = std::move(f);
+	}
+};
 
 }  // namespace strata

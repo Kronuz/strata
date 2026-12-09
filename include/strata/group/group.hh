@@ -238,6 +238,7 @@ public:
 		  handoff_after_(c.options.timing.election_max * 1'000'000), opening_(std::make_unique<config>(std::move(c))), files_(directory), app_(&app), chore_(chore), ix_(&index) {
 		handoff_.self = this;
 		handoff_.fire = &handoff_fired;
+		group_access<layout>::on_built(*ix_, [this] { build_done(); });
 	}
 	group(const group&) = delete;
 	group& operator=(const group&) = delete;
@@ -246,6 +247,7 @@ public:
 	// loop's table and close() or a failed open() leaves it, both on the loop, so a host may
 	// destroy a group it never opened, closed or failed to open on any thread (the catalog does).
 	~group() override {
+		group_access<layout>::on_built(*ix_, {});  // no build's notifier reaches the group from here on
 		if (!attached_) { return; }
 		if (handoff_.armed()) { loop_->scheduler().cancel(handoff_); }
 		loop_->detach(id_);
@@ -640,7 +642,9 @@ public:
 private:
 	// --- the chore ------------------------------------------------------------------------
 
-	enum class step : std::uint8_t { done, more, stall };
+	// build_wait: the item waits for a segment build a worker runs; it stays at the front, and the
+	// build's notifier resumes the chore (parallel-ingest "Waits").
+	enum class step : std::uint8_t { done, more, stall, build_wait };
 	// A chore item. A range is the queue's, freed once applied; a call is its awaiter's, and
 	// finish() or abort() resumes the awaiter after the queue let go of it.
 	struct work {
@@ -887,10 +891,24 @@ private:
 	void kick() {
 		{
 			std::lock_guard lock(mu_);
-			if (running_ || stalled_ || hold_.load() || installing_.load() || queue_.empty()) { return; }
+			if (running_ || stalled_ || build_parked_ || hold_.load() || installing_.load() || queue_.empty()) { return; }
 			running_ = true;
 		}
 		task::spawn(chore_, drain());
+	}
+	// A build ended, on its builder's thread: a parked item looks again.
+	void build_done() {
+		{
+			std::lock_guard lock(mu_);
+			build_parked_ = false;
+		}
+		kick();
+	}
+	// The builds' count before a rotate or a drain, so a build that ends after it unparks.
+	void note_builds() noexcept { build_seen_ = group_access<layout>::builds_finished(*ix_); }
+	static step rotation_step(typename group_access<layout>::rotation r) {
+		using rotation = typename group_access<layout>::rotation;
+		return r == rotation::ready ? step::more : r == rotation::wait ? step::build_wait : step::stall;
 	}
 	task::task<void> drain() {
 		for (;;) {
@@ -903,7 +921,7 @@ private:
 				std::lock_guard lock(mu_);
 				closed = closed_ && !fenced_.load();
 				if (fenced_.load() || closed_) { left = queue_.take(false); }
-				if (queue_.empty() || stalled_ || hold_.load() || installing_.load()) {
+				if (queue_.empty() || stalled_ || build_parked_ || hold_.load() || installing_.load()) {
 					running_ = false;
 					if (!tasks_) { idle = std::exchange(idle_, nullptr); }
 				} else {
@@ -941,6 +959,8 @@ private:
 			{
 				std::lock_guard lock(mu_);
 				if (r == step::stall) { stalled_ = true; }
+				// Parked unless a build ended since the item read the count (no lost wakeup).
+				if (r == step::build_wait && group_access<layout>::builds_finished(*ix_) == build_seen_) { build_parked_ = true; }
 				if (r == step::done) { queue_.pop_front(); }  // fence_local keeps the running item
 			}
 			if (r == step::stall && loop_->applied_past) { task::spawn(loop_->scheduler(), stall_on_loop(loop_, id_)); }
@@ -1003,8 +1023,9 @@ private:
 		throws_ = 0;
 		switch (v.result) {
 		case verdict::flush_owed:
-			ix_->refresh();
-			return step::more;
+			// Installs what is built, freezes and queues the build; waits only under the memory bound.
+			note_builds();
+			return rotation_step(group_access<layout>::rotate(*ix_));
 		case verdict::drain_owed:
 			ix_->reclaim_for_space();
 			return step::more;
@@ -1198,6 +1219,9 @@ private:
 	};
 	std::function<step()> checkpoint_work(bundle& b, made_checkpoint& out) {
 		return [this, &b, &out, capture = capture_work(b)] {
+			// The builds of everything frozen, before the capture: the commit then builds the rest here.
+			note_builds();
+			if (const auto r = rotation_step(group_access<layout>::drain_builds(*ix_)); r != step::more) { return r; }
 			if (const auto r = capture(); r != step::done) { return r; }
 			// Nothing applied past the last bundle: it is this checkpoint (consensus refuses a
 			// capture at or below its base).
@@ -2071,7 +2095,8 @@ private:
 	mutable std::mutex mu_;
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
-	bool running_ = false, stalled_ = false, closed_ = false;  // closed_: torn down, chore items refused
+	bool running_ = false, stalled_ = false, build_parked_ = false, closed_ = false;
+	std::uint64_t build_seen_ = 0;  // on the chore  // closed_: torn down, chore items refused
 	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;

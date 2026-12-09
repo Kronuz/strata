@@ -1,0 +1,343 @@
+// docs/design/parallel-ingest.md, phase 2: segment builds off the writer. Each case drives a
+// defer_io index as strata::group does (flush_owed -> rotate, a checkpoint drains the builds first)
+// with an executor that holds every posted build until the test runs it, in any order, and a
+// "worker" that claims a build and finishes it later. The same stream without an executor (the
+// inline flush) is the serial run: at every commit both directories are equal byte for byte.
+#include "kv_test.hh"
+#include "strata/core/executor.hh"
+
+#include <deque>
+#include <random>
+
+namespace strata {
+struct index_test_access {
+	template <class Ix>
+	static std::size_t frozen(const Ix& ix) { return ix.frozen_.size(); }
+	template <class Ix>
+	static std::uint64_t frozen_bytes(const Ix& ix) { return ix.frozen_bytes_; }
+	template <class Ix>
+	static std::uint64_t active_bytes(const Ix& ix) { return ix.active_bytes() + ix.active_map_bytes(); }
+	template <class Ix>
+	static std::uint64_t limit(const Ix& ix) { return ix.buffer_limit(); }
+	// A worker takes the build of frozen buffer i: claimed, not yet run.
+	template <class Ix>
+	static bool hold(Ix& ix, std::size_t i) { return ix.frozen_[i]->job->claim(); }
+	// The worker finishes it and signals, as the posted work does.
+	template <class Ix>
+	static void finish(Ix& ix, std::size_t i) {
+		const auto b = ix.frozen_[i];
+		Ix::run_build(*b, *b->job, ix.build_env_now());
+		ix.built_->finished.fetch_add(1);
+	}
+	template <class Ix>
+	static bool running(const Ix& ix, std::size_t i) { return ix.frozen_[i]->job->state.load() == Ix::build_job::running; }
+	template <class Ix>
+	static std::vector<std::uint64_t> ids(const Ix& ix, std::size_t i) { return ix.frozen_[i]->job->ids; }
+};
+}  // namespace strata
+
+using access = strata::index_test_access;
+using gaccess = strata::group_access<document_layout>;
+using rotation = gaccess::rotation;
+
+// Posted work waits here until the test runs it.
+struct held_executor final : executor {
+	struct held_group final : group {
+		held_executor* e;
+		explicit held_group(held_executor* x) : e(x) {}
+		void post(work w) override { e->queue.push_back(std::move(w)); }
+		void cancel() noexcept override {}
+		void wait() override { e->run_all(); }
+	};
+	std::deque<work> queue;
+	std::size_t flush_groups = 0;
+	std::unique_ptr<group> open() override { return std::make_unique<held_group>(this); }
+	std::unique_ptr<group> open_for(work_kind k) override {
+		if (k == work_kind::flush) { ++flush_groups; }
+		return open();
+	}
+	std::uint64_t now() override { return 0; }
+	bool sleep_until(std::uint64_t, const task::cancel_token&) override { return true; }
+	void run_one(std::size_t i) {
+		work w = std::move(queue[i]);
+		queue.erase(queue.begin() + std::ptrdiff_t(i));
+		task::cancel_source s;
+		w(s.token());
+	}
+	void run_all() {
+		while (!queue.empty()) { run_one(0); }
+	}
+};
+
+static std::uint64_t fnv(std::uint64_t h, std::string_view s) {
+	for (const char c : s) { h = (h ^ std::uint8_t(c)) * 1099511628211ull; }
+	return h;
+}
+static std::uint64_t files_hash(const fl::filesystem& fs) {
+	std::uint64_t h = 14695981039346656037ull;
+	for (const std::string& name : fs.list()) {
+		h = fnv(fnv(h, name), "\n");
+		try {
+			h = fnv(h, fs.view(name));
+		} catch (const std::exception&) {}
+	}
+	return h;
+}
+
+// One side of a run: the index, and for the parallel side its executor and held builds.
+struct side {
+	fl::filesystem fs;
+	fl::io io{fs};
+	held_executor ex;
+	kv_index ix;
+	bool parallel;
+	side(bool par, kv_index::options o) : ix([&] {
+		o.defer_io = true;
+		if (par) { o.background = &ex; }
+		return kv_index::create(io, o, uuid_of("pi"));
+	}()), parallel(par) {}
+	// A worker finishes the oldest build it took (claimed, not run): false when it holds none.
+	bool finish_one() {
+		for (std::size_t i = 0; i < access::frozen(ix); ++i) {
+			if (access::running(ix, i)) {
+				access::finish(ix, i);
+				return true;
+			}
+		}
+		return false;
+	}
+	// A worker takes the oldest queued build.
+	void hold_one() {
+		for (std::size_t i = 0; i < access::frozen(ix); ++i) {
+			if (access::hold(ix, i)) { return; }
+		}
+	}
+	// What a wait answer asks: a build a worker runs ends.
+	void on_wait() { CHECK(finish_one()); }
+	// The group's flush point.
+	void flush_point() {
+		for (int n = 0; n < 1000; ++n) {
+			const rotation r = gaccess::rotate(ix);
+			if (r == rotation::ready) { return; }
+			CHECK(r == rotation::wait);
+			on_wait();
+		}
+		CHECK(false);
+	}
+	verdict apply(const transaction& t) {
+		for (int n = 0; n < 1000; ++n) {
+			const verdict v = ix.apply(t, {});
+			if (v.result == verdict::flush_owed) {
+				flush_point();
+				continue;
+			}
+			if (v.result == verdict::drain_owed) {
+				(void)ix.reclaim_for_space();
+				continue;
+			}
+			return v;
+		}
+		CHECK(false);
+		return {};
+	}
+	// A checkpoint: the builds drained first, then the commit.
+	std::uint64_t commit() {
+		for (int n = 0; n < 1000; ++n) {
+			const rotation r = gaccess::drain_builds(ix);
+			if (r == rotation::ready) { break; }
+			CHECK(r == rotation::wait);
+			on_wait();
+		}
+		ix.commit();
+		ex.run_all();
+		return files_hash(fs);
+	}
+	// Between entries: a worker takes or finishes a build, or a queued one runs on the executor.
+	void chaos(std::mt19937_64& r) {
+		if (!parallel) { return; }
+		switch (r() % 4) {
+		case 0: hold_one(); break;
+		case 1: (void)finish_one(); break;
+		case 2:
+			if (!ex.queue.empty()) { ex.run_one(r() % ex.queue.size()); }
+			break;
+		default: break;
+		}
+	}
+};
+
+static transaction random_entry(std::mt19937_64& r, bool keyed) {
+	auto key = [&] { return keyed ? "Q" + std::to_string(r() % 20) : std::string(); };
+	auto body = [&] { return "doc " + std::to_string(r() % 1000) + std::string(r() % 120, 'x'); };
+	transaction t;
+	const std::string repeated = key();
+	for (std::size_t k = 1 + r() % 4; k-- > 0;) {
+		operation op;
+		switch (r() % 8) {
+		case 0: op.type = operation::add; op.doc.key = key(); op.doc.stored = body(); break;
+		case 1:
+		case 2:
+			if (keyed) {
+				op.type = operation::replace_key;
+				op.key = r() % 3 ? key() : repeated;
+				op.doc.key = op.key;
+			} else {
+				op.type = operation::replace_docid;
+				op.docid = 1 + r() % 50;
+			}
+			op.doc.stored = body();
+			break;
+		case 3:
+			if (keyed) {
+				op.type = operation::delete_key;
+				op.key = r() % 3 ? key() : repeated;
+			} else {
+				op.type = operation::delete_docid;
+				op.docid = 1 + r() % 50;
+			}
+			break;
+		case 4: op.type = operation::delete_docid; op.docid = 1 + r() % 50; break;
+		case 5: op.type = operation::set_meta; op.meta_key = "m" + std::to_string(r() % 4); op.meta_value = std::to_string(r() % 100); break;
+		default: op.type = operation::add; op.doc.stored = body(); break;
+		}
+		t.ops.push_back(std::move(op));
+	}
+	return t;
+}
+
+// A2 with builds off the writer, rule 1 (deletes naming frozen buffers), rule 2 (freeze points),
+// rule 3 (installs in freeze order): verdicts, reads and every commit's bytes equal the serial run's.
+static std::size_t froze_behind = 0;
+
+static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
+	std::mt19937_64 r(seed * 31 + runs + (keyed ? 7 : 0));
+	kv_index::options o;
+	o.keyed = keyed;
+	o.identity_seed = seed + 1;
+	o.buffer_share = 1024 + r() % 3072;
+	o.buffered_docs_cap = 5 + r() % 12;
+	o.flush_threads = runs;
+	o.flush_min_docs = 2;
+	side serial(false, o), par(true, o);
+	CHECK(par.ex.flush_groups == 1);
+	std::mt19937_64 rs(seed), rp(seed);  // the same entries on both sides
+	std::mt19937_64 chaos(seed ^ 0x5eed);
+	for (int i = 0; i < 300; ++i) {
+		const transaction t = random_entry(rs, keyed);
+		(void)random_entry(rp, keyed);
+		const verdict a = serial.apply(t), b = par.apply(t);
+		CHECK(a.result == b.result);
+		CHECK(a.docids == b.docids);
+		CHECK(a.versions == b.versions);
+		if (access::frozen(par.ix) > 1) { ++froze_behind; }  // a buffer behind an uninstalled one
+		par.chaos(chaos);
+		if (keyed) {
+			const std::string k = "Q" + std::to_string(chaos() % 20);
+			CHECK(serial.ix.get(k) == par.ix.get(k));
+		}
+		if (chaos() % 25 == 0) {
+			const std::uint64_t ha = serial.commit(), hb = par.commit();
+			if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: commit at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+			CHECK(ha == hb);
+		}
+	}
+	const std::uint64_t ha = serial.commit(), hb = par.commit();
+	if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the last commit differs\n", (unsigned long long)seed, int(keyed), runs); }
+	CHECK(ha == hb);
+	CHECK(serial.ix.digest() == par.ix.digest());
+}
+
+// Rule 4 by value: with one build held the next byte-driven freeze proceeds; past twice the limit
+// the writer waits for the build a worker holds; the peak stays below 2L + T.
+static void memory_bound() {
+	kv_index::options o;
+	o.keyed = true;
+	o.buffer_share = 4096;
+	side p(true, o);
+	const std::uint64_t L = access::limit(p.ix);
+	std::uint64_t peak = 0, waits = 0, largest = 0;
+	for (int i = 0; i < 200; ++i) {
+		transaction t;
+		t.ops.push_back(replace("K" + std::to_string(i), std::string(300, 'x')));
+		largest = std::max<std::uint64_t>(largest, 600);
+		for (int n = 0; n < 100; ++n) {
+			const verdict v = p.ix.apply(t, {});
+			if (v.result != verdict::flush_owed) {
+				CHECK(v.result == verdict::accepted);
+				break;
+			}
+			const rotation r = gaccess::rotate(p.ix);
+			// A worker takes every queued build at once: none runs on the writer.
+			for (std::size_t k = 0; k < access::frozen(p.ix); ++k) { (void)access::hold(p.ix, k); }
+			if (r == rotation::wait) {
+				++waits;
+				CHECK(access::frozen_bytes(p.ix) + access::active_bytes(p.ix) >= 2 * L);
+				p.finish_one();
+			}
+		}
+		peak = std::max(peak, access::frozen_bytes(p.ix) + access::active_bytes(p.ix));
+		if (i == 20) { CHECK(access::frozen(p.ix) >= 1); }  // a build in flight did not stop the writer
+	}
+	if (waits == 0) { std::fprintf(stderr, "FAIL: memory_bound: the writer never waited at 2L\n"); }
+	CHECK(waits > 0);
+	if (peak >= 2 * L + 4 * largest) { std::fprintf(stderr, "FAIL: memory_bound: peak %llu past 2L + T (L %llu)\n", (unsigned long long)peak, (unsigned long long)L); }
+	CHECK(peak < 2 * L + 4 * largest);
+	p.commit();
+}
+
+// A failed build (ENOSPC) stalls at its install and retries with its freeze-time ids; the index
+// then equals the failure-free serial run byte for byte.
+static void build_enospc() {
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 99;
+	o.buffered_docs_cap = 4;
+	side serial(false, o), par(true, o);
+	std::mt19937_64 rs(5), rp(5);
+	bool failed = false, stalled = false;
+	std::vector<std::uint64_t> failed_ids;
+	for (int i = 0; i < 60; ++i) {
+		const transaction t = random_entry(rs, true);
+		(void)random_entry(rp, true);
+		CHECK(serial.apply(t).result == [&] {
+			for (int n = 0; n < 100; ++n) {
+				const verdict v = par.ix.apply(t, {});
+				if (v.result != verdict::flush_owed) { return v.result; }
+				const rotation r = gaccess::rotate(par.ix);
+				if (r == rotation::stall) {
+					stalled = true;
+					CHECK(access::frozen(par.ix) >= 1);
+					CHECK(access::ids(par.ix, 0) == failed_ids);  // the retry keeps its ids
+					continue;  // the host's resume(): the next rotate retries
+				}
+				CHECK(r == rotation::ready);
+				if (!failed && access::frozen(par.ix) >= 1 && !par.ex.queue.empty()) {
+					failed_ids = access::ids(par.ix, 0);
+					par.fs.add_fault({fl::op::write, 1, ENOSPC});
+					par.ex.run_all();  // the oldest build's first write fails
+					failed = true;
+				}
+			}
+			return verdict::outcome::invalid;
+		}());
+	}
+	if (!stalled) { std::fprintf(stderr, "FAIL: build_enospc: no stall\n"); }
+	CHECK(failed && stalled);
+	const std::uint64_t ha = serial.commit(), hb = par.commit();
+	if (ha != hb) { std::fprintf(stderr, "FAIL: build_enospc: the index differs from the serial run\n"); }
+	CHECK(ha == hb);
+}
+
+int main() {
+	for (std::uint64_t seed = 0; seed < 12; ++seed) {
+		for (const bool keyed : {true, false}) {
+			for (const std::size_t runs : {1, 2}) { identity(seed, keyed, runs); }
+		}
+	}
+	if (froze_behind == 0) { std::fprintf(stderr, "FAIL: identity: no buffer froze behind an uninstalled one\n"); }
+	CHECK(froze_behind > 0);
+	memory_bound();
+	build_enospc();
+	if (failures) { std::fprintf(stderr, "parallel_ingest: %d checks failed\n", failures); }
+	return failures ? 1 : 0;
+}

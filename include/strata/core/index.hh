@@ -886,6 +886,9 @@ struct directory_trust_warning {
 
 // An index of a layout's segments (layers.md L2); prospect's `index` is its search layout's.
 template <class Layout>
+struct group_access;  // strata::group's members of the index (parallel-ingest "Host API")
+
+template <class Layout>
 class basic_index {
 public:
 	using options = basic_index_options<Layout>;
@@ -1558,6 +1561,20 @@ public:
 
 private:
 	friend struct index_test_access;  // tests reach invariants no public call can break
+	friend struct group_access<Layout>;
+
+	// A group's flush point (parallel-ingest "The group's driver"): installs what is built,
+	// freezes the active buffer and queues its build, and answers whether the writer may apply
+	// on (ready), must wait for a running build (wait: park until builds_finished() moves), or
+	// stalls on a failed one (stall: resume() retries it). It claims queued builds itself under
+	// rule 4 rather than wait for a worker.
+	enum class rotation : std::uint8_t { ready, wait, stall };
+	rotation rotate();
+	rotation drain_builds();
+	rotation settle_builds(bool all);
+	// Ends the build group: queued builds dropped, running ones awaited, built files removed.
+	void end_builds() noexcept;
+	void drop_builds() noexcept;
 
 	// Runs the merges `find` asks for, asking again after each round, until it asks none.
 	// With an executor they run there, on segments not under merge or damaged: one round
@@ -1713,6 +1730,8 @@ private:
 	// the flush its working set.
 	std::uint64_t buffer_limit() const noexcept;
 	bool needs_flush() const;
+	bool builds_due() const;
+	bool active_due() const;  // its bytes, map bytes or pressure (rule 2)
 
 	// --- in-memory state ------------------------------------------------------------------
 
@@ -2112,7 +2131,30 @@ private:
 		std::vector<flush_charge> charges;  // held until the install publishes the segments
 		std::vector<ordinal_t> order;       // an inverting build's ordinals in segment order; empty: as is
 		std::vector<const record*> docs;    // a documents build's records in segment order
+		std::exception_ptr error;           // a failed build's
+		bool reported = false;              // its failure stalled the group; the next rotate retries it
+		std::uint64_t bytes = 0;            // the buffer's at its freeze, in frozen_bytes_ until its install
 		std::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;  // the install's, built on its first need
+		// queued -> running: whoever wins runs the build (a worker, or a waiter on its own thread).
+		bool claim() noexcept {
+			state_t q = queued;
+			return state.compare_exchange_strong(q, running, std::memory_order_acq_rel);
+		}
+	};
+	// What a build reads besides its buffer and plan: never the index, which may move or change.
+	struct build_env {
+		kronuz::journal::IO* io;
+		byte_budget* budget;
+		format::structure_bits structures;
+		std::shared_ptr<load_context> load;
+		bool inverting;
+	};
+	// Builds finished, counted where a waiter reads it before it parks; the host's notifier, called
+	// on the builder's thread after each (set before the first build posts).
+	struct build_signal {
+		std::atomic<std::uint64_t> finished{0};
+		std::mutex mu;
+		std::function<void()> notify;  // under mu
 	};
 	// A pending delete naming a frozen buffer's record carries this bit in its id (rule 1).
 	static constexpr std::uint64_t frozen_copy = std::uint64_t(1) << 63;
@@ -2147,7 +2189,7 @@ private:
 	// what was written, so its bytes leave memory; else read back through the file (and charged
 	// to `held`). A map that fails keeps the bytes: an output map never fails on a host error and
 	// never fences (cold-tier D9).
-	std::unique_ptr<open_segment> streamed_segment(std::unique_ptr<kronuz::journal::File> file, files::segment_ref ref, flush_charge* held = nullptr);
+	static std::unique_ptr<open_segment> streamed_segment(std::unique_ptr<kronuz::journal::File> file, files::segment_ref ref, const std::shared_ptr<load_context>& load, flush_charge* held = nullptr);
 	// A file this index just wrote, mapped: null when the backend cannot map or the map fails.
 	static std::shared_ptr<const kronuz::journal::Mapping> map_output(kronuz::journal::File& f) noexcept;
 
@@ -2789,8 +2831,23 @@ private:
 	void flush();
 
 	// A frozen buffer's segments, written to their files, unsynced: a function of the buffer and
-	// its plan. ENOSPC removes the partial files durably and throws space_error; the plan stays.
-	void build(const buffer& b);
+	// its plan, on any thread once claimed. A failure removes the partial files and leaves the
+	// state failed with its error; the writer makes the removal durable before it retries.
+	static void run_build(const buffer& b, build_job& j, const build_env& env) noexcept;
+	build_env build_env_now() const { return {io_, opts_.budget, configured_structures(), load_, inverting()}; }
+	// Claims and runs the build on this thread if it is queued, else waits on its word while a
+	// worker runs it (never through the executor's wait: parallel-ingest "Waits", R2).
+	void await_build(const buffer& b);
+	// A failed build's removal made durable and its error rethrown, space_error for ENOSPC.
+	[[noreturn]] void build_failed(const buffer& b);
+	// The freeze's build: posted to the build group, or run here without one.
+	void start_build();
+	// Installs the frozen buffers whose builds ended, oldest first, up to the first that has not.
+	// A failed one stops it: true then.
+	bool install_ready();
+	// The memory bound (rule 4): frozen plus active at or above twice the buffer limit, the limit
+	// under the budget's pressure, while a frozen buffer is uninstalled.
+	bool over_stall() const;
 
 	// The oldest frozen buffer's install (rule 3): its segments join segs_ in id order, the deletes
 	// deferred to it apply in freeze order, and the active buffer's pending deletes naming it are
@@ -2802,13 +2859,13 @@ private:
 
 	// One segment from an inverting buffer: its postings as they are when its docids increase
 	// and every document is its docid's newest, else rebuilt in docid order without the others.
-	void flush_active(const buffer& b, build_job& j);
+	static void flush_active(const buffer& b, build_job& j, const build_env& env);
 
 	// More than one flush thread, or a layout without an inverter: a frozen buffer's newest
 	// records in contiguous runs, one segment each, inverted and encoded in parallel (D18). Runs
 	// are of docids, or of keys when the segments are key-ordered (format-14-kv D1a): keyed
 	// documents by key, then keyless ones by docid.
-	void flush_documents(const buffer& b, build_job& j);
+	static void flush_documents(const buffer& b, build_job& j, const build_env& env);
 
 	// --- commit -----------------------------------------------------------------------------
 
@@ -3001,6 +3058,10 @@ private:
 	std::shared_ptr<buffer> wb_;
 	std::vector<std::shared_ptr<buffer>> frozen_;
 	std::uint64_t freezes_ = 0;  // the last freeze number (rule 1)
+	std::uint64_t frozen_bytes_ = 0;  // the frozen buffers' bytes at their freezes (rule 4)
+	bool freeze_owed_ = false;  // a flush_owed answer the active buffer caused: the rotate freezes it
+	std::unique_ptr<executor::group> build_group_;  // the builds' flush-class group; none: inline
+	std::shared_ptr<build_signal> built_ = std::make_shared<build_signal>();
 	std::uint64_t visible_ = 0;  // V (D5): the accepted prefix; readers load the published copy
 	std::shared_ptr<index_detail::log_state> logged_;
 	std::optional<std::vector<files::attribute>> attributes_owed_;  // the index's attributes the next commit writes (D7's join)

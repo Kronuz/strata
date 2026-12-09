@@ -89,7 +89,7 @@ std::uint64_t basic_index<Layout>::buffered_bytes() const noexcept {
 template <class Layout>
 void basic_index<Layout>::charge() {
 	if (!permit_) { return; }
-	const std::uint64_t want = buffered_bytes() + map_bytes();
+	const std::uint64_t want = active_bytes() + active_map_bytes() + frozen_bytes_;  // frozen ones as at their freeze
 	if (want > permit_.bytes()) {
 		permit_.grow(want - permit_.bytes());
 	} else {
@@ -105,8 +105,20 @@ std::uint64_t basic_index<Layout>::buffer_limit() const noexcept {
 
 template <class Layout>
 bool basic_index<Layout>::needs_flush() const {
-	// A failed build retries at the next flush point.
-	if (std::any_of(frozen_.begin(), frozen_.end(), [](const auto& b) { return b->job->state.load(std::memory_order_acquire) == build_job::failed; })) { return true; }
+	return builds_due() || active_due();
+}
+
+template <class Layout>
+bool basic_index<Layout>::builds_due() const {
+	// A failed build retries at the next flush point; a built one installs there, and past the
+	// memory bound the writer waits there (rules 3 and 4).
+	if (frozen_.empty()) { return false; }
+	const auto s = frozen_.front()->job->state.load(std::memory_order_acquire);
+	return s == build_job::failed || s == build_job::built || over_stall();
+}
+
+template <class Layout>
+bool basic_index<Layout>::active_due() const {
 	// The active buffer alone decides its freeze (rule 2).
 	if (active_records() == 0 && !holds_rejected()) { return false; }
 	if (active_bytes() >= buffer_limit() || active_map_bytes() >= opts_.buffer_share / 4) { return true; }
@@ -329,9 +341,11 @@ void basic_index<Layout>::require_buffers_unpinned() const {
 
 template <class Layout>
 void basic_index<Layout>::clear_buffer() {
+	drop_builds();
 	require_buffers_unpinned();
 	wb_.reset();
 	frozen_.clear();
+	frozen_bytes_ = 0;
 	pending_docs_.clear();
 }
 

@@ -1,8 +1,9 @@
 // An executor over Kronuz/workpool's WorkPool (Phase 7c design D4). strata starts no threads:
 // the host owns one WorkPool per node, and each group the engine opens (an index's merges, its
 // reclaim deletes) is a WorkGroup on it, which takes fair turns with the host's other groups.
-// All of strata's background work is merge-class work there: it runs behind queries and flushes,
-// ages past a flush flood, and never takes the pool's reserve workers.
+// Merges and the engine's other background work are merge-class work there: they run behind
+// queries and flushes, age past a flush flood, and never take the pool's reserve workers. Segment
+// builds (open_for(work_kind::flush)) are flush-class work, ahead of merges (parallel-ingest D4).
 // The stop flag and the clock are this adapter's, so a cancel or a shutdown also ends sleeps.
 // close(), the destructor, drain() and wait_deletes() wait for a group's work, so the pool must
 // keep running until its indexes are closed (executor.hh). A wait off the pool's workers reaches
@@ -35,7 +36,10 @@ public:
 	// Every group must have ended; a running item still sees its stop.
 	~work_pool_executor() override { stop_all(); }
 
-	std::unique_ptr<group> open() override { return std::make_unique<work_group>(*this); }
+	std::unique_ptr<group> open() override { return std::make_unique<work_group>(*this, WorkClass::merge); }
+	std::unique_ptr<group> open_for(work_kind k) override {
+		return std::make_unique<work_group>(*this, k == work_kind::flush ? WorkClass::flush : WorkClass::merge);
+	}
 	std::uint64_t now() override {
 		return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 	}
@@ -73,7 +77,7 @@ private:
 
 	class work_group final : public group {
 	public:
-		explicit work_group(work_pool_executor& e) : e_(&e), g_(*e.pool_, e.per_group_) {
+		work_group(work_pool_executor& e, WorkClass cls) : e_(&e), g_(*e.pool_, e.per_group_), cls_(cls) {
 			std::lock_guard l(e_->mu_);
 			e_->groups_.insert(this);
 		}
@@ -85,7 +89,7 @@ private:
 		void post(work w) override {
 			auto it = std::make_unique<item>();
 			it->run = &item::invoke;
-			it->cls = WorkClass::merge;
+			it->cls = cls_;
 			it->fn = std::move(w);
 			{
 				std::lock_guard l(e_->mu_);
@@ -118,6 +122,7 @@ private:
 		friend class work_pool_executor;
 		work_pool_executor* e_;
 		WorkGroup g_;
+		WorkClass cls_;
 		task::cancel_source source_;  // under e_->mu_
 	};
 

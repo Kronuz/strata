@@ -18,6 +18,10 @@
 
 namespace strata {
 
+// The class of a group's work, for an executor that schedules them apart: merges and the
+// engine's other background work, or segment builds, which foreground writes wait for.
+enum class work_kind : std::uint8_t { merge, flush };
+
 class executor {
 public:
 	// Runs once on the executor; `stop` is requested when its group cancels or the
@@ -43,6 +47,8 @@ public:
 
 	virtual ~executor() = default;
 	virtual std::unique_ptr<group> open() = 0;
+	// A group for one class of work; an executor that does not tell them apart runs it as open()'s.
+	virtual std::unique_ptr<group> open_for(work_kind) { return open(); }
 	virtual std::uint64_t now() = 0;  // nanoseconds
 	// Waits until now() reaches t; false, early, once `stop` is requested.
 	virtual bool sleep_until(std::uint64_t t, const task::cancel_token& stop) = 0;

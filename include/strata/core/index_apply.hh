@@ -36,7 +36,8 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at, std
 	turn_guard turn{map_asked_};
 	// Stage 1 waits for room: the flush happens before this transaction, so a flush
 	// failure never loses an accepted transaction's verdict.
-	const auto flush_due = [&] { return needs_flush() || !fits(t) || active_docs() + t.ops.size() > opts_.buffered_docs_cap; };
+	const auto active_full = [&] { return active_due() || !fits(t) || active_docs() + t.ops.size() > opts_.buffered_docs_cap; };
+	const auto flush_due = [&] { return builds_due() || active_full(); };
 	if (!opts_.defer_io && (flush_due() || log_due())) { flush_point(); }
 	verdict v;
 	if (at != files::position{} && at <= cur_.applied) {
@@ -54,6 +55,7 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at, std
 	// Host mode: the flush is owed only while the buffer holds something it could write, so an
 	// oversize transaction on an empty buffer is invalid, not owed again after every refresh.
 	if (opts_.defer_io && flush_due() && (buffered_records() != 0 || holds_rejected())) {
+		freeze_owed_ = active_full();  // the freeze points are the serial path's (rule 2)
 		turn.owed = true;
 		v.result = verdict::flush_owed;
 		return v;
