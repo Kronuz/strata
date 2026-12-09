@@ -204,6 +204,28 @@ flush in every layout: it is the re-found's commit point, rare, and its answer i
 host that a cut must not take back (refound.md D3); its close's checkpoints follow the first two
 rows like every checkpoint's.
 
+
+### What D199 costs, per layout
+
+`refound_cost 50` per mode under an exclusive hold on the macOS development machine (job
+261209-012925-a48a39, two runs each, alternated). Before is strata:98620271 (D196/D197, every site a
+device flush); after is strata:1ec987cd with the layout the bench names. All runs share one APFS
+volume, so "two devices" is the two-device rule paid on one drive: its flushes drain one cache.
+
+| Per group, plain mode | Before | After, one device | After, two devices |
+|---|---|---|---|
+| a checkpoint over a write | 51.9, 48.9 ms | 6.4, 6.8 ms | 21.8, 18.9 ms |
+| a checkpointing close | 33.4, 38.2 ms | 6.0, 5.6 ms | 16.4, 17.3 ms |
+| a superseded pin's release | 21.9, 22.0 ms | 0.001, 0.001 ms | 0.001, 0.001 ms |
+| the next checkpoint after that release | 25.0, 25.1 ms | 4.8, 5.7 ms | 16.3, 18.9 ms |
+
+One device drops every device flush (2 per checkpoint, 1 per release before) for barriers of about
+0.35 ms each: about 7.5x per checkpoint and 6x per checkpointing close. Two devices keep two
+flushes per checkpoint but skip the rest: about 2.5x and 2x. A release now costs nothing; the head
+moves at the next checkpoint, which costs less than before in every layout. Full mode is unchanged
+by design (276.0, 275.0 ms per checkpoint before; 277.5, 268.8 ms after, one device): its file
+syncs are themselves device flushes (17 per checkpoint), and D199 adds none past them.
+
 ## Two devices: strata's head never passes the journal's flushed log (D197)
 
 A checkpoint is one of several strata commits. Every commit records strata's applied position as
