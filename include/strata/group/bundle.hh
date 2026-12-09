@@ -7,8 +7,12 @@
 //   file count, then per file              4 + per file 2 + name + 8 + 1 + 4
 //     name, length at P_b, immutable flag, CRC32C (0 unless immutable)
 //   application state: length, bytes      4 + its own
+//   membership at P_b: flag, then when 1  1 + 4 + 36 + 24 per member (+ 80 with limits)
+//     its length and encode_membership's bytes (consensus; docs/design/leave-rows.md D7)
 //   CRC32C of the above                    4
 #pragma once
+
+#include "consensus/membership.h"
 
 #include <crc32c/crc32c.hh>
 
@@ -39,12 +43,14 @@ struct bundle {
 	std::uint64_t position = 0, term = 0;  // P_b and its term: the capture's through and term
 	file_map files;
 	std::string state;  // the application's opaque bytes
+	// The membership in force at P_b, the group's tracker (group.hh); absent while unknown.
+	std::optional<kronuz::consensus::Membership> membership;
 	bool operator==(const bundle&) const = default;
 };
 
 namespace bundle_detail {
 
-inline constexpr char magic[8] = {'S', 'T', 'G', 'B', 'N', 'D', 0, 1};
+inline constexpr char magic[8] = {'S', 'T', 'G', 'B', 'N', 'D', 0, 2};
 // On disk a name carries the file set's prefix in the index's directory (file_set.hh), so it
 // stays within NAME_MAX (255) with it.
 inline constexpr std::string_view prefix = "app.";
@@ -96,6 +102,14 @@ inline std::string encode(const bundle& b) {
 	}
 	d::put(out, b.state.size(), 4);
 	out += b.state;
+	d::put(out, b.membership ? 1 : 0, 1);
+	if (b.membership) {
+		// decode's own check: never write a membership recovery would refuse
+		kronuz::consensus::validate_membership(*b.membership, kronuz::consensus::ceilings);
+		const auto m = kronuz::consensus::encode_membership(*b.membership);
+		d::put(out, m.size(), 4);
+		out += m;
+	}
 	d::put(out, kronuz::crc32c::crc32c(out), 4);
 	return out;
 }
@@ -120,6 +134,16 @@ inline bundle decode(std::string_view bytes) {
 		if (!d::valid_name(name) || !b.files.emplace(name, f).second) { throw corrupt_bundle("strata::group: bundle file name"); }
 	}
 	b.state = std::string(r.take(std::size_t(r.get(4))));
+	const auto flag = r.get(1);
+	if (flag > 1) { throw corrupt_bundle("strata::group: bundle membership flag"); }
+	if (flag) {
+		const auto m = r.take(std::size_t(r.get(4)));
+		try {
+			b.membership = kronuz::consensus::decode_membership(m);
+		} catch (const std::exception& e) {
+			throw corrupt_bundle(std::string("strata::group: bundle membership: ") + e.what());
+		}
+	}
 	const auto body = r.at;
 	if (std::uint32_t(r.get(4)) != kronuz::crc32c::crc32c(bytes.substr(0, body))) { throw corrupt_bundle("strata::group: bundle CRC32C"); }
 	return b;
@@ -127,7 +151,8 @@ inline bundle decode(std::string_view bytes) {
 
 // The encoded size of a bundle, for consensus's application_cap.
 inline std::size_t encoded_size(const bundle& b) {
-	std::size_t n = 8 + 16 + 4 + 4 + b.state.size() + 4;
+	std::size_t n = 8 + 16 + 4 + 4 + b.state.size() + 1 + 4;
+	if (b.membership) { n += 4 + 36 + 24 * b.membership->members.size() + (b.membership->limits ? 80 : 0); }
 	for (const auto& [name, f] : b.files) { n += 2 + name.size() + 8 + 1 + 4; }
 	return n;
 }

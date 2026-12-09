@@ -73,6 +73,8 @@ using group_type = sg::group<traced>;
 constexpr std::uint64_t ms = 1'000'000;
 constexpr cs::GroupId root_gid = 1;
 inline const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
+// The root group's command bound, which its config below sets as consensus's command_bytes.
+inline constexpr sp::command_bound bound{4096};
 inline const j::AdmissionLimits admission{{256u << 20, 8192}, {256 * 1024, 3}, {64u << 20, 4}, 32, 3};
 
 inline group_type::config config(cs::NodeId self, unsigned voters) {
@@ -83,7 +85,7 @@ inline group_type::config config(cs::NodeId self, unsigned voters) {
 	c.options.configuration.cluster[0] = 'C';
 	c.options.configuration.configuration[0] = 'R';
 	c.options.admission = admission;
-	c.options.limits.command_bytes = 4096;
+	c.options.limits.command_bytes = bound.bytes;
 	c.options.limits.rpc_bytes = 8192;  // a batch fits one 16 KiB turn-log segment (DRIVER.md)
 	c.options.limits.log_bytes = 1 << 20;
 	c.options.limits.log_entries = 1024;
@@ -362,6 +364,15 @@ struct world {
 		return s;
 	}
 };
+
+// A delete's drop memberships naming no member: every shard group of the record at `path`.
+inline sp::drop_memberships no_members(const sp::view& v, std::string_view path) {
+	sp::drop_memberships out;
+	if (const auto ns = v.namespace_at(path)) {
+		for (const auto& s : ns->record.shards) { out[s.group]; }
+	}
+	return out;
+}
 
 // Whether a submit answered with its write accepted.
 inline bool accepted(const std::shared_ptr<started<sg::submitted>>& s) {

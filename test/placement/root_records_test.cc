@@ -84,6 +84,18 @@ void fixtures() {
 	fixture("command", c, cb, sp::decode_command);
 	check(sp::node_key(258) == bytes({'N', 0, 0, 0, 0, 0, 0, 1, 2}) && sp::load_key(5) == key5_l, "node and load keys are the tag and the id big-endian");
 	check(sp::directory_key() == "D" && sp::groups_key() == "G" && sp::namespace_key("twitter/user") == std::string("Ptwitter\0user", 13), "the directory, counter and namespace keys");
+	fixture("leave", sp::leave_record{sp::leave_kind::removed, 300, "a/b"}, bytes({1, 1, 0xac, 0x02, 3, 'a', '/', 'b'}), sp::decode_leave);
+	fixture("dropped leave", sp::leave_record{sp::leave_kind::dropped, 1, "x"}, bytes({1, 0, 1, 1, 'x'}), sp::decode_leave);
+	const auto lk = bytes({'V', 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 9});
+	check(sp::leave_key(258, 9) == lk, "a leave key is the tag, the node and the group, big-endian");
+	check(sp::leave_of(lk) == std::optional<std::pair<sp::node_id, sp::group_id>>({258, 9}), "leave_of reads a key back");
+	check(!sp::leave_of(sp::leave_key(258, 9).substr(0, 16)) && !sp::leave_of(sp::leave_key(258, 9) + '\0') && !sp::leave_of(bytes({'V', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9})) &&
+			  !sp::leave_of(bytes({'V', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0})) && !sp::leave_of(sp::node_key(258) + std::string(8, '\1')),
+		"leave_of refuses another length, node 0, group 0 and another tag");
+	check(sp::leaves_begin(258) <= sp::leave_key(258, 1) && sp::leave_key(258, ~0ull) < sp::leaves_end(258) && sp::leaves_end(258) == sp::leaves_begin(259), "a node's rows are [leaves_begin, leaves_end)");
+	check(sp::leaves_end(~0ull) == "W" && sp::leave_key(~0ull, ~0ull) < sp::leaves_end(~0ull), "the largest node's range ends at the next tag");
+	check(sp::leave_key(258, 9) < sp::leaves_after(258, 9) && sp::leaves_after(258, 9) < sp::leave_key(258, 10), "leaves_after is the first key past a row");
+	check(sp::valid_record(lk, sp::encode(sp::leave_record{})) == false && sp::valid_record(lk, sp::encode(sp::leave_record{sp::leave_kind::dropped, 1, "a"})), "a leave key takes a leave record");
 }
 
 // A1: attributes round trip, whatever their bytes and size, and a record written before them
@@ -222,6 +234,38 @@ void rules() {
 	check(refuses(cmd, sp::encode(sp::command{{erase(std::string("N\0\0\0\0\0\0\0\0", 9))}})), "node id 0 is no key");
 	check(refuses(cmd, sp::encode(sp::command{{erase("Nabc")}})), "a node key of the wrong length");
 	check(refuses(cmd, sp::encode(sp::command{{erase("Pa//b")}})), "a namespace key of an invalid path");
+	check(!refuses(cmd, sp::encode(sp::command{{erase(sp::leave_key(1, 2))}})), "a leave row may be erased");
+	check(!refuses(cmd, sp::encode(sp::command{{put(sp::leave_key(1, 2), sp::encode(sp::leave_record{sp::leave_kind::dropped, 4, "a"}))}})), "a leave row may be put");
+	check(refuses(cmd, sp::encode(sp::command{{put(sp::leave_key(1, 2), load0)}})), "a leave key refuses another record");
+
+	// Leave records.
+	const auto lv = [](std::string_view s) { return sp::decode_leave(s); };
+	check(refuses(lv, bytes({1, 2, 1, 1, 'a'})), "an unknown leave kind");
+	check(refuses(lv, bytes({1, 0, 0, 1, 'a'})), "incarnation 0");
+	check(refuses(lv, bytes({1, 0, 1, 0})), "an empty path");
+	check(refuses(lv, bytes({1, 0, 1, 2, 'a', '/'})), "an invalid path");
+	check(refuses(lv, bytes({1, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40})), "a path length past the bytes left");
+	check(refuses(lv, bytes({2, 0, 1, 1, 'a'})), "an unknown leave format");
+
+	// encoded_size counts what encode writes; a path of max_leave_path fits one row's command.
+	std::mt19937_64 rng(11);
+	for (int i = 0; i < 300; ++i) {
+		sp::command c;
+		for (std::size_t n = 1 + rng() % 5; n; --n) {
+			sp::write w{rng() % 2 ? sp::write::put : sp::write::erase, std::string(1 + rng() % 300, 'k'), std::nullopt, ""};
+			if (rng() % 2) { w.expected = rng() >> (rng() % 64); }
+			if (w.kind == sp::write::put) { w.value = std::string(rng() % 20000, 'v'); }
+			c.writes.push_back(std::move(w));
+		}
+		if (!check(sp::encoded_size(c) == sp::encode(c).size(), "encoded_size equals encode's bytes")) { break; }
+	}
+	for (std::size_t bound : {std::size_t(200), std::size_t(4096), std::size_t(1) << 20}) {
+		const sp::leave_record widest{sp::leave_kind::removed, ~0ull, std::string(sp::max_leave_path(bound), 'p')};
+		const sp::command one{{sp::write{sp::write::put, sp::leave_key(~0ull, ~0ull), ~0ull, sp::encode(widest)}}};
+		check(sp::encode(one).size() <= bound, "a row of the longest path fits a command of " + std::to_string(bound) + " bytes");
+		check(sp::max_leave_path(bound) + sp::leave_overhead == bound, "the longest path leaves the row's fixed bytes");
+	}
+	check(sp::max_leave_path(sp::leave_overhead) == 0 && sp::max_leave_path(0) == 0, "a bound below the fixed bytes holds no path");
 }
 
 void paths() {

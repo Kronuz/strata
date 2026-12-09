@@ -270,7 +270,7 @@ struct cluster {
 	// members vote: repair adds a short group's learner).
 	sp::namespace_record& create(const std::string& path, std::uint32_t rf, std::size_t shards = 1) {
 		auto ns = std::make_shared<sp::namespace_record>();
-		root_op(w, [path, rf, shards, ns](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, 0, ns.get()); }, "create " + path);
+		root_op(w, [path, rf, shards, ns](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, root_test::bound, 0, ns.get()); }, "create " + path);
 		for (const auto& s : ns->shards) {
 			std::vector<sp::member> founders;
 			for (const auto& m : s.members) {

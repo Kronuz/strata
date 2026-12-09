@@ -10,6 +10,7 @@
 //                        version, per shard its group id, incarnation and members (the first
 //                        the preferred leader), the application's attributes
 //   "S"                  the cluster settings repair reads: replace_after
+//   "V" + node + group   a pending leave (8 B each, BE): kind, member incarnation, path
 //
 // A value is a format byte (a namespace's 2 when it carries attributes), then LEB128 integers in their shortest form and byte strings as a
 // length and bytes; a decoder bounds every count by the bytes left, refuses trailing bytes and
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strata::placement {
@@ -51,6 +53,7 @@ inline constexpr char load = 'L';
 inline constexpr char node = 'N';
 inline constexpr char path = 'P';
 inline constexpr char settings = 'S';
+inline constexpr char leave = 'V';
 }  // namespace tag
 
 // A namespace record with attributes: format 1 bytes, then the attributes, never empty. A
@@ -112,6 +115,25 @@ inline std::optional<std::string> path_of(std::string_view key) {
 	if (!valid_path(p)) { return std::nullopt; }
 	return p;
 }
+// A pending leave's key: the node, then the group, so a node's rows are one range in group order.
+inline std::string leave_key(node_id node, group_id group) {
+	auto k = detail::id_key(tag::leave, node);
+	k.append(detail::id_key(tag::leave, group), 1, 8);
+	return k;
+}
+// The (node, group) a leave key names: 17 bytes, both ids nonzero.
+inline std::optional<std::pair<node_id, group_id>> leave_of(std::string_view key) {
+	if (key.size() != 17) { return std::nullopt; }
+	const auto node = detail::id_of(tag::leave, key.substr(0, 9));
+	const auto group = detail::id_of(tag::leave, std::string(1, tag::leave).append(key.substr(9)));
+	if (!node || !group) { return std::nullopt; }
+	return std::pair{*node, *group};
+}
+// A node's rows are in [leaves_begin(n), leaves_end(n)); the ones past `group` start at leaves_after.
+inline std::string leaves_begin(node_id node) { return detail::id_key(tag::leave, node); }
+inline std::string leaves_end(node_id node) { return node == ~node_id(0) ? std::string(1, char(tag::leave + 1)) : detail::id_key(tag::leave, node + 1); }
+inline std::string leaves_after(node_id node, group_id group) { return leave_key(node, group) + '\0'; }
+
 // The keys of `path`'s descendants, not its own: [namespace_key(path) + "\0", namespace_key(path) + "\1").
 inline std::string subtree_begin(std::string_view path) { return namespace_key(path) + '\0'; }
 inline std::string subtree_end(std::string_view path) { return namespace_key(path) + '\1'; }
@@ -154,6 +176,22 @@ struct settings_record {
 	std::uint64_t replace_after_ms = 300'000;  // a member down this long is replaced (D7)
 	bool operator==(const settings_record&) const = default;
 };
+
+// A pending leave (docs/mechanisms/leave-rows.md): the node leaves the group, dropped with its
+// index or removed from its membership; the incarnation is the member's, the path its index's.
+enum class leave_kind : std::uint8_t { dropped = 0, removed = 1 };
+struct leave_record {
+	leave_kind kind = leave_kind::dropped;
+	std::uint64_t incarnation = 1;
+	std::string path;
+	bool operator==(const leave_record&) const = default;
+};
+
+// The fixed bytes of a command holding one leave row's put, at their widest: format, count, the
+// write's kind, key length and key, flag, version, value length, then the value's format, kind,
+// incarnation and path length. A path fits a root command of `command_bytes` up to this less.
+inline constexpr std::size_t leave_overhead = 1 + 1 + 1 + 1 + 17 + 1 + varint::leb128::max_bytes * 2 + 1 + 1 + varint::leb128::max_bytes * 2;
+inline std::size_t max_leave_path(std::size_t command_bytes) { return command_bytes > leave_overhead ? std::min(max_path, command_bytes - leave_overhead) : 0; }
 
 struct load_record {
 	std::uint64_t groups = 0;   // shard memberships, witnesses included
@@ -391,6 +429,28 @@ inline namespace_record decode_namespace(std::string_view in) {
 	return ns;
 }
 
+inline std::string encode(const leave_record& l) {
+	std::string out(1, char(record_format));
+	out.push_back(char(l.kind));
+	codec::put(out, l.incarnation);
+	codec::put(out, l.path);
+	return out;
+}
+inline leave_record decode_leave(std::string_view in) {
+	codec::reader r{in, "leave record"};
+	r.format();
+	leave_record l;
+	const auto k = r.byte();
+	if (k > std::uint8_t(leave_kind::removed)) { r.fail("unknown kind"); }
+	l.kind = leave_kind(k);
+	l.incarnation = r.number();
+	if (l.incarnation == 0) { r.fail("incarnation 0"); }
+	l.path = r.bytes();
+	if (!valid_path(l.path)) { r.fail("invalid path"); }
+	r.end();
+	return l;
+}
+
 // Whether `value` is a well-formed record for `key`: the root stores nothing else.
 inline bool valid_record(std::string_view key, std::string_view value) {
 	try {
@@ -406,6 +466,8 @@ inline bool valid_record(std::string_view key, std::string_view value) {
 			decode_load(value);
 		} else if (path_of(key)) {
 			decode_namespace(value);
+		} else if (leave_of(key)) {
+			decode_leave(value);
 		} else {
 			return false;
 		}
@@ -449,6 +511,26 @@ inline std::string encode(const command& c) {
 	}
 	return out;
 }
+// The bytes encode() writes, without writing them: a write's, and a command's of these writes.
+namespace codec {
+inline std::size_t leb_bytes(std::uint64_t v) {
+	std::size_t n = 1;
+	for (; v >= 0x80; v >>= 7) { ++n; }
+	return n;
+}
+}  // namespace codec
+inline std::size_t encoded_size(const write& w) {
+	std::size_t n = 1 + codec::leb_bytes(w.key.size()) + w.key.size() + 1;
+	if (w.expected) { n += codec::leb_bytes(*w.expected); }
+	if (w.kind == write::put) { n += codec::leb_bytes(w.value.size()) + w.value.size(); }
+	return n;
+}
+inline std::size_t encoded_size(const command& c) {
+	std::size_t n = 1 + codec::leb_bytes(c.writes.size());
+	for (const auto& w : c.writes) { n += encoded_size(w); }
+	return n;
+}
+
 // Checks every write: a known kind, a root key, distinct keys, a put's value a record its key's
 // decoder accepts, and no erase of a counter.
 inline command decode_command(std::string_view in) {
@@ -471,7 +553,7 @@ inline command decode_command(std::string_view in) {
 		if (w.kind == write::put) {
 			w.value = r.bytes();
 			if (!valid_record(w.key, w.value)) { r.fail("a record its key does not accept"); }
-		} else if (!(node_of(w.key) || load_of(w.key) || path_of(w.key))) {
+		} else if (!(node_of(w.key) || load_of(w.key) || path_of(w.key) || leave_of(w.key))) {
 			r.fail("an erase of a counter or not a root key");  // ids are never reused (M1)
 		}
 	}

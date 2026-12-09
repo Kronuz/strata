@@ -49,7 +49,7 @@ std::shared_ptr<started<sg::submitted>> add(world& w, node& at, std::string name
 	return w.submit(at, [name, id](const sp::view& v) { return sp::add_node(v, named(name), id); });
 }
 std::shared_ptr<started<sg::submitted>> create(world& w, node& at, std::string path, std::size_t shards, std::uint32_t rf, std::shared_ptr<sp::namespace_record> placed = nullptr) {
-	return w.submit(at, [path, shards, rf, placed](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, 0, placed.get()); });
+	return w.submit(at, [path, shards, rf, placed](const sp::view& v) { return sp::create_namespace(v, path, shards, rf, bound, 0, placed.get()); });
 }
 bool refused(const std::shared_ptr<started<sg::submitted>>& s, strata::verdict::outcome why) {
 	return s->done && !s->error && s->value->refused && s->value->refused->result == why;
@@ -130,13 +130,13 @@ void lone() {
 
 	// Deletes: twitter goes, twitter/user stays; then the node holds nothing and is removed.
 	for (const char* p : {"twitter", "later"}) {
-		auto d = w.submit(l, [p](const sp::view& v) { return sp::delete_namespace(v, p); });
+		auto d = w.submit(l, [p](const sp::view& v) { return sp::delete_namespace(v, p, no_members(v, p), bound); });
 		w.run_until(d);
 		check(accepted(d), std::string("delete ") + p);
 	}
 	auto gone = w.read(l, [](const sp::view& v) { return std::pair{v.namespace_at("twitter").has_value(), v.namespace_at("twitter/user").has_value()}; });
 	check(gone->value && *gone->value == std::pair{false, true}, "deleting twitter leaves twitter/user");
-	auto d = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "twitter/user"); });
+	auto d = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "twitter/user", no_members(v, "twitter/user"), bound); });
 	w.run_until(d);
 	auto rm2 = w.submit(l, [&](const sp::view& v) { return sp::remove_node(v, ids[0]); });
 	w.run_until(rm2);
@@ -175,7 +175,7 @@ void lone() {
 	// A command prepared from a view another command has since changed loses its race: strata
 	// refuses it on the version it expected, and the record stays as the winner wrote it.
 	std::string stale;
-	auto prep = w.read(l, [&](const sp::view& v) { return sp::create_namespace(v, "race", 1, 1).command; });
+	auto prep = w.read(l, [&](const sp::view& v) { return sp::create_namespace(v, "race", 1, 1, bound).command; });
 	if (check(prep->value.has_value(), "a stale command is prepared")) { stale = *prep->value; }
 	auto winner = std::make_shared<sp::namespace_record>();
 	auto won = create(w, l, "race", 2, 2, winner);
@@ -210,14 +210,14 @@ void attributes() {
 		check(accepted(s), "node " + std::to_string(i) + " is added");
 	}
 	auto placed = std::make_shared<sp::namespace_record>();
-	auto c = w.submit(l, [placed](const sp::view& v) { return sp::create_namespace(v, "twitter", 2, 2, 9, placed.get()); });
+	auto c = w.submit(l, [placed](const sp::view& v) { return sp::create_namespace(v, "twitter", 2, 2, bound, 9, placed.get()); });
 	w.run_until(c);
 	if (!check(accepted(c), "twitter is created")) { return; }
 	// A create without attributes stores format 1, the bytes a record had before attributes; one
 	// with attributes stores them in the same commit, as format 2.
 	const std::string schema = std::string("{\"id\":\"keyword\"}\0\xff", 18);
 	auto with = std::make_shared<sp::namespace_record>();
-	auto cw = w.submit(l, [with, schema](const sp::view& v) { return sp::create_namespace(v, "indexed", 2, 2, 4, with.get(), schema); });
+	auto cw = w.submit(l, [with, schema](const sp::view& v) { return sp::create_namespace(v, "indexed", 2, 2, bound, 4, with.get(), schema); });
 	w.run_until(cw);
 	check(accepted(cw) && with->attributes == schema, "a create with attributes is accepted and places them");
 	auto raw = w.read(l, [](const sp::view& v) { return std::pair{v.get(sp::namespace_key("twitter")), v.get(sp::namespace_key("indexed"))}; });
@@ -337,12 +337,12 @@ void attributes() {
 
 	// A path deleted and created again restarts its version at 1, but not its group: a replace
 	// at the deleted index's stamp is refused and the new index's attributes stay.
-	auto c_old = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, 0, nullptr, "schema-old"); });
+	auto c_old = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, bound, 0, nullptr, "schema-old"); });
 	w.run_until(c_old);
 	const auto old_rec = stamp_of("aba");
-	auto del = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "aba"); });
+	auto del = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "aba", no_members(v, "aba"), bound); });
 	w.run_until(del);
-	auto c_new = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, 0, nullptr, "schema-new"); });
+	auto c_new = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, bound, 0, nullptr, "schema-new"); });
 	w.run_until(c_new);
 	const auto new_rec = stamp_of("aba");
 	if (check(accepted(c_old) && accepted(del) && accepted(c_new) && old_rec && new_rec, "aba is created, deleted and created again")) {
@@ -364,7 +364,7 @@ void attributes() {
 		const std::string big(::strata::command::max_bytes, 'a');
 		sp::namespace_record placed_huge;
 		const auto r = sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), big);
-		const auto cr = sp::create_namespace(v, "huge", 1, 1, 0, &placed_huge, big);
+		const auto cr = sp::create_namespace(v, "huge", 1, 1, bound, 0, &placed_huge, big);
 		return r.refused && r.refused->result == strata::verdict::invalid && cr.refused && cr.refused->result == strata::verdict::invalid && placed_huge.shards.empty();
 	});
 	check(huge->value && *huge->value, "attributes past the command ceiling are refused invalid at prepare, by replace and by create");
@@ -467,7 +467,7 @@ outcome minority(unsigned voters, std::uint64_t seed) {
 					}
 					if (created.count(r.path) && gen() % 2 == 0) {
 						r.erase = true;
-						r.s = w.submit(*l, [p = r.path](const sp::view& v) { return sp::delete_namespace(v, p); });
+						r.s = w.submit(*l, [p = r.path](const sp::view& v) { return sp::delete_namespace(v, p, no_members(v, p), bound); });
 					} else {
 						r.placed = std::make_shared<sp::namespace_record>();
 						r.s = create(w, *l, r.path, 1 + gen() % 3, std::uint32_t(1 + gen() % 3), r.placed);
