@@ -52,7 +52,15 @@ design review Q4: C-logs 0.011 apply + 0.007 commit, C-wiki 0.023 + 0.029):
 | strata's apply (stage 1, records, inversion) | 0.0022 | 0.0051 |
 | JC's cap today (documents a second if JC ran all the time) | 55k | 19k |
 | JC's cap with the segment build off it | 85k | 40k |
+| The build lane's cap, one build at a time per index | 159k | 37k |
+| The group's cap: JC, and the build lane with JC's claims | 85k | 38k (2 / 0.052) |
 | Measured end to end (4x1000) | 22.4k | 9.2k |
+
+The profile's per-thread figure for C-wiki's JC is 54% of 5.44 s over 50k documents, 0.059 CPU-s
+per 1,000 documents, against the stage table's 0.052 (design review N1). With the same shares
+applied to it, C-wiki's caps are 17k today, 35k for JC with the build off it, 32k for the build
+lane and 34k for the group. The design (`docs/design/parallel-ingest.md`, "Build jobs and
+waits") states both; A5's measurement settles which one holds.
 
 What is left on JC once the build leaves is mostly Xapiand's transaction build: 75% of it on
 C-logs and 70% on C-wiki.
