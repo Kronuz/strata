@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -1168,22 +1169,26 @@ void mid_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
 	replayed(w, x, *floor, before);
 }
 
-// Rows 3-4 and 19 (F2, F4): a kill at each index mutation `n` of the retiring checkpoint, a reopen
-// whose recovery acts on what the caches hold (the set's removals, strata's retention), then a
-// power cut at each end. Both reopens are sound and the last replays.
-void kill_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
-	context = "kill cut, " + disks(one_disk) + ", kill at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+// Rows 3-4 and 19 (F2, F4): a kill before the retiring checkpoint (`n` none: the second's bundle,
+// which omits `up-900`, in the journal drive's cache only) or at each of its index mutations `n`,
+// a reopen whose recovery acts on what the caches hold (the set's removals, then strata's retention
+// through reclaim(), the open's head inherited), then a power cut at each end. Both reopens are
+// sound and the last replays.
+void kill_cut(std::uint64_t seed, bool one_disk, std::optional<std::uint64_t> n, int end) {
+	context = "kill cut, " + disks(one_disk) + ", kill " + (n ? "at index mutation " + std::to_string(*n) : std::string("before the retiring checkpoint")) + ", " + cut_ends[end] +
+		", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
 	const auto floor = retiring(w, x, gen);
 	if (!floor) { return; }
-	retiring_checkpoint(w, x, n);
+	if (n) { retiring_checkpoint(w, x, *n); }
 	w.shut(x, false);
 	x.dir_disk.power_on();
 	w.boot(x);
 	if (!check(opened(w, x), "the group opens after the kill: " + error_of(x.p->opening))) { return; }
-	for (int i = 0; i < 2000; ++i) { w.step(); }  // the reopen's retention and releases
+	for (int i = 0; i < 2000; ++i) { w.step(); }  // the reopen's releases
+	x.p->g->strata().reclaim(~std::uint64_t(0));  // the open's retention, before any commit (row 19)
 	const auto before = cut_past(w, x, end, *floor);
 	++cases;
 	if (!check(opened(w, x), "the group opens after the cut: " + error_of(x.p->opening))) { return; }
@@ -1216,10 +1221,12 @@ void quarantine_cut(std::uint64_t seed, bool one_disk, int end) {
 	flush_both(x);  // the damage durable: only the open's own writes are in the caches
 	w.boot(x);
 	if (!check(opened(w, x, true) && x.p->g->damaged(), "the damaged replica opens damaged: " + error_of(x.p->opening))) { return; }
+	const auto reason = x.p->g->damage_reason();  // the marker's text
 	cut_at(w, x, end);
 	++cases;
 	if (!check(opened(w, x, true), "the damaged replica reopens after a power cut: " + error_of(x.p->opening))) { return; }
-	check(x.p->g->damaged() && !x.p->g->damage_reason().empty(), "the reopened replica is still damaged, with its reason: '" + x.p->g->damage_reason() + "'");
+	check(x.p->g->damaged() && x.p->g->damage_reason() == reason,
+		"the reopened replica is still damaged, with the marker's reason: " + std::to_string(x.p->g->damage_reason().size()) + " bytes, '" + x.p->g->damage_reason() + "'");
 }
 
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
@@ -1577,7 +1584,7 @@ int main(int argc, char** argv) {
 	// The removals' cut cases (group-close.md, "Every removal and rename"), seeds 1 to N, one disk
 	// and two, each end: `retire-cut [N]` (default 8) after the second and the third checkpoint;
 	// `mid-cut [N]` and `kill-cut [N]` (default 4) at each index mutation of the retiring
-	// checkpoint and after its end; `quarantine-cut [N]` (default 8).
+	// checkpoint and after its end, `kill-cut` also before it; `quarantine-cut [N]` (default 8).
 	if (only == "retire-cut" || only == "mid-cut" || only == "kill-cut" || only == "quarantine-cut") {
 		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : only == "retire-cut" || only == "quarantine-cut" ? 8 : 4;
 		failures_shown = failures_fatal = 1000000;
@@ -1591,6 +1598,7 @@ int main(int argc, char** argv) {
 					} else if (only == "quarantine-cut") {
 						quarantine_cut(seed, one_disk, end);
 					} else {
+						if (only == "kill-cut") { kill_cut(seed, one_disk, std::nullopt, end); }
 						for (std::uint64_t k = 0; k <= total; ++k) {
 							if (only == "mid-cut") {
 								mid_cut(seed, one_disk, k, end);

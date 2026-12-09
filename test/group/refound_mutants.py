@@ -20,6 +20,8 @@ REFOUND = "include/strata/group/refound.hh"
 MARKER = "include/strata/group/refound_marker.hh"
 GROUP = "include/strata/group/group.hh"
 INSTALL = "include/strata/group/install.hh"
+REPAIR = "include/strata/group/repair.hh"
+STORAGE = "include/strata/core/index_storage.hh"
 TARGET = "group_refound_test"
 JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
 
@@ -61,6 +63,32 @@ MUTANTS = {
     # names a removed file (damaged).
     "retire-unflushed": ("retire-cut 4", [(GROUP,
         "\t\tthrough = std::min(through, journal_flushed_.load());\n", "")]),
+    # Removals row 3 (F2): a kill's reopen removes the set names its restored bundle omits with that
+    # bundle in the journal drive's cache only: a cut that loses it restores one that names a
+    # removed file (damaged).
+    "recover-unflushed": ("kill-cut 4", [(GROUP,
+        "\t\t\tfiles_.recover(b.files, [this] { flush_journal(); });\n", "\t\t\tfiles_.recover(b.files);\n")]),
+    # Removals rows 5-9 (F3): the damage marker's reason synced, not ordered ahead of its rename: a
+    # cut keeps the marker without its reason.
+    "damage-reason-unordered": ("quarantine-cut 64", [(REPAIR,
+        "\t\tkronuz::journal::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",
+        "\t\tf->sync();\n")]),
+    # Removals rows 5-6 (F3): the damage marker's rename not ordered ahead of the quarantine's
+    # set-aside renames: a cut keeps them and loses the marker (refused: the index is older than
+    # the journal).
+    "damage-rename-unordered": ("quarantine-cut 32", [(REPAIR,
+        "\tdir.replace(d::marker_tmp, d::marker);\n\tdir.order_files_and_directory({});\n",
+        "\tdir.replace(d::marker_tmp, d::marker);\n")]),
+    # Removals rows 16-18 (F4): strata's reclaim removes what an edit dropped with the edit only
+    # synced, not ordered ahead: a cut keeps the removal and loses the edit (damaged). Also kills
+    # `release-cut 64` (the superseded release's reclaim, which the damage check sees: F5).
+    "reclaim-unordered": ("mid-cut 4", [(STORAGE,
+        "\tif (!reclaim_.empty() && bytes && !order_reclaim()) { return 0; }\n", "")]),
+    # Removals row 19 (F4): retention's gate syncs the open's inherited head, not ordering it ahead
+    # of the removals it allows (and reclaim takes it as ordered): a cut keeps a removal and loses
+    # the head (damaged).
+    "inherited-unordered": ("kill-cut 4", [(STORAGE,
+        "\t\t\tio_->order_files_and_directory({&f, 1});\n", "\t\t\tio_->sync_files_and_directory({&f, 1});\n")]),
     # D197: a learner's complete stage left in the index drive's cache when it answers validated,
     # so consensus records the image as the journal's base: a cut loses the stage (index older).
     "install-unflushed": ("release-cut 2", [(GROUP,
