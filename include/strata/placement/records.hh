@@ -8,11 +8,11 @@
 //   "N" + id (8 B, BE)   a node: name, addresses, certificate pin, state, directory version, attributes
 //   "P" + path           a namespace (one per index), each `/` stored as byte 0: rf, settings
 //                        version, per shard its group id, incarnation and members (the first
-//                        the preferred leader)
+//                        the preferred leader), the application's attributes
 //   "S"                  the cluster settings repair reads: replace_after
 //   "V" + node + group   a pending leave (8 B each, BE): kind, member incarnation, path
 //
-// A value is a format byte, then LEB128 integers in their shortest form and byte strings as a
+// A value is a format byte (a namespace's 2 when it carries attributes), then LEB128 integers in their shortest form and byte strings as a
 // length and bytes; a decoder bounds every count by the bytes left, refuses trailing bytes and
 // throws corrupt_record on any other input.
 #pragma once
@@ -55,6 +55,11 @@ inline constexpr char path = 'P';
 inline constexpr char settings = 'S';
 inline constexpr char leave = 'V';
 }  // namespace tag
+
+// A namespace record with attributes: format 1 bytes, then the attributes, never empty. A
+// record without attributes keeps format 1, so each record has one encoding and records
+// written before attributes read as records without them.
+inline constexpr std::uint8_t namespace_attributes_format = 2;
 
 // The longest path: strata's key limit less the tag byte.
 inline constexpr std::size_t max_path = format::max_term_bytes - 1;
@@ -211,6 +216,7 @@ struct namespace_record {
 	std::uint32_t rf = 1;  // data replicas wanted; a shard runs short when nodes are fewer (D7)
 	std::uint64_t settings_version = 0;
 	std::vector<shard> shards;
+	std::string attributes;  // the application's (Xapiand's index schema); root.hh's replace_attributes changes them
 	bool operator==(const namespace_record&) const = default;
 };
 
@@ -367,7 +373,7 @@ inline load_record decode_load(std::string_view in) {
 }
 
 inline std::string encode(const namespace_record& ns) {
-	std::string out(1, char(record_format));
+	std::string out(1, char(ns.attributes.empty() ? record_format : namespace_attributes_format));
 	codec::put(out, std::uint64_t(ns.rf));
 	codec::put(out, ns.settings_version);
 	codec::put(out, std::uint64_t(ns.shards.size()));
@@ -380,11 +386,13 @@ inline std::string encode(const namespace_record& ns) {
 			out.push_back(char(m.role));
 		}
 	}
+	if (!ns.attributes.empty()) { codec::put(out, ns.attributes); }
 	return out;
 }
 inline namespace_record decode_namespace(std::string_view in) {
 	codec::reader r{in, "namespace record"};
-	r.format();
+	const auto f = r.byte();
+	if (f != record_format && f != namespace_attributes_format) { r.fail("unknown format"); }
 	namespace_record ns;
 	ns.rf = r.number<std::uint32_t>();
 	if (ns.rf == 0) { r.fail("rf 0"); }
@@ -412,6 +420,10 @@ inline namespace_record decode_namespace(std::string_view in) {
 				if (s.members[i].node == s.members[k].node) { r.fail("a node twice in a shard"); }
 			}
 		}
+	}
+	if (f == namespace_attributes_format) {
+		ns.attributes = r.bytes();
+		if (ns.attributes.empty()) { r.fail("empty attributes in format 2"); }
 	}
 	r.end();
 	return ns;

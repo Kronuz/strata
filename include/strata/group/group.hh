@@ -12,6 +12,7 @@
 #include "strata/group/bundle.hh"
 #include "strata/group/file_set.hh"
 #include "strata/group/install.hh"
+#include "strata/group/refound_marker.hh"
 #include "strata/group/repair.hh"
 
 #include "consensus/driver.h"
@@ -219,7 +220,7 @@ public:
 	// file set shares under its prefix; the host closes both after the group's close. The chore
 	// runs apply, the capture, the checkpoint's syncs and commit, and recovery, one item at a time.
 	group(loop& l, config c, jn::IO& directory, index_type& index, App& app, task::scheduler_ref chore)
-		: loop_(&l), id_(c.id), log_bound_(cs::checkpoint_detail::maximum_size(c.options.limits)), replacement_pool_(c.options.admission.replacement_pool.logical_bytes),
+		: loop_(&l), id_(c.id), configuration_(c.options.configuration), identity_(c.identity), log_bound_(cs::checkpoint_detail::maximum_size(c.options.limits)), replacement_pool_(c.options.admission.replacement_pool.logical_bytes),
 		  handoff_after_(c.options.timing.election_max * 1'000'000), opening_(std::make_unique<config>(std::move(c))), files_(directory), app_(&app), chore_(chore), ix_(&index) {
 		handoff_.self = this;
 		handoff_.fire = &handoff_fired;
@@ -238,14 +239,18 @@ public:
 
 	cs::GroupId id() const noexcept { return id_; }
 	loop& owner() const noexcept { return *loop_; }
+	// The identities it opened with: the configuration's (cluster, configuration, local) and the
+	// journal group's.
+	const cs::FixedConfiguration& configuration() const noexcept { return configuration_; }
+	const jn::Identity& identity() const noexcept { return identity_; }
 
 	// Opens the group: joins the loop's table, then recovers it when the host's table holds it,
 	// else creates it. A bounded group (damage to its log) recovers too: the Store loses it and the
-	// open fails (journal's lost-bound.md). On the loop. A failed open fences the group, closes its row,
-	// so the id opens again on this Driver, and tears down as close() does before it throws. Started on the loop,
-	// its Driver call enters before a request started after it, which so rides the reopen's turn
-	// (consensus quiescence.md).
-	task::task<void> open() {
+	// open fails (journal's lost-bound.md). On the loop. A failed open fences the group, closes its row
+	// in `teardown`'s mode (docs/mechanisms/group-close.md), so the id opens again on this Driver, and
+	// tears down as close() does before it throws. Started on the loop, its Driver call enters before a
+	// request started after it, which so rides the reopen's turn (consensus quiescence.md).
+	task::task<void> open(cs::Close teardown = cs::Close::now) {
 		if (task::current() != loop_->scheduler()) { co_await task::schedule_on{loop_->scheduler()}; }
 		if (!opening_) { throw std::logic_error("strata::group: the group was opened"); }
 		loop_->attach(id_, *this);  // another group with this id: refused, nothing begun
@@ -259,10 +264,27 @@ public:
 			// The binding (D2), read before the journal is: what the recovered log must hold.
 			opening_binding b;
 			co_await on_chore([&] { b = binding(); });
+			const bool marked = b.marker.has_value();
+			if (marked) {
+				refound_rules(*b.marker);
+				opening_->closed.reset();  // one kept by id names the old group's identity
+			}
 			// Recovery goes first: the ranges Core delivers meanwhile wait behind it.
 			hold_.store(true);
 			std::optional<bundle> restored;
-			if (const auto status = loop_->host().status(id_); status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
+			bool founded = false;
+			const auto status = loop_->host().status(id_);
+			if (marked && status == jn::GroupStatus::none) {
+				// Rule 3: the found at the marker's bundle, strata's head on it, else nothing written.
+				auto base = decode(b.marker->bundle);
+				if (b.head != cs::LogBoundary{base.position, base.term}) {
+					throw group_fenced("strata::group: strata's durable head (" + std::to_string(b.head.index) + ", term " + std::to_string(b.head.term) +
+						") is not the re-found's base (" + std::to_string(base.position) + ", term " + std::to_string(base.term) + "): put its index back");
+				}
+				co_await driver.create_from_capture(id_, opening_->identity, source{b.marker->bundle, 0, base.position, base.term, 0}, base.term + refound_term_shift);
+				restored = std::move(base);
+				founded = true;
+			} else if (status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
 				// With the last close's record, a matching one resumes its term with no election.
 				// The gate refuses before Start, so a refused journal stays as recovered (D3).
 				try {
@@ -282,9 +304,16 @@ public:
 				co_await driver.create(id_, opening_->identity);
 			}
 			co_await on_chore(
-				[this, b = std::move(restored)]() mutable {
+				[this, b = std::move(restored), marked, founded]() mutable {
 					try {
 						recover(std::move(b));
+						// The new group whole, then the marker goes, before any range applies (D3). A
+						// found that returned is durable, the old group's delete with it (journal's
+						// Store::found flushes the device); one recovered after a cut may be cached.
+						if (marked) {
+							if (!founded) { loop_->host().flush_device(); }
+							remove_marker(files_.io());
+						}
 					} catch (...) {
 						fence_local(error_text(std::current_exception()));  // before any range applies
 						throw;
@@ -306,7 +335,7 @@ public:
 		// then refuses ("open on this Driver").
 		if (row) {
 			try {
-				co_await driver.close(id_);
+				co_await driver.close(id_, teardown);
 			} catch (...) {}
 		}
 		co_await leave();
@@ -376,8 +405,10 @@ public:
 	// The teardown always runs: a fenced group publishes nothing and throws group_fenced, a
 	// failed checkpoint throws its error, and either way its log and last bundle stand. On return
 	// the chore is idle and the group touches neither the index nor the directory again (both stay
-	// the host's, D169); a second close returns at once.
-	task::task<void> close() {
+	// the host's, D169); a second close returns at once. `mode` is the Store's close: Close::now commits
+	// the host's table record before the close returns, Close::deferred stages it for
+	// Host::commit_closes (docs/mechanisms/group-close.md).
+	task::task<void> close(cs::Close mode = cs::Close::now) {
 		closing_.store(true);
 		auto serial = co_await checkpoints_.lock();
 		if (torn_down()) { co_return; }
@@ -397,7 +428,7 @@ public:
 		}
 		co_await task::schedule_on{loop_->scheduler()};
 		try {
-			co_await loop_->driver().close(id_);
+			co_await loop_->driver().close(id_, mode);
 		} catch (...) {
 			if (!failed) { failed = std::current_exception(); }
 		}
@@ -418,8 +449,8 @@ public:
 	// open() and close() for a synchronous host (the catalog's open_payload and close_payload):
 	// block the calling thread until they end. The caller must be none of what they wait on: the
 	// loop, the group's chore, or a holder of the index's write lease, which apply and commit take.
-	void open_blocking() { blocking(open(), "open"); }
-	void close_blocking() { blocking(close(), "close"); }
+	void open_blocking(cs::Close teardown = cs::Close::now) { blocking(open(teardown), "open"); }
+	void close_blocking(cs::Close mode = cs::Close::now) { blocking(close(mode), "close"); }
 
 	// The host freed space: a stalled apply retries.
 	void resume() {
@@ -495,6 +526,10 @@ public:
 	// consensus's closed state (RFTCLOS1) at the close, if it rested: the host hands it to the
 	// reopen's config.closed, so the reopened replica resumes its term (quiescence.md).
 	const std::optional<std::string>& closed_record() const noexcept { return closed_record_; }
+	// From here each checkpoint flushes the journal's device before its strata commit, so the log
+	// through P_b settles before the index names it, and the index's device after it, so the
+	// close's table record never forgets a log the index lacks (the re-found's close, refound.md D3).
+	void flush_around_commits() noexcept { flush_around_.store(true); }
 	files::position durable_head() const noexcept { return head_; }
 
 	// --- the loop's notices ---------------------------------------------------------------
@@ -1159,6 +1194,21 @@ private:
 			return step::done;
 		};
 	}
+	// A bundle's bytes as consensus's capture: a checkpoint's, or the re-found's base.
+	struct source {
+		std::string bytes;
+		std::size_t at = 0;
+		cs::Index through;
+		cs::Term term;
+		std::uint64_t epoch;
+		cs::CaptureMetadata metadata() const { return {0, through, term, epoch}; }
+		std::size_t read(std::span<char> out) {
+			const auto n = std::min(out.size(), bytes.size() - at);
+			std::copy_n(bytes.data() + at, n, out.data());
+			at += n;
+			return n;
+		}
+	};
 	// A checkpoint, its serializer held. The close tears down under it, so a checkpoint after the
 	// teardown is refused at its capture (`closed`) and none is torn down mid-way.
 	task::task<cs::CheckpointPublished> checkpoint_held(task::cancel_token token = {}) {
@@ -1172,20 +1222,6 @@ private:
 			if (!damaged_.load()) { fence(error_text(made.failed)); }
 			std::rethrow_exception(made.failed);
 		}
-		struct source {
-			std::string bytes;
-			std::size_t at = 0;
-			cs::Index through;
-			cs::Term term;
-			std::uint64_t epoch;
-			cs::CaptureMetadata metadata() const { return {0, through, term, epoch}; }
-			std::size_t read(std::span<char> out) {
-				const auto n = std::min(out.size(), bytes.size() - at);
-				std::copy_n(bytes.data() + at, n, out.data());
-				at += n;
-				return n;
-			}
-		};
 		const auto cap = made.bytes.size();
 		// consensus refuses a checkpoint past a Sending flight's bundle (Busy): the publication
 		// waits for the next release and retries the same bundle, its pin kept (D5).
@@ -1226,8 +1262,10 @@ private:
 	// of the bundle (make_pin's checkpoint commits and pins it).
 	void sync_and_commit(const bundle& b) {
 		files_.sync(b.files);
+		if (flush_around_.load()) { loop_->host().flush_device(); }
 		if (!pin_wanted(b)) {
 			ix_->commit();
+			if (flush_around_.load()) { files_.io().flush_device(); }
 			return;
 		}
 		std::shared_ptr<pinned> p;
@@ -1240,6 +1278,7 @@ private:
 			if (damage(e) && become_damaged("strata::group: the checkpoint's pin met damage: " + error_text(e))) { throw replica_damaged(error_text(e)); }
 			throw;
 		}
+		if (flush_around_.load()) { files_.io().flush_device(); }
 		std::lock_guard lock(mu_);
 		made_sources().pins.emplace(b.position, std::move(p));
 	}
@@ -1253,15 +1292,46 @@ private:
 		cs::LogBoundary head{0, 0};
 		std::vector<cs::LogBoundary> accept;
 		bool damaged = false;
+		std::optional<refound_marker> marker;  // a re-found's, until the target's open unlinks it
 	};
 	opening_binding binding() {
 		opening_binding b;
 		b.head = {ix_->applied().index, ix_->applied_term()};
+		b.marker = read_marker(files_.io());
 		b.damaged = marked_damaged(files_.io());
 		if (b.damaged) { return b; }
 		b.accept.push_back(b.head);
 		if (auto s = staged(files_.io()); s && s->base.position > b.head.index) { b.accept.push_back({s->base.position, s->base.term}); }
 		return b;
+	}
+	// The open's rules 1 and 2 with a re-found's marker (refound.md), and the old group still held
+	// at the marker's incarnation under this id, which refound_finish leaves first. On the loop.
+	void refound_rules(const refound_marker& m) const {
+		const auto hex = [](const auto& bytes) {
+			static constexpr char digits[] = "0123456789abcdef";
+			std::string out;
+			for (const char c : bytes) {
+				out.push_back(digits[(static_cast<unsigned char>(c) >> 4) & 0xf]);
+				out.push_back(digits[static_cast<unsigned char>(c) & 0xf]);
+			}
+			return out;
+		};
+		const auto named = [&](const cs::Identity& cluster, const cs::Identity& configuration, cs::NodeId local, const jn::Identity& journal) {
+			return "cluster " + hex(cluster) + ", configuration " + hex(configuration) + ", local " + std::to_string(local) + ", journal " + hex(journal);
+		};
+		if (m.target != id_) {
+			throw group_fenced("strata::group: group " + std::to_string(id_) + " was re-founded as group " + std::to_string(m.target) + " of cluster " + hex(m.cluster));
+		}
+		if (m.cluster != configuration_.cluster || m.configuration != configuration_.configuration || m.local != configuration_.local || m.identity != identity_) {
+			throw group_fenced("strata::group: the open's identities (" + named(configuration_.cluster, configuration_.configuration, configuration_.local, identity_) +
+				") differ from the re-found marker's (" + named(m.cluster, m.configuration, m.local, m.identity) + ")");
+		}
+		if (m.old_id == id_ && loop_->host().status(id_) != jn::GroupStatus::none) {
+			if (const auto e = loop_->host().entry(id_); e && e->incarnation == m.old_incarnation) {
+				throw group_fenced("strata::group: the host still holds the re-found's old group " + std::to_string(id_) + " at incarnation " + std::to_string(m.old_incarnation) +
+					": refound_finish leaves it first");
+			}
+		}
 	}
 	// The gate's refusal, naming H, the log's base and last, and the remedy (D6).
 	static std::string refusal(const opening_binding& b, const cs::recover_refused& r) {
@@ -1886,6 +1956,8 @@ private:
 
 	loop* loop_;
 	cs::GroupId id_;
+	cs::FixedConfiguration configuration_;  // the open's: its identities and local member
+	jn::Identity identity_;
 	std::size_t log_bound_;            // the checkpoint's least reservation past its bundle
 	std::uint64_t replacement_pool_;   // the admission's pool that reservation comes from
 	std::uint64_t handoff_after_;      // one election timeout, ns: a stalled leader's hand-off
@@ -1911,7 +1983,7 @@ private:
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
 	bool running_ = false, stalled_ = false, closed_ = false;  // closed_: torn down, chore items refused
-	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
+	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false}, flush_around_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer

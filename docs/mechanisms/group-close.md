@@ -1,0 +1,108 @@
+# A group's close and its mode
+
+`strata::group::close(mode)` (`include/strata/group/group.hh`) ends a replica's life on its loop:
+it refuses new proposals, checkpoints until a bundle covers the commit index, keeps consensus's
+closed state for a reopen in the same process (`closed_record()`, RFTCLOS1), closes the consensus
+row with `Driver::close(id, mode)`, releases its install pins and leaves the loop's table
+([replication-group.md](replication-group.md), Close). The mode is journal's `Close`, which
+consensus passes unchanged to the Store's close (`close_store`, consensus:ba2ab65):
+
+| Mode | The host's table record | When the close returns |
+|---|---|---|
+| `Close::now` (the default) | committed by the close, one table commit per close | the group is closed in the table and its log forgotten |
+| `Close::deferred` | staged on the host; `Host::commit_closes()` commits every staged record in one table commit | the group is still open in the table, its records in the log |
+
+A deferred close is for a host that closes many groups at once (Xapiand's Stop 3,
+Xapiand docs/mechanisms/clean-close.md (c)): each close writes and syncs nothing of its own when the
+group is clean, and one `commit_closes()` on the loop that owns the groups commits them all.
+journal's `docs/mechanisms/clean-close.md` has the staged window's rules: a reopen withdraws the
+staged record, a park skips it, and a delete, a loss or a close made now replaces it.
+
+## The close paths
+
+Every path that closes a consensus row passes the mode its caller names; the forms with no mode
+keep `Close::now`.
+
+| Path | Mode passed to `Driver::close` |
+|---|---|
+| `group::close(mode)`, on the loop | `mode` |
+| `group::close_blocking(mode)`, from a thread that is not the loop, the chore or the write lease's holder | `mode` |
+| a failed `group::open(teardown)` or `open_blocking(teardown)`: the teardown closes the row before the open throws | `teardown` |
+| `witness::close(mode)` | `mode` |
+| a failed `witness::open(teardown)` | `teardown` |
+
+A second `group::close` returns at once once the first tore down, so the first close's mode is the
+one the Store receives. Consensus joins two closes of one row that are both pending before its Store
+closes: the record is committed now if any of them asks for it.
+
+## What reaches the Store
+
+The mode matters only when the close reaches the Store's close. consensus's Worker closes its Store
+into the table when the log after the group's checkpoint holds nothing a recovery needs beyond the
+closed record (consensus `docs/mechanisms/lazy-noop.md`):
+
+- its checkpoint covers every batch: the record carries no hard state;
+- or only hard state follows it (a lazy leader's ballot), or, for a group created and never
+  written, its founding record (the options' own, RFTINIT2) and the ballot: the record carries
+  the closed hard state, RFTHARD2 (term, vote, commit and the CRC32C of the group's fixed
+  configuration, 40 bytes).
+
+Otherwise (a fenced Worker, a refused recovery, a log change after the checkpoint, a founding
+override, a group created from a capture and never published) the Store writes no record in any
+mode: the group is released and its records stay in the log for the next recovery.
+
+A failed open reaches the Store only when consensus recovered the group and strata's recovery then
+failed (the application state, the file set or the index): consensus's refusals (the recover gate,
+a configuration that does not match) fence the Worker first.
+
+## What a close writes, in each mode
+
+Measured by `group_close_mode_test modes` on faultfs, which counts every sync and mutation of the
+journal host's device and of the group's directory (index and file set), for a lone voter that
+leads and can close (its ballot durable):
+
+| The group at the close | Mode | Host syncs | Host mutations | Directory syncs | Directory mutations |
+|---|---|---|---|---|---|
+| created, never written | now | 2 | 6 | 0 | 0 |
+| created, never written | deferred | 0 | 0 | 0 | 0 |
+| written and checkpointed | now | 2 | 6 | 0 | 0 |
+| written and checkpointed | deferred | 0 | 0 | 0 | 0 |
+| written past its checkpoint | now | 11 | 28 | 8 | 14 |
+| written past its checkpoint | deferred | 9 | 22 | 8 | 14 |
+
+A clean group's deferred close writes nothing: strata's checkpoint loop finds the bundle already
+covering the commit index, and the record waits on the host. A group written past its checkpoint
+checkpoints in both modes (the same directory syncs); the mode changes only the table record.
+`commit_closes()` then commits the six staged records in one table commit: 7 host syncs and 31
+mutations, one sync per table shard it touches (six here) and one for the table, where six closes
+made now sync 12.
+
+The counts are macOS's (faultfs in completion's full flush mode); the test checks the zeros and the
+relations (a deferred clean close writes nothing, a close made now adds one table record's syncs,
+a dirty close's directory syncs do not depend on the mode, one `commit_closes()` syncs at most one
+more than the records it commits), so the rows hold on every platform CI runs.
+
+## A created, never-written group
+
+A group created in this process and closed before its first write closes over its founding record:
+the table record holds the ballot's hard state under RFTHARD2, and the log forgets the founding
+record and the ballot. What each open finds afterwards:
+
+| After the close | Same configuration | Another configuration (identity or cluster) |
+|---|---|---|
+| same process, with `closed_record()` | resumes the closed term, no election, nothing applied | not reached |
+| new process | recovers the founding membership from the options and hard state T from the record, elects T+1 lazily | refused: `stored fixed configuration does not match` |
+| kill -9 after a close made now | the same as a new process | the same |
+| kill -9 after a deferred close, before `commit_closes()` | the table holds the group open and the log its founding record and ballot T: the same state, elected T+1 | refused by the founding record, with the same error |
+
+## Tests
+
+`test/group/group_close_mode_test.cc`:
+
+- `modes`: each mode through `close()` and `close_blocking()` (with no mode, `now`, `deferred`) for
+  the three groups above, the Store's record read from the host's table and the syncs and
+  mutations as values; one `commit_closes()` for every staged record; a failed open's teardown in
+  each mode (the reopen's state does not decode after consensus recovered the group); a witness's
+  close in each mode, and a witness's refused open, whose fenced Worker writes no record.
+- `created`: the table above, each row by value, for a close made now and a deferred close, with
+  and without a kill -9 after it returned.

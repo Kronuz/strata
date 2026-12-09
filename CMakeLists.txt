@@ -8,7 +8,7 @@ include(FetchContent)
 set(TASK_ASIO OFF CACHE BOOL "" FORCE)
 # Each building block is pinned to the commit its Phase 1 gate numbers were measured at.
 FetchContent_Declare(fst GIT_REPOSITORY https://github.com/Kronuz/fst.git GIT_TAG 7338f564f7c1c6c67e9f0cc8040d68e466592fb3)
-FetchContent_Declare(task GIT_REPOSITORY https://github.com/Kronuz/task.git GIT_TAG 95798a02f68c86f070401329a05c78d326ac2579)
+FetchContent_Declare(task GIT_REPOSITORY https://github.com/Kronuz/task.git GIT_TAG 477a7d3f15a8951f2047616b834753177d838a8b)
 FetchContent_Declare(hashes GIT_REPOSITORY https://github.com/Kronuz/hashes.git GIT_TAG e3bf5b6167775f26dd14f89f210f687b0253241b)
 FetchContent_Declare(crc32c GIT_REPOSITORY https://github.com/Kronuz/crc32c.git GIT_TAG 0d5460d277170e92f33ffc148746f1a7c03eabe1)
 FetchContent_Declare(termdict GIT_REPOSITORY https://github.com/Kronuz/termdict.git GIT_TAG d7f5954ae84177c1587cc69a16a18d7911ee0501)
@@ -27,14 +27,14 @@ FetchContent_Declare(fusefilter GIT_REPOSITORY https://github.com/Kronuz/fusefil
 # coroutine seam, is what journal's turn driver runs on (no Asio).
 set(COMPLETION_TASK ON CACHE BOOL "" FORCE)
 set(COMPLETION_ASIO OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG d8b538c6778f0a1b969e42c8428995d1d29d4731)
+FetchContent_Declare(completion GIT_REPOSITORY https://github.com/Kronuz/completion.git GIT_TAG 9ca83cca400ee5318f74aa480b56a4b9d4ff48ec)
 # The manifest log's block framing (manifest-log D2), and the turn log, its driver and host that a
 # logged index writes through (standalone-turn-log D1); strata::group runs on the drivers.
-FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG 9c7e31cd1c69312b93eb45f3f349d39a81b2e3cb)
+FetchContent_Declare(journal GIT_REPOSITORY https://github.com/Kronuz/journal.git GIT_TAG 804b671bed1e70bdd5b331c71c75c195f1e4b27a)
 # Background work's threaded executor: one WorkPool per node, a WorkGroup per index.
 FetchContent_Declare(workpool GIT_REPOSITORY https://github.com/Kronuz/workpool.git GIT_TAG 640c66bfebccae811377670a265b62f4878ede8a)
 # strata::group's replication: consensus's Driver (docs/DRIVER.md, contract consensus:driver).
-FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG deb12f7b0b1d0ca7c531148f73230ceb6cf68fa3)
+FetchContent_Declare(consensus GIT_REPOSITORY https://github.com/Kronuz/consensus.git GIT_TAG f6bc2785c1a04bacb9a856ef65f79a0012dde6b4)
 # fst is termdict's; strata pins it so the dictionary's bytes do not drift.
 FetchContent_MakeAvailable(fst task hashes crc32c residency varint termdict compressors fusefilter completion workpool journal consensus)
 
@@ -101,7 +101,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   enable_testing()
   # faultlab's faultfs, the crash model the tests and benches run on (faultlab/faultfs.h); it
   # reuses the completion target declared above. Every target here links it.
-  FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG e3fcfe3ca197d40e53371dffee1497708fc438b5)
+  FetchContent_Declare(faultlab GIT_REPOSITORY https://github.com/Kronuz/faultlab.git GIT_TAG 0d1d33d663ad17e1b5c1c22dcc3072eb33fb3dc9)
   FetchContent_MakeAvailable(faultlab)
   link_libraries(faultlab::faultlab)
   add_executable(fields_test test/fields_test.cc)
@@ -140,6 +140,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # A damaged segment found at open: eager_segments maps every segment there.
   add_test(NAME group_repair_eager COMMAND group_repair_test segment)
   set_tests_properties(group_repair_eager PROPERTIES TIMEOUT 300 ENVIRONMENT STRATA_EAGER_SEGMENTS=1)
+  # The re-found through its marker; R's refusals change nothing (docs/design/refound.md, C4).
+  add_executable(group_refound_test test/group/refound_test.cc)
+  target_link_libraries(group_refound_test PRIVATE strata::group)
+  add_test(NAME group_refound COMMAND group_refound_test)
+  set_tests_properties(group_refound PROPERTIES TIMEOUT 600)
+  # C1: a crash at every write of the re-found and the target's open, per flush mode.
+  foreach(mode full plain)
+    add_test(NAME group_refound_crash_${mode} COMMAND group_refound_test crash ${mode})
+    set_tests_properties(group_refound_crash_${mode} PROPERTIES TIMEOUT 1800)
+  endforeach()
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
@@ -162,6 +172,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(group_checkpoint_latency_base BEFORE PRIVATE ${STRATA_GROUP_BENCH_BASE})
     target_link_libraries(group_checkpoint_latency_base PRIVATE strata::group)
   endif()
+  # The re-found's cost (docs/design/refound.md, C6): lone voters re-founded on real directories.
+  add_executable(refound_cost bench/refound/refound_cost.cc)
+  target_link_libraries(refound_cost PRIVATE strata::group)
   # What an idle open group holds, on real directories (A6); frames counted, the frame pool off
   # so a freed frame leaves the heap count (the pool's cache is per thread, not per group).
   add_executable(group_footprint_test test/group/footprint_test.cc)
@@ -188,6 +201,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME group_lifetime COMMAND group_lifetime_test)
   set_tests_properties(group_lifetime PROPERTIES TIMEOUT 1500)
   add_test(NAME group_lifetime_reopen_turn COMMAND group_lifetime_test reopen-turn)
+  # A group's close in the mode its caller names (docs/mechanisms/group-close.md).
+  add_executable(group_close_mode_test test/group/group_close_mode_test.cc)
+  target_link_libraries(group_close_mode_test PRIVATE strata::group)
+  foreach(case modes created)
+    add_test(NAME group_close_mode_${case} COMMAND group_close_mode_test ${case})
+    set_tests_properties(group_close_mode_${case} PROPERTIES TIMEOUT 300)
+  endforeach()
   # A group on its catalog slot's index: the borrow, close_payload outside the lease, and each
   # close and failed open through the catalog (D169), one test per case.
   add_executable(group_catalog_test test/group/group_catalog_test.cc)

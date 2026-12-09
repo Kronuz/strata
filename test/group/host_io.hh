@@ -14,7 +14,7 @@ namespace j = kronuz::journal;
 
 class host_io final : public j::IO {
 public:
-	explicit host_io(fl::filesystem& fs) : io_(fs) {}
+	explicit host_io(fl::filesystem& fs, std::string directory = {}) : io_(fs, std::move(directory)) {}
 
 	j::FilesystemClass directory_filesystem() const override { return io_.directory_filesystem(); }
 	j::DirectoryTrust directory_trust() const override { return io_.directory_trust(); }
@@ -31,6 +31,7 @@ public:
 	std::unique_ptr<j::DirectoryCursor> scan_directory() override { return io_.scan_directory(); }
 	std::optional<j::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(n); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	void order_files_and_directory(std::span<j::File* const> files) override { io_.order_files_and_directory(files); }
 
 protected:

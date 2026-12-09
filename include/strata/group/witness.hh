@@ -34,8 +34,8 @@ public:
 	cs::GroupId id() const noexcept { return id_; }
 
 	// Opens the witness's consensus group: recovers it when the host's table holds it, else
-	// creates it. On the loop. A failed open fences it and closes its row.
-	task::task<void> open() {
+	// creates it. On the loop. A failed open fences it and closes its row in `teardown`'s mode.
+	task::task<void> open(cs::Close teardown = cs::Close::now) {
 		if (task::current() != loop_->scheduler()) { co_await task::schedule_on{loop_->scheduler()}; }
 		if (!opening_) { throw std::logic_error("strata::group: the witness was opened"); }
 		auto& driver = loop_->driver();
@@ -56,15 +56,15 @@ public:
 		fence_local(failed);
 		co_await task::schedule_on{loop_->scheduler()};
 		try {
-			co_await loop_->driver().close(id_);
+			co_await loop_->driver().close(id_, teardown);
 		} catch (...) {}
 		std::rethrow_exception(failed);
 	}
 
-	// Closes the consensus group: its records stay in the host's log for a reopen.
-	task::task<void> close() {
+	// Closes the consensus group in `mode`, as group::close does (docs/mechanisms/group-close.md).
+	task::task<void> close(cs::Close mode = cs::Close::now) {
 		if (task::current() != loop_->scheduler()) { co_await task::schedule_on{loop_->scheduler()}; }
-		co_await loop_->driver().close(id_);
+		co_await loop_->driver().close(id_, mode);
 	}
 
 	bool fenced() const noexcept { return fenced_.load(); }

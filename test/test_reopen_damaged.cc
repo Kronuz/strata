@@ -64,6 +64,7 @@ public:
 	std::optional<jr::EntryFootprint> entry_footprint(std::string_view n) override { return io_.entry_footprint(n); }
 	void order_files_and_directory(std::span<jr::File* const> files) override { io_.order_files_and_directory(files); }
 	void sync_directory() override { io_.sync_directory(); }
+	void flush_device() override { io_.flush_device(); }
 	std::unique_ptr<jr::DirectoryCursor> scan_directory() override { return io_.scan_directory(); }
 
 private:
@@ -100,10 +101,16 @@ std::map<std::string, std::string> segments(fl::io& io) {
 	}
 	return out;
 }
-// The segment and offset holding `bytes`.
-std::pair<std::string, std::uint64_t> find(fl::io& io, const std::string& bytes) {
+// Where a group's run of `letter` lies: its segment and the first and last offsets of its bytes.
+// The turn log frames a record, so a 600-byte command is not contiguous on disk.
+struct span_at {
+	std::string segment;
+	std::uint64_t first = 0, last = 0;
+};
+span_at find(fl::io& io, char letter) {
+	const std::string piece(64, letter);
 	for (const auto& [name, data] : segments(io)) {
-		if (auto at = data.find(bytes); at != std::string::npos) { return {name, at}; }
+		if (auto at = data.find(piece); at != std::string::npos) { return {name, at, data.rfind(piece) + piece.size() - 1}; }
 	}
 	return {};
 }
@@ -152,12 +159,13 @@ void build(world& w) {
 	h.turns();
 	c.commit();
 	d.commit();
-	const auto [segment, at] = find(w.hio, run('U'));
-	w.segment = segment;
-	w.at = at + 300;
+	const auto x = find(w.hio, 'U');
+	CHECK(!x.segment.empty());
+	w.segment = x.segment;
+	w.at = x.first + 300;
 	for (char letter : {'C', 'U', 'W'}) {
-		const auto [name, offset] = find(w.hio, run(letter));
-		CHECK(name == segment && offset / block == at / block && (offset + 599) / block == at / block);
+		const auto s = find(w.hio, letter);
+		CHECK(s.segment == x.segment && s.first / block == x.first / block && s.last / block == x.first / block);
 	}
 }
 

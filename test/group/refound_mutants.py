@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Mutants for strata::group's re-found (docs/design/refound.md, C1 to C4).
+
+Each mutant removes one check, flush or order; refound_test's case beside it must fail with it. Usage:
+  test/group/refound_mutants.py BUILD_DIR NAME [CASE ...]   the case's status with the mutant
+  test/group/refound_mutants.py BUILD_DIR --list
+CASE replaces the mutant's own case (refound_test's arguments). BUILD_DIR is configured here
+(Ninja, Release) when it holds no build. group_refound_test is built whole first, then the mutant
+applied, rebuilt and run, and every file restored; a `journal:` file is the build's journal
+source. Exits 0 when the case passes (the mutant survives), the case's nonzero status when it
+fails, and 127 when the build, the mutant or its rebuild fails, so a `campaign job submit
+--fails-without` job passes only on a killed mutant.
+"""
+import pathlib
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+REFOUND = "include/strata/group/refound.hh"
+MARKER = "include/strata/group/refound_marker.hh"
+GROUP = "include/strata/group/group.hh"
+TARGET = "group_refound_test"
+JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
+
+# name: (the case's arguments that kill it, [(file, old, new), ...])
+MUTANTS = {
+    # C1: the close's checkpoint commits strata at P_b with the old log's tail in the drive's cache.
+    "close-unbarriered": ("crash plain", [(GROUP,
+        "\t\tif (flush_around_.load()) { loop_->host().flush_device(); }\n",
+        "")]),
+    # C1: the close's strata commit left in the index drive's cache while the journal's drive
+    # writes the close's record out: the log forgets what the index lacks (index older).
+    "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
+        "\t\t\tif (flush_around_.load()) { files_.io().flush_device(); }\n", ""), (GROUP,
+        "\t\tif (flush_around_.load()) { files_.io().flush_device(); }\n", "")]),
+    # C1: the journal flushed before the close's checkpoints: a write placed during them is past it.
+    "close-flush-early": ("crash plain", [(REFOUND,
+        "\told.flush_around_commits();\n",
+        "\tl.host().flush_device();\n")]),
+    # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
+    # unflushed: a later power cut loses the found with the marker gone.
+    "unlink-unbarriered": ("crash plain kill", [(GROUP,
+        "\t\t\t\t\t\t\tif (!founded) { loop_->host().flush_device(); }\n",
+        "")]),
+    # C1: journal's found not durable on return (its four device flushes gone: the founding table
+    # commits' and its publication turn's), so nothing flushes before the marker's unlink.
+    "found-unflushed": ("crash plain after", [(JOURNAL + "include/journal/host.h",
+        "\t\tfiles.clear();\n\t\tif (founding) { io_->flush_device(); }\n",
+        "\t\tfiles.clear();\n"), (JOURNAL + "include/journal/host.h",
+        "\t\tio_->sync_directory();\n\t\tif (founding) { io_->flush_device(); }\n",
+        "\t\tio_->sync_directory();\n"), (JOURNAL + "include/journal/journal.h",
+        "token, founding_ ? TurnOrder::flushed : TurnOrder::none);", "token, TurnOrder::none);")]),
+    # C1: the marker written without its device flush, then the old group deleted.
+    "marker-unsynced": ("crash plain", [(MARKER,
+        "\tdir.sync_directory();\n\tdir.flush_device();\n",
+        "\tdir.sync_directory();\n")]),
+    # C1: the marker's bytes synced, not ordered ahead of its rename: a plain power cut keeps a torn `rf`.
+    "marker-unordered": ("marker-cut", [(MARKER,
+        "\t\tjn::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",
+        "\t\tf->sync();\n")]),
+    # C1: the old group left before its marker is written.
+    "marker-after-delete": ("crash full kill", [(REFOUND,
+        "\twrite_marker(directory, m);\n\tco_await refound_detail::leave_old(l, m);\n",
+        "\tco_await refound_detail::leave_old(l, m);\n\twrite_marker(directory, m);\n")]),
+    # C1: the marker unlinked before the found is durable.
+    "unlink-before-found": ("crash full kill", [(GROUP,
+        "\t\t\t\tco_await driver.create_from_capture(",
+        "\t\t\t\tco_await on_chore([&] { remove_marker(files_.io()); });\n\t\t\t\tco_await driver.create_from_capture(")]),
+    # C1, chained ids: refound_finish leaves the old id whatever group the host holds there.
+    "id-only": ("chained", [(REFOUND,
+        " && entry && entry->incarnation == m.old_incarnation) { co_await",
+        " && entry) { co_await")]),
+    # C3: the found stores no artifact; the target opens from the marker, a restart from nothing.
+    "found-empty": ("records", [(GROUP,
+        "source{b.marker->bundle, 0, base.position, base.term, 0}",
+        "source{std::string(), 0, base.position, base.term, 0}")]),
+    # C3: the close-at-bundle check goes: a close that left a `none` write past it is marked.
+    "marker-on-released": ("released", [(REFOUND,
+        "\tif (l.host().status(old.id()) != jn::GroupStatus::closed || !entry || !old.closed_record() || old.strata().applied().index != b.position ||\n\t\told.strata().applied_term() != b.term) {\n",
+        "\tif (!entry) {\n")]),
+    # C2 (b): R's identity check gone and the target given the old identities: the old copy's
+    # hello matches the new group's.
+    "identity-kept": ("old-copy", [(REFOUND,
+        '\tif (theirs.configuration == mine.configuration) { return "the target\'s configuration identity is the old group\'s"; }\n',
+        ""), ("test/group/refound_test.cc",
+        "\tauto target = fresh(gid);\n\tw.shut(x, false);\n",
+        ("\tauto target = fresh(gid);\n\ttarget.options.configuration.cluster = x.p->g->configuration().cluster;\n"
+         "\ttarget.options.configuration.configuration = x.p->g->configuration().configuration;\n\tw.shut(x, false);\n"))]),
+    # The old group's membership goes unchecked: a group of two voters closes and is marked.
+    "voters-unchecked": ("two-voters", [(REFOUND,
+        '\tif (!lone) { return "the group is not a lone voter of this node"; }\n',
+        "")]),
+    # D4's check goes: a target id another group holds is taken, so two shards can swap ids.
+    "target-unchecked": ("held", [(REFOUND,
+        "\tif (target.id != old.id() && (l.host().status(target.id) != jn::GroupStatus::none || l.find(target.id))) {\n",
+        "\tif (false) {\n")]),
+}
+
+
+def build(path):
+    return subprocess.run(["cmake", "--build", str(path), "--target", TARGET, "-j", "4"], capture_output=True, text=True, check=False)
+
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 127
+    out, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+    if name == "--list":
+        print("\n".join(f"{n} ({c})" for n, (c, _) in MUTANTS.items()))
+        return 0
+    if name not in MUTANTS:
+        print(f"no mutant {name!r}", file=sys.stderr)
+        return 127
+    if not (out / "build.ninja").exists():
+        cmd = ["cmake", "-G", "Ninja", "-S", str(ROOT), "-B", str(out), "-DCMAKE_BUILD_TYPE=Release"]
+        if subprocess.run(cmd, capture_output=True, check=False).returncode != 0:
+            return 127
+    whole = build(out)
+    if whole.returncode != 0:
+        print(whole.stdout[-4000:] + whole.stderr[-4000:], file=sys.stderr)
+        return 127
+    case, edits = MUTANTS[name]
+    if len(sys.argv) > 3:
+        case = " ".join(sys.argv[3:])
+    saved = {}
+    try:
+        for file, old, new in edits:
+            f = out / "_deps/journal-src" / file[len(JOURNAL):] if file.startswith(JOURNAL) else ROOT / file
+            saved.setdefault(f, f.read_text())
+            text = f.read_text()
+            if text.count(old) != 1:
+                print(f"mutant {name}: {file} does not hold its text once", file=sys.stderr)
+                return 127
+            f.write_text(text.replace(old, new))
+        built = build(out)
+        if built.returncode != 0:
+            print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
+            return 127
+        run = subprocess.run([str(out / TARGET), *case.split()], check=False)
+        print(f"mutant {name}: {case} {'fails (killed)' if run.returncode else 'passes (survives)'}")
+        return run.returncode
+    finally:
+        for f, text in saved.items():
+            f.write_text(text)
+        build(out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,7 +1,8 @@
 // The root authority on strata::group (quest placement A1): node and namespace records created,
 // read and deleted through the leader's prepared commands, with `twitter` and `twitter/user`
 // distinct; and at 3 and 5 voters, every minority lost at a seeded event while writes run, the
-// survivors electing and taking more writes, with no acknowledged record lost.
+// survivors electing and taking more writes, with no acknowledged record lost. A namespace's
+// attributes replaced on the version its caller read (quest strata-index-attributes A3).
 // `root_group_test [schedules [first]]`; `0` schedules runs the lone-voter cases alone.
 #include "root_world.hh"
 
@@ -195,6 +196,182 @@ void lone() {
 	check(records(l.p->g->strata()) == replay(l.log, l.p->g->applied()), "the root's records equal a replay of its log");
 }
 
+// Two callers that read version v replace a namespace's attributes: exactly one applies, the
+// other is refused naming v + 1 and its retry at v + 1 applies; the record's shards, rf, settings
+// version and the loads stay as they were.
+void attributes() {
+	context = "attributes";
+	world w(1, 1);
+	if (!check(w.settle(), "the root settles")) { return; }
+	auto& l = *w.leader();
+	for (int i = 0; i < 3; ++i) {
+		auto s = add(w, l, "node-" + std::to_string(i));
+		w.run_until(s);
+		check(accepted(s), "node " + std::to_string(i) + " is added");
+	}
+	auto placed = std::make_shared<sp::namespace_record>();
+	auto c = w.submit(l, [placed](const sp::view& v) { return sp::create_namespace(v, "twitter", 2, 2, bound, 9, placed.get()); });
+	w.run_until(c);
+	if (!check(accepted(c), "twitter is created")) { return; }
+	// A create without attributes stores format 1, the bytes a record had before attributes; one
+	// with attributes stores them in the same commit, as format 2.
+	const std::string schema = std::string("{\"id\":\"keyword\"}\0\xff", 18);
+	auto with = std::make_shared<sp::namespace_record>();
+	auto cw = w.submit(l, [with, schema](const sp::view& v) { return sp::create_namespace(v, "indexed", 2, 2, bound, 4, with.get(), schema); });
+	w.run_until(cw);
+	check(accepted(cw) && with->attributes == schema, "a create with attributes is accepted and places them");
+	auto raw = w.read(l, [](const sp::view& v) { return std::pair{v.get(sp::namespace_key("twitter")), v.get(sp::namespace_key("indexed"))}; });
+	if (check(raw->value && raw->value->first && raw->value->second, "both records read raw")) {
+		const auto& [plain, schema_on] = *raw->value;
+		auto old = *placed;
+		check(plain->bytes == sp::encode(old) && std::uint8_t(plain->bytes[0]) == sp::record_format, "a create without attributes stores format 1, byte for byte");
+		check(std::uint8_t(schema_on->bytes[0]) == sp::namespace_attributes_format && schema_on->version == 1, "a create with attributes stores format 2 at version 1, one commit");
+		const auto d = sp::decode_namespace(schema_on->bytes);
+		check(d == *with && d.attributes == schema && d.rf == 2 && d.settings_version == 4 && d.shards.size() == 2, "the created record reads back with its attributes");
+		auto stripped = d;
+		stripped.attributes.clear();
+		check(schema_on->bytes == sp::encode(d) && sp::encode(stripped).substr(1) == schema_on->bytes.substr(1, sp::encode(stripped).size() - 1), "format 2 is format 1's fields, then the attributes");
+	}
+	const auto replace = [&](sp::namespace_stamp at, std::string attributes, std::shared_ptr<sp::namespace_stamp> heard = nullptr, std::string path = "twitter") {
+		return w.submit(l, [at, attributes, heard, path](const sp::view& v) { return sp::replace_attributes(v, path, at, attributes, heard.get()); });
+	};
+	const auto stamp_of = [&](std::string path) {
+		auto r = w.read(l, [path](const sp::view& v) { return v.namespace_at(path); });
+		return r->value && *r->value ? std::optional<sp::versioned<sp::namespace_record>>(**r->value) : std::nullopt;
+	};
+
+	using loads_type = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+	const auto state = [&] {
+		return w.read(l, [](const sp::view& v) {
+			loads_type loads;
+			for (sp::node_id id = 1; id <= 3; ++id) { loads.push_back({v.load(id)->record.groups, v.load(id)->record.leaders}); }
+			return std::pair{v.namespace_at("twitter"), loads};
+		});
+	};
+	const auto before = state();
+	if (!check(before->value && before->value->first, "twitter reads")) { return; }
+	const auto s0 = before->value->first->stamp();
+	const auto v0 = s0.version;
+	check(s0.group == placed->shards.front().group, "a namespace's stamp is its first shard's group and its version");
+	check(before->value->first->record == *placed && placed->attributes.empty(), "a created namespace has no attributes");
+	// Both callers read v0; both submit before either applies.
+	auto heard_a = std::make_shared<sp::namespace_stamp>(), heard_b = std::make_shared<sp::namespace_stamp>();
+	auto a = replace(s0, "schema-a", heard_a);
+	auto b = replace(s0, "schema-b", heard_b);
+	w.run_until(a);
+	w.run_until(b);
+	const bool a_won = accepted(a), b_won = accepted(b);
+	check(a_won != b_won, "exactly one of two replaces at one version applies");
+	const auto& loser = a_won ? b : a;
+	const auto loser_heard = a_won ? *heard_b : *heard_a;
+	const std::string won = a_won ? "schema-a" : "schema-b", lost = a_won ? "schema-b" : "schema-a";
+	check(refused(loser, strata::verdict::version_conflict) && loser->value->refused->current_version == v0 + 1, "the other is refused, naming the current version v + 1");
+	check(loser_heard == sp::namespace_stamp{s0.group, v0 + 1}, "the refusal names the current stamp: the same group at v + 1");
+	auto mid = state();
+	check(mid->value && mid->value->first && mid->value->first->version == v0 + 1 && mid->value->first->record.attributes == won, "the record holds the winner's attributes at v + 1");
+
+	// The loser retries at the version it was told.
+	auto retry = replace(loser_heard, lost);
+	w.run_until(retry);
+	check(accepted(retry), "the loser's retry at the current version applies");
+	auto after = state();
+	if (check(after->value && after->value->first, "twitter reads after the replaces")) {
+		const auto& got = *after->value->first;
+		check(got.version == v0 + 2 && got.record.attributes == lost, "the record holds the retry's attributes at v + 2");
+		auto expected = *placed;
+		expected.attributes = lost;
+		check(got.record == expected && got.record.rf == 2 && got.record.settings_version == 9, "shards, rf and settings version are unchanged by attributes replaces");
+		check(after->value->second == before->value->second, "the loads are unchanged by attributes replaces");
+	}
+
+	// Two commands prepared from one view: strata refuses the second on its expected version.
+	auto prep = w.read(l, [](const sp::view& v) { return std::pair{sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), "x"), sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), "y")}; });
+	if (check(prep->value.has_value(), "two commands are prepared from one view")) {
+		auto first = start(l.p->loop_ref(), l.p->g->propose(prep->value->first.command));
+		w.run_until(first);
+		auto second = start(l.p->loop_ref(), l.p->g->propose(prep->value->second.command));
+		w.run_until(second);
+		check(first->done && !first->error && first->value->applied && first->value->applied->result == strata::verdict::accepted, "the first applies");
+		check(second->done && !second->error && second->value->applied && second->value->applied->result == strata::verdict::version_conflict && second->value->applied->current_version == v0 + 3,
+			"the second is refused at apply, naming the current version");
+	}
+
+	// A repair's replace keeps the attributes; a replace of an absent path names version 0.
+	auto keep = w.submit(l, [](const sp::view& v) {
+		auto r = v.namespace_at("twitter")->record;
+		r.attributes = "repair's";
+		return sp::replace_namespace(v, "twitter", r);
+	});
+	w.run_until(keep);
+	auto kept = w.read(l, [](const sp::view& v) { return v.namespace_at("twitter"); });
+	check(accepted(keep) && kept->value && *kept->value && (*kept->value)->record.attributes == "x" && (*kept->value)->version == v0 + 4, "replace_namespace keeps the attributes");
+	auto heard_absent = std::make_shared<sp::namespace_stamp>(sp::namespace_stamp{7, 7});
+	auto absent = replace({}, "z", heard_absent, "absent");
+	w.run_until(absent);
+	check(refused(absent, strata::verdict::version_conflict) && absent->value->refused->current_version == 0 && *heard_absent == sp::namespace_stamp{}, "an absent path is refused naming version 0, stamp {0, 0}");
+
+	// A repair prepared before an attributes replace applies conflicts at apply, is prepared
+	// again from the view holding the new attributes, and keeps them (R4's interleaving).
+	auto stale = w.read(l, [](const sp::view& v) {
+		auto r = v.namespace_at("twitter")->record;
+		r.rf = 3;
+		return sp::replace_namespace(v, "twitter", r);
+	});
+	const auto before_repair = stamp_of("twitter");
+	if (check(stale->value && !stale->value->refused && before_repair, "a repair is prepared before the replace")) {
+		auto between = replace(before_repair->stamp(), "between");
+		w.run_until(between);
+		check(accepted(between), "the replace applies after the repair was prepared");
+		auto calls = std::make_shared<int>(0);
+		auto repair = w.submit(l, [calls, first = *stale->value](const sp::view& v) -> sg::prepared {
+			if ((*calls)++ == 0) { return first; }
+			auto r = v.namespace_at("twitter")->record;
+			r.rf = 3;
+			return sp::replace_namespace(v, "twitter", r);
+		});
+		w.run_until(repair);
+		check(accepted(repair) && *calls == 2 && repair->value->placements == 2, "the stale repair conflicts at apply and is prepared again");
+		const auto got = stamp_of("twitter");
+		check(got && got->record.rf == 3 && got->record.attributes == "between" && got->version == before_repair->version + 2, "the record holds the repair and the attributes replaced between");
+	}
+
+	// A path deleted and created again restarts its version at 1, but not its group: a replace
+	// at the deleted index's stamp is refused and the new index's attributes stay.
+	auto c_old = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, bound, 0, nullptr, "schema-old"); });
+	w.run_until(c_old);
+	const auto old_rec = stamp_of("aba");
+	auto del = w.submit(l, [](const sp::view& v) { return sp::delete_namespace(v, "aba", no_members(v, "aba"), bound); });
+	w.run_until(del);
+	auto c_new = w.submit(l, [](const sp::view& v) { return sp::create_namespace(v, "aba", 1, 1, bound, 0, nullptr, "schema-new"); });
+	w.run_until(c_new);
+	const auto new_rec = stamp_of("aba");
+	if (check(accepted(c_old) && accepted(del) && accepted(c_new) && old_rec && new_rec, "aba is created, deleted and created again")) {
+		const auto so = old_rec->stamp(), sn = new_rec->stamp();
+		check(so.version == sn.version && so.group != sn.group, "the version restarts, the group does not");
+		auto heard = std::make_shared<sp::namespace_stamp>();
+		auto stale_replace = replace(so, "schema-old+field", heard, "aba");
+		w.run_until(stale_replace);
+		check(refused(stale_replace, strata::verdict::version_conflict) && *heard == sn, "a replace at the deleted index's stamp is refused, naming the new stamp");
+		const auto kept_new = stamp_of("aba");
+		check(kept_new && kept_new->record.attributes == "schema-new" && kept_new->stamp() == sn, "the new index's attributes stay");
+		auto fresh = replace(*heard, "schema-new+field", nullptr, "aba");
+		w.run_until(fresh);
+		check(accepted(fresh), "a replace at the new stamp applies");
+	}
+
+	// Attributes past the command ceiling are refused `invalid` at prepare: nothing is placed.
+	auto huge = w.read(l, [](const sp::view& v) {
+		const std::string big(::strata::command::max_bytes, 'a');
+		sp::namespace_record placed_huge;
+		const auto r = sp::replace_attributes(v, "twitter", v.namespace_at("twitter")->stamp(), big);
+		const auto cr = sp::create_namespace(v, "huge", 1, 1, bound, 0, &placed_huge, big);
+		return r.refused && r.refused->result == strata::verdict::invalid && cr.refused && cr.refused->result == strata::verdict::invalid && placed_huge.shards.empty();
+	});
+	check(huge->value && *huge->value, "attributes past the command ceiling are refused invalid at prepare, by replace and by create");
+	check(w.settle(), "the root settles");
+	check(records(l.p->g->strata()) == replay(l.log, l.p->g->applied()), "the root's records equal a replay of its log");
+}
+
 // Voters: a minority (every one, across seeds) lost at a seeded event while writes run.
 struct outcome {
 	std::uint64_t acked = 0, applied = 0;
@@ -340,6 +517,7 @@ outcome minority(unsigned voters, std::uint64_t seed) {
 int main(int argc, char** argv) {
 	const std::uint64_t schedules = argc > 1 ? std::stoull(argv[1]) : 20, first = argc > 2 ? std::stoull(argv[2]) : 1;
 	lone();
+	attributes();
 	std::uint64_t acked = 0, applied = 0, runs = 0;
 	for (unsigned voters : {3u, 5u}) {
 		for (std::uint64_t seed = first; seed < first + schedules; ++seed) {
