@@ -58,25 +58,26 @@ inline bool damage(std::exception_ptr e) {
 // True when the replica in `dir` is marked damaged.
 inline bool marked_damaged(kronuz::journal::IO& dir) { return repair_detail::open_if(dir, repair_detail::marker) != nullptr; }
 
-// Marks the replica damaged, durably (a temporary, a rename, the directory synced); `reason` is
-// the marker's text. A replica already marked keeps its marker. The reason's bytes are ordered
-// ahead of the rename, and the rename ahead of the caller's next change (a quarantine's set-aside
-// renames): in plain mode a sync alone orders neither (group-close.md, the removals' rows 5-9).
+// Marks the replica damaged, durably; `reason` is the marker's text, and a marker already there
+// stays. The reason is ordered ahead of the rename, and the rename, a killed process's included,
+// ahead of the caller's next change (a quarantine's renames): in plain mode a sync alone orders
+// neither (group-close.md, the removals' rows 5-9).
 inline void mark_damaged(kronuz::journal::IO& dir, std::string_view reason) {
 	namespace d = repair_detail;
-	if (marked_damaged(dir)) { return; }
-	{
-		auto f = d::open_if(dir, d::marker_tmp);
-		if (f) {
-			f->truncate(0);
-		} else {
-			f = dir.create_exclusive(d::marker_tmp);
+	if (!marked_damaged(dir)) {
+		{
+			auto f = d::open_if(dir, d::marker_tmp);
+			if (f) {
+				f->truncate(0);
+			} else {
+				f = dir.create_exclusive(d::marker_tmp);
+			}
+			for (std::size_t done = 0; done < reason.size();) { done += f->write_at(done, reason.substr(done)); }
+			kronuz::journal::File* const written[] = {f.get()};
+			dir.order_files_and_directory(written);
 		}
-		for (std::size_t done = 0; done < reason.size();) { done += f->write_at(done, reason.substr(done)); }
-		kronuz::journal::File* const written[] = {f.get()};
-		dir.order_files_and_directory(written);
+		dir.replace(d::marker_tmp, d::marker);
 	}
-	dir.replace(d::marker_tmp, d::marker);
 	dir.order_files_and_directory({});
 	dir.sync_directory();
 }

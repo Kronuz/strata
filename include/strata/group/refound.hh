@@ -104,11 +104,14 @@ inline std::optional<cs::GroupId> refound_pending(jn::IO& directory) {
 }
 
 // Driver::leave of the marker's old id on `from` when the host holds the marker's incarnation
-// there (closed or released); else nothing. No marker: nothing.
+// there (closed or released); else nothing. No marker: nothing. A killed re-found's marker may
+// be in the index drive's cache: it is made durable first, as write_marker ends (D3).
 inline task::task<void> refound_finish(jn::IO& directory, loop& from) {
 	if (task::current() != from.scheduler()) { co_await task::schedule_on{from.scheduler()}; }
 	const auto m = read_marker(directory);
 	if (!m) { co_return; }
+	directory.sync_directory();
+	directory.flush_device();
 	co_await refound_detail::leave_old(from, *m);
 }
 
