@@ -88,23 +88,20 @@ same rows; the design's lifecycle table lists every crash point
 
 ## Cost
 
-Measured by `test/placement/leave_rows_bench.cc` at strata:5429984e: bytes are what `encode`
-writes (the same on every host); disk bytes are faultfs's used bytes after a refresh and commit;
-times are CPU time on an index over faultfs (memory, no device time), medians of five runs, from
-the strict job 261207-020828-ddb27e (pending when this was written: its numbers replace the smoke
-run's below, which came from 1,000 to 3,000 rows on the development Mac).
+Measured by `test/placement/leave_rows_bench.cc` at strata:5429984e, strict job
+261207-020828-ddb27e on the development Mac: bytes are what `encode` writes (the same on every
+host); disk bytes are faultfs's used bytes after a refresh and commit; times are CPU time on an
+index over faultfs (memory, no device time), medians of five runs (acks: of 10,000).
 
 | What | Per row | Per command |
 |---|---|---|
-| Storage | 17-byte key + 20-byte value at a 16-byte path (4 + path); 12.9 bytes on disk once committed (1,000 rows, keys and values compressed in the segment) | |
-| `delete_namespace` | a 42-byte put at a 16-byte path (26 + path) | today's erase and loads plus the rows: about 24,900 rows at a 16-byte path fit the 1 MiB default |
-| `ack_leave` | one erase | 23 bytes; prepare 0.30 us, apply 0.59 us (smoke) |
-| `retire_leaves` | a 21-byte erase while its version is below 128 | about 49,900 erases per 1 MiB command |
+| Storage | 17-byte key + 20-byte value at a 16-byte path (4 + path); 13.0 bytes on disk once committed (100,000 rows, keys and values compressed in the segment) | |
+| `delete_namespace` | a 42-byte put at a 16-byte path (26 + path); apply 1.01 us | today's erase and loads plus the rows: 21,000 rows in a 923,245-byte command, prepare 19.6 ms, apply 21.2 ms; about 24,900 rows at a 16-byte path fit the 1 MiB default |
+| `ack_leave` | one erase | 23 bytes; prepare 0.40 us, apply 0.74 us |
+| `retire_leaves` | a 21-byte erase while its version is below 128; apply 1.23 us | 49,932 erases in a 1 MiB command, prepare 16.3 ms, apply 61.4 ms |
 | `note_removal` | one put | 44 bytes at a 16-byte path |
-| The range read | | 0.21 us per row in pages of 1,000 (smoke) |
+| The range read | 0.17 us | 173 us per page of 1,000 rows (60,000 rows) |
 | The longest path at the 1 MiB bound | | 1,048,512 bytes (the bound less 64) |
-
-Smoke times per row: a delete's apply 0.98 us (240 rows), a retire's 0.72 us (2,000 erases).
 
 ## Proof
 
