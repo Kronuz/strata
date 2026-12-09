@@ -29,7 +29,10 @@ transaction and its own state.
   checkpoint's syncs and commit, an unlink, a recovery. Everything that must fall between two
   entries is a queue item, so it needs no lock with apply. When a range is applied the chore posts
   `applied(through)` to the loop.
-- **Apply, per entry**, reads the entry's starting application state only:
+- **Apply, per entry**, reads the entry's starting application state only. The entry carries the
+  membership in force at its index (`entry::membership`, null while unknown; a Configuration entry
+  sets it before the application sees it; [leave-rows.md](leave-rows.md), "The membership at a
+  drop"):
   1. File effects (`application::effects`) write at offsets the starting state names, never at a
      file's end, so a retry rewrites the same bytes. ENOSPC stalls the group with its phase kept.
   2. The strata write at position `(index, 1)`. `no_space` stalls; `flush_owed`, `drain_owed` and
@@ -123,9 +126,10 @@ one is pending, so a close racing a checkpoint would fail.
    first: at consensus's default limits (a 64 MiB log) the host sizes the pool to them.
 5. **Unlink** what was retired at or below P_b, then sync the directory.
 
-The bundle (`bundle.hh`, contract `strata:checkpoint-bundle`) is D16's table: magic and version,
-P_b and its term, the files (name, length at P_b, CRC32C once immutable), the application state,
-and a CRC32C over all of it. It names no manifest CRC32C: install's pin carries that.
+The bundle (`bundle.hh`, contract `strata:checkpoint-bundle`) is D16's table: magic and version
+(2), P_b and its term, the files (name, length at P_b, CRC32C once immutable), the application
+state, the membership in force at P_b when known (a flag, then consensus's `encode_membership`
+bytes with their length), and a CRC32C over all of it. It names no manifest CRC32C: install's pin carries that.
 
 ## Recovery
 
@@ -142,8 +146,9 @@ again with a new group object.
 2. Truncate each named file to its length (missing or short fails closed), and check each sealed
    one against its CRC32C (a mismatch fails closed); delete every other name under the set's
    prefix; sync the directory.
-3. Load the application state. Core then delivers every committed entry above P_b: file effects
-   re-run, strata skips at or below P_H.
+3. Load the application state and the bundle's membership (with no bundle, the founding one).
+   Core then delivers every committed entry above P_b: file effects re-run, strata skips at or
+   below P_H.
 4. `readable()` stays false until applied reaches P_H, since strata's documents in (P_b, P_H] may
    name bytes the replay has not rewritten yet.
 

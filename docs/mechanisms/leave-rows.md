@@ -1,6 +1,6 @@
-> Status: built (quest strata-leave-rows, task T2a); design `docs/design/leave-rows.md`, accepted as
-> Xapiand's D191. Contract `strata:leave-rows`; bytes open until the first release (D30). The
-> membership a drop reports (Q2) is task T2b, in `strata::group`.
+> Status: built (quest strata-leave-rows, tasks T2a and T2b); design `docs/design/leave-rows.md`,
+> accepted as Xapiand's D191. Contract `strata:leave-rows`; bytes open until the first release
+> (D30).
 
 # Leave rows
 
@@ -67,6 +67,31 @@ linearizable at its own index. Across a pass, a row present throughout is return
 row added past the cursor is returned, and a row added behind it or acked before its page is not
 (the next pass finds it); a pass is not a snapshot, and the reconcile acts on each row alone.
 
+## The membership at a drop
+
+`delete_namespace` takes each group's membership at its drop. The group gives it (D7,
+`include/strata/group/group.hh`): every entry the application applies carries `entry::membership`,
+the membership in force at the entry's index (the newest Configuration entry at or below it, the
+entry itself included), null while unknown. A drop's application keeps what it needs at its own
+index, so a retried drop answers the first drop's membership.
+
+The group tracks it on the chore with the rest of the applied state:
+
+| Event | The tracked membership |
+|---|---|
+| a Configuration entry applied | the entry's, decoded, before the application sees the entry |
+| a checkpoint's capture at P_b | written into the bundle (version 2's membership field) |
+| recovery or an install's activation from a bundle | the bundle's |
+| recovery with no bundle | the founding one, by consensus's rule: the options' founders, else the fixed voters' when this node is one, else unknown (a joiner) |
+| a re-found's open | the target's founding membership; its base bundle is the marker's re-encoded with it |
+| a damaged adopt | unknown, until the reinstall's activation |
+
+It is a function of the log and the bundle, so every replica, replay and retry answers the same
+membership for the same index. Consensus's own `membership_at` is not used: compaction makes it
+answer the base's membership for an older index, without a sign. A group holds one heap copy
+while it is known; a bundle grows by 1 byte, plus 40 + 24 per member (80 more with limits) when
+known.
+
 ## Lifecycle
 
 A row (m, G) is absent, `dropped(i)` or `removed(i)`. Each command is one strata transaction, so a
@@ -126,3 +151,13 @@ index over faultfs (memory, no device time), medians of five runs (acks: of 10,0
   inclusive page cursor, the bounded scan blind to the overlay, incarnation 0), each killed.
 - `test/placement/leave_rows_bench.cc` (smoke as ctest `placement_leave_rows_bench_smoke`): the costs
   above.
+- `test/group/voters_test.cc` (`group_voters_test membership`; also in ctest `group_voters`): a
+  learner added just before a drop and removed just after; the drop reads the membership with the
+  learner live at every node, at the learner, and in every data voter's replay after a restart,
+  from no bundle, a bundle before the add and one between the add and the drop, at 3 and 5
+  voters; with a witness founder, the founders' roles. `test/group/refound_test.cc` (`codec`,
+  `membership`): the bundle's version 2 bytes and refusals, and a re-found target's base naming its
+  own founding membership across a restart. `test/group/mutants.py`: the Driver's newest
+  membership read instead, a Configuration entry not tracked, the capture leaving it out, no seed,
+  the fixed voters' seed over the founders', a re-found keeping the old membership or publishing
+  the marker's bytes, each killed.
