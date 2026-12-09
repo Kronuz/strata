@@ -34,7 +34,7 @@ struct index_test_access {
 		probe([&] { Index::record::emplace(b.lane, 1, 1, 1, wbuf::no_ref, 0, wbuf::no_ref, 0, false, "", {}, whole); });
 		probe([&] { Index::record::emplace(b.lane, 1, 1, 1, wbuf::no_ref, Index::record::tombstone_flag, wbuf::no_ref, 0, true, "k", {}, whole); });
 		probe([&] { ix.clear_buffer(); });
-		probe([&] { ix.install_flushed(ix.segs_.size()); });
+		probe([&] { ix.install_built(); });
 		probe([&] { ix.close(); });
 	}
 	template <class Index>

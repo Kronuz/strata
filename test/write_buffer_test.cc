@@ -24,9 +24,8 @@ struct index_test_access {
 	// The oldest frozen buffer flushed and installed alone, as a flush on the pool would be.
 	static void flush_oldest(kv_index& ix) {
 		const lease_scope l{ix.lease_};
-		const std::size_t first = ix.segs_.size();
-		ix.flush_documents(*ix.frozen_.front());
-		ix.install_flushed(first);
+		ix.await_build(*ix.frozen_.front());
+		ix.install_built();
 	}
 	static std::size_t frozen(const kv_index& ix) { return ix.frozen_.size(); }
 	// A merge of every segment that leaves the buffer's pending deletes pending, as a background

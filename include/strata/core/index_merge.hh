@@ -9,7 +9,7 @@ template <class Layout>
 void basic_index<Layout>::merge(const std::vector<std::uint64_t>& ids) {
 	const writer_scope leased{*this};
 	live();
-	apply_pending();  // the merge drops what the buffer deleted (CR5)
+	apply_pending(freezes_ + 1);  // the active buffer's freeze to come  // the merge drops what the buffer deleted (CR5)
 	publish_merges(true, false);
 	schedule(ids);
 	publish_merges(true, true);
@@ -18,14 +18,14 @@ void basic_index<Layout>::merge(const std::vector<std::uint64_t>& ids) {
 template <class Layout>
 void basic_index<Layout>::force_merge(std::size_t max_segments) {
 	const writer_scope leased{*this};
-	apply_pending();
+	apply_pending(freezes_ + 1);  // the active buffer's freeze to come
 	run_merges([&](std::vector<merge_policy::candidate> c) { return opts_.policy.find_forced_merges(std::move(c), max_segments); }, true, true);
 }
 
 template <class Layout>
 void basic_index<Layout>::force_merge_deletes() {
 	const writer_scope leased{*this};
-	apply_pending();
+	apply_pending(freezes_ + 1);  // the active buffer's freeze to come
 	run_merges([&](std::vector<merge_policy::candidate> c) { return opts_.policy.find_forced_deletes_merges(std::move(c)); }, true);
 }
 

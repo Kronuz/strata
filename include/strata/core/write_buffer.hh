@@ -421,7 +421,7 @@ public:
 	}
 
 	// A lease on the records as they are: no append until it ends (core/borrow.hh).
-	borrow_gate::lease pin() {
+	borrow_gate::lease pin() const {
 		auto spans = std::make_shared<borrow_gate::lease::spans>();
 		spans->reserve(count_);
 		for (std::size_t i = 0; i < count_; ++i) { spans->push_back({entry(i).p, entry(i).p + entry(i).used}); }
@@ -462,7 +462,7 @@ private:
 	const std::size_t limit_;
 	std::size_t count_ = 0;
 	std::uint64_t bytes_ = 0;
-	borrow_gate gate_;
+	mutable borrow_gate gate_;  // a lease restrains appends; taking one changes no record
 };
 
 }  // namespace strata::wbuf

@@ -2095,8 +2095,8 @@ private:
 	mutable std::mutex mu_;
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
-	bool running_ = false, stalled_ = false, build_parked_ = false, closed_ = false;
-	std::uint64_t build_seen_ = 0;  // on the chore  // closed_: torn down, chore items refused
+	bool running_ = false, stalled_ = false, build_parked_ = false, closed_ = false;  // closed_: torn down, chore items refused
+	std::uint64_t build_seen_ = 0;  // on the chore
 	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;
