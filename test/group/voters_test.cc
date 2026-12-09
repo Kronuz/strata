@@ -1060,12 +1060,12 @@ void membership_at_drop(unsigned voters, std::uint64_t seed, bool compacted, boo
 	}
 	if (!dropped(w, "P|drop|" + std::to_string(seed))) { return; }
 	if (!change(w, voters, [&](cs::Membership& m) { std::erase_if(m.members, [&](const cs::Member& x) { return x.incarnation == learner; }); }, 2)) { return; }
+	w.retire(learner);  // a removed member applies nothing past its removal: settle waits on the rest
 	if (!check(w.settle(), "the cluster settles without the learner")) { return; }
 	l = w.leader();
 	if (!check(l, "a leader after the remove")) { return; }
 	const auto removed = l->p->lp->driver().state(gid)->membership;
 	if (!check(holds(added, learner) && !holds(removed, learner), "the add and the remove are committed: " + named(added) + ", then " + named(removed))) { return; }
-	w.retire(learner);
 	restart_voters(w);
 	for (cs::NodeId id = 1; id <= learner; ++id) {
 		const auto& reads = seen[id];
