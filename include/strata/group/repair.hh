@@ -59,7 +59,9 @@ inline bool damage(std::exception_ptr e) {
 inline bool marked_damaged(kronuz::journal::IO& dir) { return repair_detail::open_if(dir, repair_detail::marker) != nullptr; }
 
 // Marks the replica damaged, durably (a temporary, a rename, the directory synced); `reason` is
-// the marker's text. A replica already marked keeps its marker.
+// the marker's text. A replica already marked keeps its marker. The reason's bytes are ordered
+// ahead of the rename, and the rename ahead of the caller's next change (a quarantine's set-aside
+// renames): in plain mode a sync alone orders neither (group-close.md, the removals' rows 5-9).
 inline void mark_damaged(kronuz::journal::IO& dir, std::string_view reason) {
 	namespace d = repair_detail;
 	if (marked_damaged(dir)) { return; }
@@ -71,9 +73,11 @@ inline void mark_damaged(kronuz::journal::IO& dir, std::string_view reason) {
 			f = dir.create_exclusive(d::marker_tmp);
 		}
 		for (std::size_t done = 0; done < reason.size();) { done += f->write_at(done, reason.substr(done)); }
-		f->sync();
+		kronuz::journal::File* const written[] = {f.get()};
+		dir.order_files_and_directory(written);
 	}
 	dir.replace(d::marker_tmp, d::marker);
+	dir.order_files_and_directory({});
 	dir.sync_directory();
 }
 
