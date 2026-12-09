@@ -1048,10 +1048,8 @@ void flush_both(node& x) {
 
 // D196 on a running group (review F2's probe): a write, an ordinary checkpoint with a second write
 // placed `k` steps after it starts, a write past the checkpoint, then a power cut with no close,
-// plain, one disk and two, each end. The group opens. The turn log's own loss of a running group at the
-// coin's end ("the turn log lost this group", journal-side) is quest journal-running-cut's: it is
-// counted apart, not failed, until that quest lands.
-std::uint64_t turn_log_lost = 0;
+// plain, one disk and two, each end. The group opens: each plain turn is ordered (D198) and the
+// turn log orders a reclaim's rename, so no cut end loses it.
 void running_cut(std::uint64_t seed, bool one_disk, int k, int end) {
 	context = "running cut, " + disks(one_disk) + ", k " + std::to_string(k) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
@@ -1073,12 +1071,8 @@ void running_cut(std::uint64_t seed, bool one_disk, int k, int end) {
 	if (!written(w, x, *x.p->g, "P|w|after")) { return; }
 	const auto before = cut_past(w, x, end, floor);
 	++cases;
-	if (opened(w, x)) { return replayed(w, x, floor, before); }
-	if (end == 2 && error_of(x.p->opening).find("the turn log lost this group") != std::string::npos) {
-		++turn_log_lost;
-		return;
-	}
-	check(false, "the group opens after a running power cut: " + error_of(x.p->opening));
+	if (!check(opened(w, x), "the group opens after a running power cut: " + error_of(x.p->opening))) { return; }
+	replayed(w, x, floor, before);
 }
 
 // A7 (D197, D199): a lone voter and a learner (node 2) that installed the voter's pinned bundle,
@@ -2223,9 +2217,7 @@ int main(int argc, char** argv) {
 				}
 			}
 		}
-		if (only == "running-cut") {
-			std::printf("refound: running cut: %llu of the coin's cuts lost to the turn log (journal-running-cut)\n", ull(turn_log_lost));
-		} else {
+		if (only == "release-cut") {
 			std::printf("refound: release cut: %llu releases waited for the next checkpoint\n", ull(release_waited));
 			check(release_waited > 0, "a release that would move strata's head waits");
 		}
