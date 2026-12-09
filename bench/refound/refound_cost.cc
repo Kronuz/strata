@@ -8,18 +8,21 @@
 // file syncs and device flushes, in total and per group, and the time spent in the flushes.
 // `checkpoint` times an ordinary checkpoint over each group's write, then a close over a second
 // write (a checkpointing close), one group at a time, and re-founds nothing (group-close.md).
-// `release` times a superseded pin's release that moves strata's head (D197): each group pins
-// its bundle for a flight, checkpoints and writes past that, then the flight ends and the pin's
-// release commits strata at the write (untimed before it).
+// `release` times a superseded pin's release with strata applied past its head: each group pins
+// its bundle for a flight, checkpoints and writes past that, then the flight ends (untimed before
+// it). Before D199 the release commits strata at the write, a head move of its own; from D199 it
+// waits, and the next checkpoint, timed after it, releases the pin at its own head.
 // `refound_cost COUNT serial|batched|checkpoint|release [full|plain] [root] [host root]`: the directories
 // under `root` (a new one under the current directory, removed at the end); the journal's host
-// under `host root` when given (another device), else under `root`.
+// under `host root` when given (another device), else under `root`. The loop names the layout
+// (group-close.md, the rule table): one device without `host root`, full in full mode.
 #include "../../test/group/blob_app.hh"
 #include "../../test/group/group_catalog_borrow.hh"
 #include "strata/group/refound.hh"
 
 #include "completion/posix.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -60,8 +63,9 @@ std::string why(std::exception_ptr e) {
 	return "unknown";
 }
 
-// Every file sync and every device flush PosixIO issues, counted apart; the flushes also timed.
-std::atomic<std::uint64_t> syncs{0}, flushes{0}, flush_ns{0};
+// Every file sync, device flush and barrier PosixIO issues, counted apart; flushes and barriers
+// also timed.
+std::atomic<std::uint64_t> syncs{0}, flushes{0}, flush_ns{0}, barriers{0}, barrier_ns{0};
 template <class F>
 int timed_flush(F&& call) {
 	++flushes;
@@ -77,6 +81,13 @@ int counted_fsync(int fd) {
 #ifdef __APPLE__
 int counted_fcntl(int fd, int command) {
 	if (command == F_FULLFSYNC) { return timed_flush([&] { return ::fcntl(fd, command); }); }
+	if (command == F_BARRIERFSYNC) {
+		++barriers;
+		const auto t0 = std::chrono::steady_clock::now();
+		const int r = ::fcntl(fd, command);
+		barrier_ns += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		return r;
+	}
 	++syncs;
 	return ::fcntl(fd, command);
 }
@@ -101,6 +112,13 @@ std::unique_ptr<j::PosixIO> directory(const fs::path& p) {
 	io->replace_sync_calls(&counted_fsync);
 #endif
 	return io;
+}
+
+// The layout the loop names, where strata has `loop::durability` (D199); a build before it has
+// none, and flushes as two plain devices.
+template <class Loop>
+void name_layout(Loop& l, bool one_device, bool full) {
+	if constexpr (requires { l.durability.one_device; }) { l.durability = {one_device, full}; }
 }
 
 const j::TurnLogOptions turn_options{16 * 1024, 1024, 1, 4, 4096};
@@ -170,6 +188,7 @@ int main(int argc, char** argv) {
 	bool turns_done = false, driver_done = false;
 	auto host = std::make_unique<j::Host>(std::shared_ptr<j::IO>(directory(host_root)), j::Identity{'R', 'F', 'N', 'D'}, j::HostOptions{1, turn_options});
 	auto lp = std::make_unique<sg::loop>(loop_ref, j::completion_ref::of(inline_io), *host, 0, 7);
+	name_layout(*lp, argc <= 5, mode == j::FlushMode::full);
 	task::spawn(loop_ref, host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done = true; });
 	task::spawn(loop_ref, lp->run(stop.token()), [&](std::exception_ptr) { driver_done = true; });
 	settle();
@@ -201,7 +220,7 @@ int main(int argc, char** argv) {
 
 	// One phase over every group, one at a time or all at once: wall time, syncs and flushes.
 	const auto phase = [&](const char* name, const std::function<void(std::size_t, std::size_t&)>& begin) {
-		const auto s0 = syncs.load(), f0 = flushes.load(), n0 = flush_ns.load();
+		const auto s0 = syncs.load(), f0 = flushes.load(), n0 = flush_ns.load(), b0 = barriers.load(), bn0 = barrier_ns.load();
 		const auto t0 = std::chrono::steady_clock::now();
 		std::size_t done = 0;
 		const std::size_t step = batched ? count : 1;
@@ -211,11 +230,11 @@ int main(int argc, char** argv) {
 			wait([&] { return done == last; }, name);
 		}
 		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-		const auto ds = syncs.load() - s0, df = flushes.load() - f0;
-		const double flush_ms = double(flush_ns.load() - n0) / 1e6;
-		std::printf("%-10s %-10s %-5s %zu groups: %.1f ms (%.3f ms per group), %llu syncs (%.2f per group), %llu device flushes (%.2f per group, %.3f ms per group in them)\n", name,
+		const auto ds = syncs.load() - s0, df = flushes.load() - f0, db = barriers.load() - b0;
+		const double flush_ms = double(flush_ns.load() - n0) / 1e6, barrier_ms = double(barrier_ns.load() - bn0) / 1e6;
+		std::printf("%-10s %-10s %-5s %zu groups: %.1f ms (%.3f ms per group), %llu syncs (%.2f per group), %llu device flushes (%.2f per group, %.3f ms per group in them), %llu barriers (%.2f per group, %.3f ms per group in them)\n", name,
 			checkpoints ? "checkpoint" : releases ? "release" : batched ? "batched" : "serial", mode == j::FlushMode::full ? "full" : "plain", count, ms, ms / double(count), (unsigned long long)ds, double(ds) / double(count), (unsigned long long)df,
-			double(df) / double(count), flush_ms / double(count));
+			double(df) / double(count), flush_ms / double(count), (unsigned long long)db, double(db) / double(count), barrier_ms / double(count));
 	};
 
 	// Untimed: every group checkpointed, or a write at every group.
@@ -255,15 +274,29 @@ int main(int argc, char** argv) {
 		write_each("P|b|beta");
 		checkpoint_each();
 		write_each("P|c|gamma");
+		std::vector<std::uint64_t> flight_pins(count);
+		for (std::size_t i = 0; i < count; ++i) { flight_pins[i] = members[i]->strata().manifest().pins.front(); }
+		const auto holds = [&](std::size_t i) {
+			const auto& pins = members[i]->strata().manifest().pins;
+			return std::find(pins.begin(), pins.end(), flight_pins[i]) != pins.end();
+		};
 		phase("release", [&](std::size_t i, std::size_t& done) {
-			const auto& m = members[i]->strata().manifest();
-			const auto head = m.applied_index;
-			const auto pins = m.pins.size();
+			const auto head = members[i]->strata().manifest().applied_index;
 			members[i]->install_released(9, keys[i], cs::SnapshotReleaseReason::Installed);
 			settle();
-			check(m.pins.size() < pins && m.applied_index > head, "the release commits strata past its head");
+			const auto moved = members[i]->strata().manifest().applied_index > head;
+			check(holds(i) ? !moved : moved, "the release commits strata past its head (before D199), or waits with the head kept");
 			++done;
 		});
+		// The next checkpoint: before D199 an ordinary one (the head already at the write); from
+		// D199 the one that moves the head and releases the pin there.
+		phase("next", [&](std::size_t i, std::size_t& done) {
+			task::spawn(loop_ref, members[i]->checkpoint(), [&done](std::exception_ptr e, std::optional<cs::CheckpointPublished>) {
+				check(!e, "the next checkpoint: " + why(e));
+				++done;
+			});
+		});
+		for (std::size_t i = 0; i < count; ++i) { check(!holds(i), "the flight's pin is released"); }
 	} else if (checkpoints) {
 		phase("checkpoint", [&](std::size_t i, std::size_t& done) {
 			task::spawn(loop_ref, members[i]->checkpoint(), [&done](std::exception_ptr e, std::optional<cs::CheckpointPublished> p) {

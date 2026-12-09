@@ -156,8 +156,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 16)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
   endforeach()
-  # D196 and D197: a running group's power cut, and a pin release or an install that moves strata's
-  # head, on one and two plain disks: the journal's device is flushed before every commit that moves it.
+  # D196, D197 and D199: a running group's power cut, a pin release that would move strata's head
+  # (it waits for the next checkpoint) and an install, on one and two plain disks.
   foreach(case running-cut release-cut)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 8)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 900)
@@ -169,9 +169,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()
   # The restart twins: a kill inside the damaged open's marking, and a killed re-found's
-  # refound_finish, then a cut; and row 7, a close's release that moves strata's head (each case's
-  # own seeds; group-close.md, "Every removal and rename").
-  foreach(case quarantine-kill-cut refound-kill-cut held-cut)
+  # refound_finish, then a cut; row 7, a close that keeps a pin rather than move strata's head (each
+  # case's own seeds; group-close.md, "Every removal and rename"); and the rule table's cells by
+  # value (D199).
+  foreach(case quarantine-kill-cut refound-kill-cut held-cut rule-table)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case})
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()

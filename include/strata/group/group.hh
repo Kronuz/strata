@@ -100,6 +100,15 @@ struct dispatch {
 	void operator()(cs::GroupId, cs::Fenced) const;
 };
 
+// Where the journal host's directory and the loop's groups' directories reach stable storage, as
+// the host names it (docs/mechanisms/group-close.md, "The rule table", D199). The default is the
+// safe one, two devices in plain mode; naming one device for two drives, or full for a plain IO,
+// lets a power cut refuse a group's reopen.
+struct durability {
+	bool one_device = false;  // the host's directory and every group's on one device: a barrier orders them
+	bool full = false;        // both IOs sync in FlushMode::full: each sync is durable on return
+};
+
 // One reactor loop's Driver and its groups. Its calls are the loop's (on its scheduler).
 class loop {
 public:
@@ -126,6 +135,8 @@ public:
 	// incarnation that sent the image. `done` may run on any thread. Unset, installs fail and retry.
 	std::function<void(cs::GroupId, cs::SendTransfer)> send_transfer;
 	std::function<void(cs::GroupId, cs::NodeId peer, std::string name, fetch_done done)> fetch;
+	// The host's layout, read at each commit site; set it before the groups open.
+	strata::group::durability durability;
 
 	void attach(cs::GroupId id, member& m) {
 		if (!members_.emplace(id, &m).second) { throw std::logic_error("strata::group: the group is attached to this loop"); }
@@ -325,7 +336,7 @@ public:
 						// found that returned is durable, the old group's delete with it (journal's
 						// Store::found flushes the device); one recovered after a cut may be cached.
 						if (marked) {
-							if (!founded) { flush_journal(); }
+							if (!founded) { settle_journal(); }
 							remove_marker(files_.io());
 						}
 					} catch (...) {
@@ -1201,6 +1212,8 @@ private:
 			}
 			try {
 				sync_and_commit(b);
+				// The releases that waited for a head move run at this commit's head (D199).
+				if (release_pins(b.position) == step::stall) { release_later(); }
 			} catch (...) {
 				out.failed = std::current_exception();
 			}
@@ -1272,9 +1285,9 @@ private:
 	}
 	// Steps 2 and 3: the named files and the directory synced, then strata committed at P_b
 	// (P_H >= P_b). While a peer awaits an install and strata is at P_b, that commit is the pin
-	// of the bundle (make_pin's checkpoint commits and pins it). The index's device is flushed
+	// of the bundle (make_pin's checkpoint commits and pins it). The index's device is settled
 	// after the commit, so the checkpoint's and the close's records never forget a log the index
-	// lacks (group-close.md); commit_at flushed the journal's before it.
+	// lacks (group-close.md); commit_at settled the journal's before it.
 	void sync_and_commit(const bundle& b) {
 		files_.sync(b.files);
 		std::shared_ptr<pinned> p;
@@ -1293,29 +1306,41 @@ private:
 				throw;
 			}
 		});
-		files_.io().flush_device();
+		settle(files_.io());
 		if (p) {
 			std::lock_guard lock(mu_);
 			made_sources().pins.emplace(b.position, std::move(p));
 		}
 	}
 
-	// Every strata commit of the group's, at the head `head` it records (D197, group-close.md): past
-	// strata's durable head, the journal's device is flushed first, as plain syncs stop in each
-	// drive's cache, so the index never names a log a cut loses. A commit that keeps the head
-	// flushes nothing.
+	// Every strata commit of the group's that moves its head, at the head `head` it records (D197,
+	// group-close.md): past strata's durable head, the journal's device is settled first, so the
+	// index never names a log a cut loses. A commit that keeps the head issues nothing.
 	template <class F>
 	decltype(auto) commit_at(cs::Index head, F&& commit) {
-		if (head > ix_->manifest().applied_index) { flush_journal(); }
+		if (head > ix_->manifest().applied_index) { settle_journal(); }
 		return std::forward<F>(commit)();
 	}
-	// The journal's device flushed: every bundle published before the call is durable there, so a
-	// cut restores none older, and the set files they retired may go (unlink_through).
-	void flush_journal() {
-		const auto published = published_.load();
-		loop_->host().flush_device();
-		if (published > journal_flushed_.load()) { journal_flushed_.store(published); }
+	// What `io`'s syncs pushed, put ahead of every later write (the rule table, D199): a device
+	// flush on two devices in plain mode, a barrier on one, nothing in full mode.
+	void settle(jn::IO& io) {
+		const auto named = loop_->durability;
+		if (named.full) { return; }
+		if (named.one_device) {
+			io.order_files_and_directory({});
+		} else {
+			io.flush_device();
+		}
 	}
+	// The journal's device settled: every bundle published before the call is ahead of what
+	// follows, so a cut restores none older, and the set files they retired may go (unlink_through).
+	void settle_journal() {
+		const auto published = published_.load();
+		settle(loop_->host().io());
+		if (published > journal_settled_.load()) { journal_settled_.store(published); }
+	}
+	// Whether a strata commit now would record a head past the durable one.
+	bool head_moves() const { return ix_->applied().index > ix_->manifest().applied_index; }
 
 	// --- recovery (D16) -------------------------------------------------------------------
 
@@ -1429,10 +1454,10 @@ private:
 		head_ = ix_->applied();
 		if (b.position > head_.index) { throw group_fenced("strata::group: the bundle is past strata's durable head (P_b > P_H)"); }
 		// The restored bundle may be in the journal drive's cache only (a kill's reopen): the journal's
-		// device is flushed before recovery removes a name it omits, so no cut restores an older
+		// device is settled before recovery removes a name it omits, so no cut restores an older
 		// bundle that names it (group-close.md, the removals' row 3).
 		try {
-			files_.recover(b.files, [this] { flush_journal(); });
+			files_.recover(b.files, [this] { settle_journal(); });
 		} catch (const file_set_damage& e) {
 			mark_damaged(files_.io(), e.what());
 			return adopt_damaged(b, e.what());
@@ -1647,9 +1672,17 @@ private:
 		if (auto it = sources_->pins.find(key.boundary.index); it != sources_->pins.end()) { it->second->flights.erase({peer, key.transfer}); }
 	}
 	// Releases the pins an earlier process left, then each pin no flight holds whose bundle a
-	// later one superseded, then the set's retired files it held. strata's release commits:
-	// short of space it stalls as an apply does, the pin kept for the retry after resume().
+	// later one superseded, then the set's retired files it held.
 	step release_superseded() {
+		if (const auto r = release_pins(); r != step::done) { return r; }
+		files_.unlink_retired(unlink_through(published_.load()));
+		return step::done;
+	}
+	// The releases, each a strata commit, only with strata at its durable head, so none moves it
+	// (D199): one that would waits, and the next checkpoint runs it right after its commit. A pin
+	// at `keep` stays (that checkpoint's own). Short of space it stalls as an apply does, the pin
+	// kept for the retry after resume().
+	step release_pins(cs::Index keep = 0) {
 		for (;;) {
 			std::uint64_t generation = 0;
 			{
@@ -1657,8 +1690,9 @@ private:
 				if (!sources_ || sources_->stale.empty()) { break; }
 				generation = sources_->stale.back();
 			}
+			if (head_moves()) { return step::done; }
 			try {
-				commit_at(ix_->applied().index, [&] { ix_->release(generation); });
+				ix_->release(generation);
 			} catch (const std::system_error& x) {
 				if (x.code() == std::errc::no_space_on_device) { return step::stall; }
 				throw;
@@ -1673,15 +1707,16 @@ private:
 				std::lock_guard lock(mu_);
 				if (!sources_) { break; }
 				for (const auto& [at, p] : sources_->pins) {
-					if (at != recovered_.position && p->flights.empty()) {
+					if (at != recovered_.position && at != keep && p->flights.empty()) {
 						gone = p;
 						break;
 					}
 				}
 			}
 			if (!gone) { break; }
+			if (head_moves()) { return step::done; }
 			try {
-				commit_at(ix_->applied().index, [&] { release_pin(*ix_, gone->pin); });
+				release_pin(*ix_, gone->pin);
 			} catch (const std::system_error& x) {
 				if (x.code() == std::errc::no_space_on_device) { return step::stall; }
 				throw;
@@ -1690,7 +1725,6 @@ private:
 			if (sources_) { sources_->pins.erase(gone->pin.base.position); }
 			trim_sources();
 		}
-		files_.unlink_retired(unlink_through(published_.load()));
 		return step::done;
 	}
 	void release_later() {
@@ -1724,8 +1758,9 @@ private:
 			if (n.fetch_sub(1) == 1) { n.notify_all(); }
 		}
 	};
-	// The close's, once its row closed: every pin released; one that fails stays in strata's
-	// manifest for the next open to release.
+	// The close's, once its row closed: every pin released with strata at its durable head; one
+	// that fails, or that would move the head (a close that published nothing past it), stays in
+	// strata's manifest for the next open to release (D199).
 	void release_pins_held() {
 		std::map<cs::Index, std::shared_ptr<pinned>> held;
 		std::vector<std::uint64_t> stale;
@@ -1739,15 +1774,16 @@ private:
 		}
 		for (const auto& [at, p] : held) { stale.push_back(p->pin.generation); }
 		for (const auto g : stale) {
+			if (head_moves()) { return; }
 			try {
-				commit_at(ix_->applied().index, [&] { ix_->release(g); });
+				ix_->release(g);
 			} catch (...) {}
 		}
 	}
-	// A retired set file goes once a bundle past its retire is flushed in the journal, so no cut
+	// A retired set file goes once a bundle past its retire is settled in the journal, so no cut
 	// restores one that names it (group-close.md, the removals' row 1), and no live pin names it.
 	cs::Index unlink_through(cs::Index through) const {
-		through = std::min(through, journal_flushed_.load());
+		through = std::min(through, journal_settled_.load());
 		std::lock_guard lock(mu_);
 		return !sources_ || sources_->pins.empty() ? through : std::min(through, sources_->pins.begin()->first);
 	}
@@ -1772,9 +1808,9 @@ private:
 				(void)co_await ::strata::group::stage(files_.io(), pin, fetch, install_window);
 				complete = true;
 				check_stage<layout>(files_.io(), pin);  // a refusal here: the source checks its pin
-				// The answer lets consensus record the image as the journal's base: the stage
-				// leaves the index drive's cache first (group-close.md, D197).
-				files_.io().flush_device();
+				// The answer lets consensus record the image as the journal's base: the stage is
+				// settled on the index's device first (group-close.md, D197).
+				settle(files_.io());
 				ok = true;
 			} catch (...) {
 				if (complete) {
@@ -2060,7 +2096,7 @@ private:
 	std::atomic<std::uint64_t> installs_{0};
 	std::atomic<std::uint64_t> epoch_{0};  // consensus's application epoch: each repair advances it
 	std::atomic<cs::Index> applied_{0}, readable_at_{0}, published_{0}, installed_at_{0};  // published_: the last bundle's P_b
-	std::atomic<cs::Index> journal_flushed_{0};  // the last bundle published before a journal device flush
+	std::atomic<cs::Index> journal_settled_{0};  // the last bundle published before the journal's device settled
 };
 
 }  // namespace strata::group

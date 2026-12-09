@@ -9,6 +9,7 @@
 
 #include "consensus/transport/hello.h"
 
+#include <array>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -576,7 +577,7 @@ void carry_on_boot(world& w, const sg::refound_target& target, std::uint64_t old
 		}
 		auto& p = *x.p;
 		p.g.emplace(*p.lp, target_config(target), x.index_io(), x.storage, group_uuid, x.app, task::scheduler_ref::of(p.chore_s));
-		auto work = [](std::unique_ptr<fl::io> dir, sg::loop& l, group_type& g) -> task::task<void> {
+		auto work = [](std::unique_ptr<group_io> dir, sg::loop& l, group_type& g) -> task::task<void> {
 			co_await sg::refound_finish(*dir, l);
 			co_await g.open();
 		};
@@ -710,6 +711,8 @@ bool crash_run(const c1& c, std::uint64_t seed, int disk, std::uint64_t k, span_
 	if (c.plain) {
 		x.host_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
 		x.dir_disk.set_flush_mode(fl::flush_mode::plain, fl::sync_platform::macos);
+	} else {
+		x.name_full();
 	}
 	if (!prepared(w, gen, 4)) { return false; }
 	// The history before the re-found settled on both devices: a plain-mode power cut that loses
@@ -1078,17 +1081,20 @@ void running_cut(std::uint64_t seed, bool one_disk, int k, int end) {
 	check(false, "the group opens after a running power cut: " + error_of(x.p->opening));
 }
 
-// A7 (D197): a lone voter and a learner (node 2) that installed the voter's pinned bundle, plain,
-// one disk and two; then the commit under test moves strata's head past the journal's last device flush,
-// and a power cut (each end) follows. `how`:
+// A7 (D197, D199): a lone voter and a learner (node 2) that installed the voter's pinned bundle,
+// plain, one disk and two; then a release that would move strata's head past the journal's last
+// device flush, and a power cut (each end) follows. `how`:
 // - superseded: a checkpoint supersedes the pin while a write it does not cover is committed with
-//   the voter's chore held, so the write applies first and the pin's release commits strata at it;
+//   the voter's chore held, so the write applies before the pin's release;
 // - stale: a kill with writes past the pin's checkpoint; the reopen's release of the earlier
 //   process's pin runs after replay applied them;
 // - install: the learner's activation commits strata at the image's boundary, from a stage the
-//   answer `validated` found flushed (install-unflushed).
-// The node opens; the release's journal flush is checked by value.
-std::uint64_t release_moved = 0;
+//   answer `validated` found settled (install-unflushed).
+// By value: a release never moves strata's head and issues no device call (D199); one that would
+// waits, and the next checkpoint releases the pin at its own head, one journal flush on two disks
+// and none on one. Then the cut: the node opens and replays.
+bool checkpointed(world& w, node& x, const char* which);
+std::uint64_t release_waited = 0;
 void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int end) {
 	context = "release cut, " + disks(one_disk) + ", " + how + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
@@ -1117,6 +1123,7 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 	const auto flushes = [&] { return x.journal_disk().operations(fl::op::flush_device); };
 	cs::Index checkpoint_at = 0;
 	std::uint64_t release_flushes = 0;
+	device_calls release_calls{};  // the group's journal calls around the release, past the publication's
 	if (how == "superseded") {
 		if (!written(w, x, g, "P|w|for the checkpoint")) { return; }
 		// The checkpoint's chore item (capture, syncs, commit), then the chore held.
@@ -1160,8 +1167,10 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 		const auto before = flushes();
 		for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
 		if (!check(c->done && !c->error, "the checkpoint publishes: " + error_of(c))) { return; }
+		const auto calls_at = x.journal_calls;
 		for (int i = 0; i < 2000; ++i) { w.step(); }  // the release's notice
 		release_flushes = flushes() - before;
+		release_calls = {x.journal_calls.flushes - calls_at.flushes, x.journal_calls.orders - calls_at.orders};
 	} else {
 		for (int i = 0; i < 2; ++i) {
 			if (!written(w, x, g, "P|w|past the pin " + std::to_string(i))) { return; }
@@ -1174,19 +1183,165 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 		for (int i = 0; i < 2000; ++i) { w.step(); }  // replay, then the stale pin's release
 		release_flushes = flushes() - before;
 	}
-	const auto& m = x.p->g->strata().manifest();
-	if (!check(m.pins.size() < pins, "the pin is released: " + std::to_string(m.pins.size()) + " of " + std::to_string(pins) + " left")) { return; }
-	const bool moved = m.applied_index > checkpoint_at;
-	if (moved) {
-		++release_moved;
-		check(release_flushes >= 1, "the release that moves strata's head flushes the journal's device first: " + std::to_string(release_flushes));
+	auto& h = *x.p->g;
+	const auto& m = h.strata().manifest();
+	check(m.applied_index == checkpoint_at, "no release moves strata's head: " + std::to_string(m.applied_index) + ", the checkpoint's " + std::to_string(checkpoint_at));
+	if (how == "superseded") { check(release_flushes == 0 && release_calls == device_calls{}, "the release issues no device call: journal flushes " + std::to_string(release_flushes)); }
+	const bool waited = m.pins.size() == pins;
+	if (waited) {
+		++release_waited;
+		if (!check(h.applied() > checkpoint_at, "a release waits only with strata applied past its head")) { return; }
+		// The next checkpoint moves the head and releases the pin there.
+		const auto f0 = flushes();
+		const auto host_at = x.host_disk.operations(fl::op::flush_device), dir_at = x.dir_disk.operations(fl::op::flush_device);
+		if (!checkpointed(w, x, "the next")) { return; }
+		const auto& after = h.strata().manifest();
+		check(after.pins.size() < pins, "the next checkpoint releases the pin: " + std::to_string(after.pins.size()) + " of " + std::to_string(pins) + " left");
+		check(after.applied_index == h.strata().applied().index && after.applied_index > checkpoint_at, "the pin goes at the checkpoint's head " + std::to_string(after.applied_index));
+		const auto journal = flushes() - f0;
+		const auto host = x.host_disk.operations(fl::op::flush_device) - host_at, dir = x.dir_disk.operations(fl::op::flush_device) - dir_at;
+		if (one_disk) {
+			check(journal == 0, "one disk: the checkpoint that releases flushes nothing: " + std::to_string(journal));
+		} else {
+			check(host == 1 && dir == 1, "two disks: the checkpoint that releases flushes each device once: journal " + std::to_string(host) + ", index " + std::to_string(dir));
+		}
+	} else {
+		check(m.pins.size() < pins, "the pin is released: " + std::to_string(m.pins.size()) + " of " + std::to_string(pins) + " left");
 	}
 	if (seed == 1) {
-		std::printf("refound: %s: head %llu after the checkpoint at %llu, journal flushes %llu\n", context.c_str(), ull(m.applied_index), ull(checkpoint_at), ull(release_flushes));
+		std::printf("refound: %s: %s; head %llu, the checkpoint at %llu; the release's journal flushes %llu\n", context.c_str(), waited ? "the release waited for the next checkpoint" : "released at the head",
+			ull(h.strata().manifest().applied_index), ull(checkpoint_at), ull(release_flushes));
 	}
 	const auto before = cut_past(w, x, end, floor);
 	check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening));
 	replayed(w, x, floor, before);
+	++cases;
+}
+
+// --- the rule table (group-close.md, "The rule table", D199) --------------------------------
+
+// A3: the device calls each commit site issues, by value, for two disks and one, plain and full.
+// A site's window counts every flush and ordering point through the journal host's IO and the
+// group's directory; the journal and strata core issue their own too, the same in every layout
+// (calls, not their effect). The group's share: flushes past the full two-disk run's (the group
+// flushes nothing in full mode), ordering points past the plain two-disk run's (it orders nothing
+// there). Each site's expected share: `n` journal and index settles, a flush each on two plain
+// disks, a barrier each on one plain disk, nothing in full mode.
+struct site_calls {
+	device_calls journal, index;
+};
+struct layout_run {
+	bool one_disk, full;
+	const char* name;
+};
+constexpr layout_run layouts[] = {{false, false, "plain, two devices"}, {true, false, "plain, one device"}, {false, true, "full, two devices"}, {true, true, "full, one device"}};
+const char* const sites[] = {"a checkpoint over a write", "a flight's pin", "a superseded pin's release", "the next checkpoint, releasing it", "a checkpointing close", "a learner's stage and activation"};
+constexpr std::size_t site_count = std::size(sites);
+
+std::optional<std::array<site_calls, site_count>> rule_run(const layout_run& l) {
+	context = std::string("rule table, ") + l.name;
+	world w(1, 1, false, {}, l.one_disk);
+	std::mt19937_64 gen(1);
+	auto& x = *w.nodes.at(1);
+	if (l.full) {
+		x.name_full();
+	} else {
+		plain(x);
+	}
+	if (!prepared(w, gen, 4)) { return std::nullopt; }
+	flush_both(x);
+	auto& g = *x.p->g;
+	std::array<site_calls, site_count> out{};
+	std::size_t at = 0;
+	site_calls mark{};
+	const auto open_site = [&] { mark = {x.journal_calls, x.index_calls}; };
+	const auto close_site = [&](node& y) {
+		out[at++] = {{y.journal_calls.flushes - mark.journal.flushes, y.journal_calls.orders - mark.journal.orders}, {y.index_calls.flushes - mark.index.flushes, y.index_calls.orders - mark.index.orders}};
+	};
+	if (!written(w, x, g, "P|r|one")) { return std::nullopt; }
+	open_site();
+	if (!checkpointed(w, x, "the first")) { return std::nullopt; }
+	close_site(x);
+	const auto& b = g.recovered();
+	const cs::SnapshotKey key{b.term, 1, cs::LogBoundary{b.position, b.term}};
+	open_site();
+	g.install_needed(9, key);
+	for (int i = 0; i < 2000; ++i) { w.step(); }
+	close_site(x);
+	if (!check(g.strata().manifest().pins.size() == 1, "the flight pins the bundle")) { return std::nullopt; }
+	const auto flight_pin = g.strata().manifest().pins.front();
+	const auto holds = [&](std::uint64_t generation) {
+		const auto& pins = g.strata().manifest().pins;
+		return std::find(pins.begin(), pins.end(), generation) != pins.end();
+	};
+	if (!written(w, x, g, "P|r|two") || !checkpointed(w, x, "the superseding") || !written(w, x, g, "P|r|three")) { return std::nullopt; }
+	const auto head = g.strata().manifest().applied_index;
+	open_site();
+	g.install_released(9, key, cs::SnapshotReleaseReason::Installed);
+	for (int i = 0; i < 2000; ++i) { w.step(); }
+	close_site(x);
+	check(g.strata().manifest().applied_index == head && holds(flight_pin), "the release waits: strata's head kept, the pin held");
+	open_site();
+	if (!checkpointed(w, x, "the next")) { return std::nullopt; }
+	close_site(x);
+	check(!holds(flight_pin) && g.strata().manifest().applied_index > head, "the next checkpoint releases the superseded pin at its head");
+	if (!written(w, x, g, "P|r|four")) { return std::nullopt; }
+	open_site();
+	auto c = start(x.p->loop_ref(), g.close());
+	x.run();
+	for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
+	if (!check(c->done && !c->error, "the close completes: " + error_of(c))) { return std::nullopt; }
+	close_site(x);
+	// A learner's install, on its own node: its window opens at its boot.
+	x.p->g.reset();
+	w.attach(x);
+	if (!check(opened(w, x), "the voter reopens: " + error_of(x.p->opening))) { return std::nullopt; }
+	auto& j = w.add_joiner(2);
+	if (l.full) {
+		j.name_full();
+	} else {
+		plain(j);
+	}
+	mark = {};
+	if (!change(w, 1, [&](cs::Membership& m) {
+		m.members.push_back({j.id, j.id, cs::MemberRole::Learner});
+		m.next_incarnation = j.id + 1;
+	}, 1)) { return std::nullopt; }
+	if (!check(w.settle(), "the learner joins") || !check(j.p->g->installs() == 1, "the learner installs once")) { return std::nullopt; }
+	close_site(j);
+	return out;
+}
+
+void rule_table() {
+	std::array<std::array<site_calls, site_count>, std::size(layouts)> runs{};
+	for (std::size_t r = 0; r < std::size(layouts); ++r) {
+		auto run = rule_run(layouts[r]);
+		if (!run) { return; }
+		runs[r] = *run;
+	}
+	// The group's settles per site: journal, index.
+	constexpr std::pair<std::uint64_t, std::uint64_t> settles[site_count] = {{1, 1}, {0, 0}, {0, 0}, {1, 1}, {1, 1}, {1, 1}};
+	context = "rule table";
+	for (std::size_t i = 0; i < site_count; ++i) {
+		const auto& two_plain = runs[0][i];
+		const auto& two_full = runs[2][i];
+		for (std::size_t r = 0; r < std::size(layouts); ++r) {
+			const auto& l = layouts[r];
+			const auto& v = runs[r][i];
+			const auto share = [&](const device_calls& mine, const device_calls& flush_base, const device_calls& order_base) {
+				return std::pair<std::int64_t, std::int64_t>{std::int64_t(mine.flushes) - std::int64_t(flush_base.flushes), std::int64_t(mine.orders) - std::int64_t(order_base.orders)};
+			};
+			const auto journal = share(v.journal, two_full.journal, two_plain.journal), index = share(v.index, two_full.index, two_plain.index);
+			const auto want = [&](std::uint64_t n) {
+				const auto k = std::int64_t(n);
+				return l.full ? std::pair<std::int64_t, std::int64_t>{0, 0} : l.one_disk ? std::pair<std::int64_t, std::int64_t>{0, k} : std::pair<std::int64_t, std::int64_t>{k, 0};
+			};
+			std::printf("refound: rule table: %s, %s: journal %lld flushes, %lld barriers; index %lld flushes, %lld barriers\n", sites[i], l.name, (long long)journal.first, (long long)journal.second,
+				(long long)index.first, (long long)index.second);
+			check(journal == want(settles[i].first), std::string(sites[i]) + ", " + l.name + ": the journal's cell");
+			check(index == want(settles[i].second), std::string(sites[i]) + ", " + l.name + ": the index's cell");
+		}
+	}
 	++cases;
 }
 
@@ -1424,7 +1579,11 @@ bool refound_kill_cut(std::uint64_t seed, bool full, bool one_disk, bool equal_i
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
-	if (!full) { plain(x); }
+	if (full) {
+		x.name_full();
+	} else {
+		plain(x);
+	}
 	if (!prepared(w, gen, 4)) { return false; }
 	flush_both(x);
 	const auto target = fresh(equal_ids ? gid : 9);
@@ -1483,12 +1642,12 @@ bool refound_kill_cut(std::uint64_t seed, bool full, bool one_disk, bool equal_i
 	return !restarted;  // once the restart served the target before the cut, later cuts are past it
 }
 
-// Row 7 (D197, review N2): a voter holds the installed bundle's pin while uploads apply past its
-// checkpoint; its close's checkpoint cannot fit the voter's replacement pool, so the close
-// publishes nothing and `release_pins_held` releases the pin with strata applied past its head.
-// That commit moves the head, the journal's device flushed first. A power cut, each end: the
-// voter opens and replays.
-std::uint64_t held_moved = 0;
+// Row 7 (D197, review N2; D199): a voter holds the installed bundle's pin while uploads apply past
+// its checkpoint; its close's checkpoint cannot fit the voter's replacement pool, so the close
+// publishes nothing, and `release_pins_held` would move strata's head to release the pin. It keeps
+// the pin in strata's manifest instead, the head where it was, no device flushed. A power cut, each
+// end: the voter opens and replays, and its first checkpoint releases the pin the close left.
+std::uint64_t held_kept = 0;
 void held_cut(std::uint64_t seed, bool one_disk, int end) {
 	context = "held cut, " + disks(one_disk) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
@@ -1526,16 +1685,21 @@ void held_cut(std::uint64_t seed, bool one_disk, int end) {
 	for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
 	if (!check(c->done && c->error, "the close's checkpoint does not fit the pool: " + error_of(c))) { return; }
 	const auto& m = g.strata().manifest();
-	if (!check(m.pins.empty(), "the close releases the pin: " + std::to_string(m.pins.size()) + " left")) { return; }
-	if (m.applied_index > head) {
-		++held_moved;
-		check(flushes() > before_close, "the close's release that moves strata's head flushes the journal's device");
-	}
-	if (seed == 1) { std::printf("refound: %s: head %llu after the release, %llu before; %s\n", context.c_str(), ull(m.applied_index), ull(head), error_of(c).c_str()); }
+	check(m.applied_index == head, "the close's release keeps strata's head: " + std::to_string(m.applied_index) + ", " + std::to_string(head) + " before");
+	check(flushes() == before_close, "the close flushes nothing: " + std::to_string(flushes() - before_close));
+	if (!m.pins.empty()) { ++held_kept; }
+	if (seed == 1) { std::printf("refound: %s: head %llu after the close, %llu before, %zu pins kept; %s\n", context.c_str(), ull(m.applied_index), ull(head), m.pins.size(), error_of(c).c_str()); }
+	const auto left = m.pins;
+	x.replacement_pool.reset();  // the reopen checkpoints
 	const auto before = cut_past(w, x, end, floor);
 	++cases;
 	if (!check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening))) { return; }
 	replayed(w, x, floor, before);
+	if (!checkpointed(w, x, "the reopened voter's")) { return; }
+	const auto& now = x.p->g->strata().manifest().pins;
+	for (const auto generation : left) {
+		check(std::find(now.begin(), now.end(), generation) == now.end(), "the first checkpoint releases the pin the close left, generation " + std::to_string(generation));
+	}
 }
 
 // Chained ids (C1, `id-only`): shard C takes A's freed id; A's finish, run again after C's target
@@ -2019,6 +2183,12 @@ int main(int argc, char** argv) {
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;
 	}
+	if (only == "rule-table") {  // A3 (D199): each commit site's device calls, by value, per layout
+		failures_shown = failures_fatal = 1000000;
+		rule_table();
+		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
+		return failures || !cases ? 1 : 0;
+	}
 	// `held-cut [N]` (row 7, review N2): seeds 1 to N (default 8), one disk and two, each cut end; at
 	// least one close's release moves strata's head, or the case proves nothing.
 	if (only == "held-cut") {
@@ -2029,8 +2199,8 @@ int main(int argc, char** argv) {
 				for (int end = 0; end < 3; ++end) { held_cut(seed, one_disk, end); }
 			}
 		}
-		std::printf("refound: held cut: %llu closes' releases moved strata's head\n", ull(held_moved));
-		check(held_moved > 0, "a close's release moves strata's head");
+		std::printf("refound: held cut: %llu closes kept a pin rather than move strata's head\n", ull(held_kept));
+		check(held_kept > 0, "a close keeps a pin whose release would move strata's head");
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;
 	}
@@ -2055,8 +2225,8 @@ int main(int argc, char** argv) {
 		if (only == "running-cut") {
 			std::printf("refound: running cut: %llu of the coin's cuts lost to the turn log (journal-running-cut)\n", ull(turn_log_lost));
 		} else {
-			std::printf("refound: release cut: %llu releases moved strata's head\n", ull(release_moved));
-			check(release_moved > 0, "a release moves strata's head");
+			std::printf("refound: release cut: %llu releases waited for the next checkpoint\n", ull(release_waited));
+			check(release_waited > 0, "a release that would move strata's head waits");
 		}
 		std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 		return failures || !cases ? 1 : 0;

@@ -135,8 +135,13 @@ struct node {
 	std::uint64_t witness_ranges = 0, witness_images = 0;  // a witness's Sink answered, by its processes that stopped
 	fl::filesystem host_disk, dir_disk;  // dir_disk: the group's, strata's names and the file set's under its prefix
 	bool one_disk = false;  // the journal and the index in two directories of dir_disk
+	bool full = false;  // the loop names full mode: a test that keeps faultfs's full syncs on purpose
+	// The device flushes and ordering points through the host's IO and the group's directory, every process.
+	device_calls journal_calls, index_calls;
 	fl::filesystem& journal_disk() { return one_disk ? dir_disk : host_disk; }
-	std::unique_ptr<fl::io> index_io() { return std::make_unique<fl::io>(dir_disk, one_disk ? "index" : ""); }
+	std::unique_ptr<group_io> index_io() { return std::make_unique<group_io>(dir_disk, one_disk ? "index" : "", &index_calls); }
+	// What the node's loop names (group-close.md, the rule table): its disks, and full mode only when named.
+	sg::durability layout() const { return {one_disk, full}; }
 	strata::byte_budget storage{std::uint64_t(1) << 30};
 	std::optional<std::uint64_t> replacement_pool;  // the admission's, when not the world's
 	std::map<std::uint64_t, blob::app::seen_entry> log;
@@ -170,6 +175,11 @@ struct node {
 	std::string fence_reason() const { return witness ? p->w->fence_reason() : p->g->fence_reason(); }
 	std::set<cs::NodeId> installs_needed() const { return witness ? std::set<cs::NodeId>{} : p->g->installs_needed(); }
 	bool open() const { return p && p->opening->done && !p->opening->error; }
+	// faultfs's full syncs kept on purpose, and the loop told so: the rule table's full cells.
+	void name_full() {
+		full = true;
+		if (p) { p->lp->durability = layout(); }
+	}
 	void run() {
 		if (p) { p->loop_s.run(); }
 	}
@@ -259,8 +269,9 @@ struct world {
 	void boot(node& x) {
 		auto p = std::make_unique<node::process>();
 		p->loop_s.advance(now * ms);
-		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : ""), j::Identity{'N', char('0' + (x.speaks_as ? x.speaks_as : x.id))}, j::HostOptions{1, turn_options});  // an outsider is its node's copy
+		p->host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(x.journal_disk(), x.one_disk ? "journal" : "", &x.journal_calls), j::Identity{'N', char('0' + (x.speaks_as ? x.speaks_as : x.id))}, j::HostOptions{1, turn_options});  // an outsider is its node's copy
 		p->lp = std::make_unique<sg::loop>(p->loop_ref(), j::completion_ref::of(p->inline_io), *p->host, 0, seed * 31 + x.id);
+		p->lp->durability = x.layout();
 		const auto from = x.speaks_as ? x.speaks_as : x.id, sender = x.id;
 		p->lp->send = [this, from, sender](cs::GroupId, cs::Send s) { net.push_back({from, s.peer, std::move(s.message), std::nullopt, sender}); };
 		p->lp->send_transfer = [this, from, sender](cs::GroupId, cs::SendTransfer t) { net.push_back({from, t.peer, cs::Message{}, std::move(t.frame), sender}); };

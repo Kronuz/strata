@@ -37,23 +37,38 @@ MUTANTS = {
     # writes its record out (the checkpoint's or the close's): the log forgets what the index
     # lacks (index older). Also kills `close-cut 16` and `checkpoint-cut 16`.
     "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
-        "\t\t});\n\t\tfiles_.io().flush_device();\n", "\t\t});\n")]),
+        "\t\t});\n\t\tsettle(files_.io());\n", "\t\t});\n")]),
     # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
     # write placed during the close's checkpoints is past it.
     "close-flush-early": ("crash plain", [(GROUP,
         "\t\tcommit_at(b.position, [&] {\n", "\t\tcommit_at(0, [&] {\n"), (GROUP,
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),
-    # D197: the stale pin of an earlier process released after replay applied past the
-    # checkpoint, committing strata there with no journal flush first (journal older).
-    "release-stale-unflushed": ("release-cut 8", [(GROUP,
-        "commit_at(ix_->applied().index, [&] { ix_->release(generation); });",
-        "commit_at(0, [&] { ix_->release(generation); });")]),
-    # D197: a superseded pin released after a write applied past the checkpoint, committing
-    # strata there with no journal flush first (journal older).
-    "release-superseded-unflushed": ("release-cut 8", [(GROUP,
-        "commit_at(ix_->applied().index, [&] { release_pin(*ix_, gone->pin); });",
-        "commit_at(0, [&] { release_pin(*ix_, gone->pin); });")]),
+    # D199: a release commits strata at its applied position, past its durable head, with no
+    # journal call first (journal older on two disks); release-cut checks by value that no
+    # release moves the head.
+    "release-moves-head": ("release-cut 8", [(GROUP,
+        "\t\t\tif (head_moves()) { return step::done; }\n\t\t\ttry {\n\t\t\t\tix_->release(generation);\n",
+        "\t\t\ttry {\n\t\t\t\tix_->release(generation);\n"), (GROUP,
+        "\t\t\tif (head_moves()) { return step::done; }\n\t\t\ttry {\n\t\t\t\trelease_pin(*ix_, gone->pin);\n",
+        "\t\t\ttry {\n\t\t\t\trelease_pin(*ix_, gone->pin);\n")]),
+    # D199 rule table: two devices in plain mode lose their device flush (journal before a head
+    # move, index before the base moves): a cut refuses the reopen.
+    "two-devices-unflushed": ("checkpoint-cut 16", [(GROUP,
+        "\t\t} else {\n\t\t\tio.flush_device();\n\t\t}\n", "\t\t}\n")]),
+    # D199 rule table: one device loses its barrier. The cut cases on one disk do not see it (the
+    # journal's ordered turns and strata's leading points order one device too); the rule table
+    # checks the call by value.
+    "one-device-unbarriered": ("rule-table", [(GROUP,
+        "\t\tif (named.one_device) {\n\t\t\tio.order_files_and_directory({});\n\t\t} else {\n",
+        "\t\tif (named.one_device) {\n\t\t} else {\n")]),
+    # D199 rule table, one cell swapped: one device in plain mode flushes instead of ordering.
+    "one-device-flushed": ("rule-table", [(GROUP,
+        "\t\tif (named.one_device) {\n\t\t\tio.order_files_and_directory({});\n",
+        "\t\tif (named.one_device) {\n\t\t\tio.flush_device();\n")]),
+    # D199 rule table: full mode flushes as two plain devices do.
+    "full-flushed": ("rule-table", [(GROUP,
+        "\t\tif (named.full) { return; }\n", "")]),
     # D197: an install's activation commits strata at the image's boundary with no journal flush
     # first: a cut that loses the journal's cache holds no group under strata's head.
     "activation-unflushed": ("release-cut 64", [(GROUP,
@@ -63,12 +78,12 @@ MUTANTS = {
     # before a journal flush covers it: a cut that loses the journal's cache restores a bundle that
     # names a removed file (damaged).
     "retire-unflushed": ("retire-cut 4", [(GROUP,
-        "\t\tthrough = std::min(through, journal_flushed_.load());\n", "")]),
+        "\t\tthrough = std::min(through, journal_settled_.load());\n", "")]),
     # Removals row 3 (F2): a kill's reopen removes the set names its restored bundle omits with that
     # bundle in the journal drive's cache only: a cut that loses it restores one that names a
     # removed file (damaged).
     "recover-unflushed": ("kill-cut 4", [(GROUP,
-        "\t\t\tfiles_.recover(b.files, [this] { flush_journal(); });\n", "\t\t\tfiles_.recover(b.files);\n")]),
+        "\t\t\tfiles_.recover(b.files, [this] { settle_journal(); });\n", "\t\t\tfiles_.recover(b.files);\n")]),
     # Removals rows 5-9 (F3): the damage marker's reason synced, not ordered ahead of its rename: a
     # cut keeps the marker without its reason.
     "damage-reason-unordered": ("quarantine-cut 64", [(REPAIR,
@@ -103,7 +118,7 @@ MUTANTS = {
     # D197: a learner's complete stage left in the index drive's cache when it answers validated,
     # so consensus records the image as the journal's base: a cut loses the stage (index older).
     "install-unflushed": ("release-cut 2", [(GROUP,
-        "\t\t\t\tfiles_.io().flush_device();\n\t\t\t\tok = true;\n", "\t\t\t\tok = true;\n")]),
+        "\t\t\t\tsettle(files_.io());\n\t\t\t\tok = true;\n", "\t\t\t\tok = true;\n")]),
     # D197: the activation's strata install not ordered ahead of the stage's removal: a cut keeps
     # the removals and loses the install (the learner below the journal's base, or P_b > P_H).
     "activation-unordered": ("release-cut 64", [(INSTALL,
@@ -112,7 +127,7 @@ MUTANTS = {
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone.
     "unlink-unbarriered": ("crash plain kill", [(GROUP,
-        "\t\t\t\t\t\t\tif (!founded) { flush_journal(); }\n",
+        "\t\t\t\t\t\t\tif (!founded) { settle_journal(); }\n",
         "")]),
     # C1: journal's found not durable on return (its four device flushes gone: the founding table
     # commits' and its publication turn's), so nothing flushes before the marker's unlink.
@@ -131,11 +146,10 @@ MUTANTS = {
     "finish-unflushed": ("refound-kill-cut", [(REFOUND,
         "\tif (!m) { co_return; }\n\tdirectory.sync_directory();\n\tdirectory.flush_device();\n",
         "\tif (!m) { co_return; }\n")]),
-    # D197 row 7 (review N2): a close's release of its held pins commits strata past its head with
-    # no journal flush first (journal older).
-    "held-unflushed": ("held-cut", [(GROUP,
-        "commit_at(ix_->applied().index, [&] { ix_->release(g); });",
-        "commit_at(0, [&] { ix_->release(g); });")]),
+    # D197 row 7 (review N2; D199): a close's release of its held pins commits strata past its head
+    # with no journal call first (journal older); held-cut checks the head by value.
+    "held-moves-head": ("held-cut", [(GROUP,
+        "\t\t\tif (head_moves()) { return; }\n", "")]),
     # C1: the marker's bytes synced, not ordered ahead of its rename: a plain power cut keeps a torn `rf`.
     "marker-unordered": ("marker-cut", [(MARKER,
         "\t\tjn::File* const written[] = {f.get()};\n\t\tdir.order_files_and_directory(written);\n",
