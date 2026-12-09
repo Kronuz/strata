@@ -5,9 +5,13 @@
 // inline flush) is the serial run: at every commit both directories are equal byte for byte.
 #include "kv_test.hh"
 #include "strata/core/executor.hh"
+#include "strata/core/work_pool_executor.hh"
 
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <random>
+#include <thread>
 
 namespace strata {
 struct index_test_access {
@@ -328,6 +332,112 @@ static void build_enospc() {
 	CHECK(ha == hb);
 }
 
+// Builds on a real pool's workers while the writer applies and reads the frozen buffers they build
+// from (N3), as strata::group drives it: the TSan case. Every commit equals the inline run's.
+static void threaded(std::uint64_t seed) {
+	WorkPool::Options po;
+	po.threads = 3;
+	WorkPool pool(po);
+	work_pool_executor ex(pool, 1);
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = seed + 1;
+	o.buffer_share = 2048;
+	o.buffered_docs_cap = 8;
+	side serial(false, o);
+	fl::filesystem fs;
+	fl::io io(fs);
+	o.defer_io = true;
+	o.background = &ex;
+	auto ix = kv_index::create(io, o, uuid_of("pi"));
+	std::mt19937_64 rs(seed), rp(seed), reads(seed + 1);
+	for (int i = 0; i < 400; ++i) {
+		const transaction t = random_entry(rs, true);
+		(void)random_entry(rp, true);
+		const verdict a = serial.apply(t);
+		verdict b;
+		for (int n = 0; n < 100000; ++n) {
+			b = ix.apply(t, {});
+			if (b.result != verdict::flush_owed) { break; }
+			if (gaccess::rotate(ix) == rotation::wait) { std::this_thread::yield(); }
+		}
+		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
+		const std::string k = "Q" + std::to_string(reads() % 20);
+		CHECK(serial.ix.get(k) == ix.get(k));  // through the frozen buffers while workers build them
+		if (i % 50 == 49) {
+			while (gaccess::drain_builds(ix) == rotation::wait) { std::this_thread::yield(); }
+			ix.commit();
+			const std::uint64_t ha = serial.commit(), hb = files_hash(fs);
+			if (ha != hb) { std::fprintf(stderr, "FAIL: threaded seed %llu: commit at entry %d differs\n", (unsigned long long)seed, i); }
+			CHECK(ha == hb);
+		}
+	}
+	ix.close();
+}
+
+// Xapiand's binding (D4): work_pool_executor(pool, 1) with a block_guard that counts, and every
+// background worker held by a long merge. The writer claims the queued builds itself: a checkpoint
+// completes and the guard never runs while it ingests.
+static std::atomic<int> guard_calls{0};
+static void counting_guard(const char*) noexcept { ++guard_calls; }
+
+static void xapiand_binding() {
+	WorkPool::Options po;
+	po.threads = 3;  // two background workers beside the reserve
+	po.block_guard = &counting_guard;
+	WorkPool pool(po);
+	work_pool_executor ex(pool, 1);
+	std::atomic<bool> release{false};
+	std::atomic<int> holding{0};
+	auto m1 = ex.open(), m2 = ex.open();
+	for (auto* g : {m1.get(), m2.get()}) {
+		g->post([&](const task::cancel_token&) {
+			++holding;
+			while (!release.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+		});
+	}
+	while (holding.load() < 2) { std::this_thread::yield(); }
+	fl::filesystem fs;
+	fl::io io(fs);
+	kv_index::options o;
+	o.keyed = true;
+	o.defer_io = true;
+	o.background = &ex;
+	o.buffered_docs_cap = 4;
+	auto ix = kv_index::create(io, o, uuid_of("xb"));
+	// A watchdog ends the merges if the writer ever waits for a worker, so a failure is a count, not a hang.
+	std::thread watchdog([&] {
+		for (int n = 0; n < 5000 && !release.load(); ++n) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+		release = true;
+	});
+	std::mt19937_64 r(3);
+	const auto started = std::chrono::steady_clock::now();
+	int waits = 0;
+	for (int i = 0; i < 100; ++i) {
+		const transaction t = random_entry(r, true);
+		for (int n = 0; n < 1000; ++n) {
+			const verdict v = ix.apply(t, {});
+			if (v.result != verdict::flush_owed) { break; }
+			if (gaccess::rotate(ix) == rotation::wait) { ++waits; }
+		}
+	}
+	while (gaccess::drain_builds(ix) == rotation::wait) { ++waits; }
+	ix.commit();
+	const auto took = std::chrono::steady_clock::now() - started;
+	const int calls = guard_calls.load();
+	const bool held_through = !release.load();
+	release = true;
+	watchdog.join();
+	if (calls != 0) { std::fprintf(stderr, "FAIL: xapiand_binding: the block guard ran %d times while ingesting\n", calls); }
+	CHECK(calls == 0);
+	CHECK(waits == 0);  // nothing ran on a worker: the writer claimed every build
+	CHECK(held_through);  // the merges held the workers throughout
+	CHECK(took < std::chrono::seconds(4));
+	m1.reset();
+	m2.reset();
+	ix.close();
+}
+
 int main() {
 	for (std::uint64_t seed = 0; seed < 12; ++seed) {
 		for (const bool keyed : {true, false}) {
@@ -338,6 +448,8 @@ int main() {
 	CHECK(froze_behind > 0);
 	memory_bound();
 	build_enospc();
+	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
+	xapiand_binding();
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }
