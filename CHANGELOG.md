@@ -4,6 +4,12 @@ Notable changes to `strata`, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the library has no releases, so
 entries are dated.
 
+## 2026-12-09
+
+### Changed
+
+- strata's no-loss ordering costs a barrier on one device and nothing in full mode (D199). `strata::group::loop::durability {one_device, full}` names the host's layout; each commit site's journal-before and index-after call is then a device flush on two devices in plain mode (as before), an ordering point (`F_BARRIERFSYNC` on macOS) on one device, and nothing in full mode, whose syncs already flushed. The default is two devices in plain mode, so a host that names nothing pays what it paid. A pin's release no longer moves strata's head: one made with strata applied past its durable head waits, and the next checkpoint releases it right after its commit; a close keeps such a pin in strata's manifest for the next open (docs/mechanisms/group-close.md, "The rule table"; `group_refound_test rule-table`, `release-cut`, `held-cut`).
+
 ## 2026-12-08
 
 ### Fixed

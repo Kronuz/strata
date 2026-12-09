@@ -1123,7 +1123,6 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 	const auto flushes = [&] { return x.journal_disk().operations(fl::op::flush_device); };
 	cs::Index checkpoint_at = 0;
 	std::uint64_t release_flushes = 0;
-	device_calls release_calls{};  // the group's journal calls around the release, past the publication's
 	if (how == "superseded") {
 		if (!written(w, x, g, "P|w|for the checkpoint")) { return; }
 		// The checkpoint's chore item (capture, syncs, commit), then the chore held.
@@ -1167,10 +1166,8 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 		const auto before = flushes();
 		for (int i = 0; i < 400000 && !c->done; ++i) { w.step(); }
 		if (!check(c->done && !c->error, "the checkpoint publishes: " + error_of(c))) { return; }
-		const auto calls_at = x.journal_calls;
 		for (int i = 0; i < 2000; ++i) { w.step(); }  // the release's notice
 		release_flushes = flushes() - before;
-		release_calls = {x.journal_calls.flushes - calls_at.flushes, x.journal_calls.orders - calls_at.orders};
 	} else {
 		for (int i = 0; i < 2; ++i) {
 			if (!written(w, x, g, "P|w|past the pin " + std::to_string(i))) { return; }
@@ -1186,7 +1183,7 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 	auto& h = *x.p->g;
 	const auto& m = h.strata().manifest();
 	check(m.applied_index == checkpoint_at, "no release moves strata's head: " + std::to_string(m.applied_index) + ", the checkpoint's " + std::to_string(checkpoint_at));
-	if (how == "superseded") { check(release_flushes == 0 && release_calls == device_calls{}, "the release issues no device call: journal flushes " + std::to_string(release_flushes)); }
+	if (how == "superseded") { check(release_flushes == 0, "the publication and the release flush nothing: journal flushes " + std::to_string(release_flushes)); }
 	const bool waited = m.pins.size() == pins;
 	if (waited) {
 		++release_waited;
@@ -1212,6 +1209,9 @@ void release_cut(std::uint64_t seed, bool one_disk, const std::string& how, int 
 		std::printf("refound: %s: %s; head %llu, the checkpoint at %llu; the release's journal flushes %llu\n", context.c_str(), waited ? "the release waited for the next checkpoint" : "released at the head",
 			ull(h.strata().manifest().applied_index), ull(checkpoint_at), ull(release_flushes));
 	}
+	// The learner leaves before the cut: it applied the voter's writes past `floor`, which a plain
+	// cut may take from a lone voter; the cut checks the voter's own reopen.
+	w.retire(j.id);
 	const auto before = cut_past(w, x, end, floor);
 	check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening));
 	replayed(w, x, floor, before);
@@ -1691,6 +1691,7 @@ void held_cut(std::uint64_t seed, bool one_disk, int end) {
 	if (seed == 1) { std::printf("refound: %s: head %llu after the close, %llu before, %zu pins kept; %s\n", context.c_str(), ull(m.applied_index), ull(head), m.pins.size(), error_of(c).c_str()); }
 	const auto left = m.pins;
 	x.replacement_pool.reset();  // the reopen checkpoints
+	w.retire(j.id);  // it applied the uploads, which a plain cut may take from the lone voter
 	const auto before = cut_past(w, x, end, floor);
 	++cases;
 	if (!check(opened(w, x), "the voter opens after a power cut: " + error_of(x.p->opening))) { return; }

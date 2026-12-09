@@ -100,8 +100,10 @@ without the other:
 
 So every checkpoint that commits a new artifact (`checkpoint()`, the chore's, a close's, the
 re-found's close included) runs `sync_and_commit` as: the bundle's files synced,
-`Host::flush_device()` when the commit moves strata's head (the next section), strata committed
-(or committed and pinned), `IO::flush_device()` on the directory, then the publication. A checkpoint that is not fresh (nothing applied past the last
+the journal's device settled when the commit moves strata's head (the D197 section), strata
+committed (or committed and pinned), the directory's device settled, then the publication; on two
+devices in plain mode each settle is a device flush, and the rule table (next section) gives the
+other layouts' calls. A checkpoint that is not fresh (nothing applied past the last
 bundle) commits nothing and flushes nothing, so a clean close, made now or deferred, flushes
 neither device. What each step flushes, counted by `close-cut` and `checkpoint-cut` on two
 faultfs devices in plain mode (each row checked by value, every seed):
@@ -114,10 +116,10 @@ faultfs devices in plain mode (each row checked by value, every seed):
 | a close with a write past its checkpoint (a new artifact) | now | 1 | 1 |
 | a close with a write past its checkpoint (a new artifact) | deferred | 1 | 1 |
 
-`IO::flush_device` flushes in any mode, so a full-mode checkpoint pays the two flushes too, after
-syncs that already flushed; the IO does not name its mode.
+`IO::flush_device` flushes in any mode and the IO does not name its mode, so the host names it
+(`loop::durability`, the rule table): a full-mode host that names it pays no flush past its syncs.
 
-What the flushes cost, by `refound_cost 50 checkpoint plain` and `refound_cost 50 release plain`
+What the flushes cost before D199, by `refound_cost 50 checkpoint plain` and `refound_cost 50 release plain`
 under a strict hold on the macOS development machine (job 261208-123805-d89abe, strata:90384831,
 two runs each, alternated). The before side is strata:941e2e7a with this bench; both sides ran on
 one APFS volume (no `host root`), so the numbers are flushes of one drive, not of two. The before
@@ -132,7 +134,7 @@ side's first run is cold (12.0, 8.1 and 1.5 ms); the table gives each side's two
 File syncs are unchanged (25.10, 21.12 and 4.00 per group). The flushes are the whole difference:
 about 9x per checkpoint, 7x per checkpointing close and 22x per head-moving release on this drive
 against the warm before run. Cutting them (one barrier where a flush is not needed, batched head
-moves) is quest strata-flush-cost's (D199); this mechanism keeps its no-loss rule.
+moves) is D199's: the rule table and its cost, next.
 A release that keeps the head (strata at the checkpoint) flushes nothing. A learner's install pays
 one index-device flush after its stage, beside a transfer of the whole image; it is not timed here.
 
@@ -203,22 +205,25 @@ the journal's base: a checkpoint's publication, after the checkpoint's commit, a
 after the learner answers validated, which consensus takes as the stage being the image. So the
 index's device is flushed after a checkpoint's commit and after a complete stage, before the
 answer; a later commit that a cut loses leaves P_H at an earlier head, which the base never passed.
+"Flushed" here is the two-device plain cell; each site's call in every layout is the rule
+table's (D199, above), through `settle(io)` (group.hh:1326).
 
 Every site that commits strata a group's index sees. "Moves P_H" says when the head the commit
-records can pass the durable one; the group's sites all commit through `commit_at(head, commit)`
-(group.hh:1308), which flushes the journal's device when `head` is past `manifest().applied_index`:
+records can pass the durable one; the group's head-moving sites commit through
+`commit_at(head, commit)` (group.hh:1320), which settles the journal's device when `head` is past
+`manifest().applied_index`; a release commits only when it keeps the head (`head_moves()` false):
 
-| Site | File:line | Moves P_H | Journal flush before | Index flush after |
+| Site | File:line | Moves P_H | Journal call before | Index call after |
 |---|---|---|---|---|
-| a checkpoint's commit, `sync_and_commit` | group.hh:1281, 1283 | a fresh checkpoint: yes | `commit_at` | yes, 1296 |
-| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1281, install.hh:372 | as the checkpoint | `commit_at` | yes, 1296 |
+| a checkpoint's commit, `sync_and_commit` | group.hh:1291, 1294 | a fresh checkpoint: yes | `commit_at` | yes, 1309 |
+| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1294, install.hh:372 | as the checkpoint | `commit_at` | yes, 1309 |
 | `make_pin`'s release after a failed listing | install.hh:378 | no: the head its checkpoint just recorded | not needed | not needed |
-| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1538 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (flushes nothing) | not needed |
-| `release_superseded`: the stale pins of an earlier process | group.hh:1661 | yes: queued at `recover` (1410), it can run after replay applied past P_H | `commit_at` | not needed |
-| `release_superseded`: a superseded pin | group.hh:1684 | yes: queued at a publication (1269), a refused one (1261), an activation (1804) and a flight's release (592), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
-| `release_pins_held`: a close's, made now or deferred | group.hh:1743 | yes when the close's checkpoints stopped short of the commit index (a refused or failed publication), else no | `commit_at`; `held-cut` reaches it: a voter holding the installed bundle's pin closes after uploads applied past strata's head, its checkpoint too large for its replacement pool, so the close publishes nothing and the release moves the head (mutant `held-unflushed`) | not needed |
-| a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1772, 1777, 1791 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1777, before the answer |
-| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1420, install.hh:665 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: the flushed complete stage is an accepted base (`binding`) until the stage's removal, which the activation orders behind the install (below) |
+| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1563 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (issues nothing) | not needed |
+| `release_pins`: the stale pins of an earlier process | group.hh:1685 | no (D199): queued at `recover` (1435), it can run after replay applied past P_H; then it waits, and the next checkpoint runs it right after its commit (1216), at that head | not needed | not needed |
+| `release_pins`: a superseded pin | group.hh:1685 | no (D199): queued at a publication (1282), a refused one (1274), an activation (1840) and a flight's release, each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc); then it waits for the next checkpoint, as above (`release-cut`, mutant `release-moves-head`) | not needed | not needed |
+| `release_pins_held`: a close's, made now or deferred | group.hh:1764 | no (D199): when the close's checkpoints stopped short of the commit index (a refused or failed publication), the pin stays in strata's manifest and the next open releases it as stale; `held-cut` reaches it: a voter holding the installed bundle's pin closes after uploads applied past strata's head, its checkpoint too large for its replacement pool (mutant `held-moves-head`) | not needed | not needed |
+| a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1793, 1813, 1827 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1813, before the answer |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1445, install.hh:665 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: the settled complete stage is an accepted base (`binding`) until the stage's removal, which the activation orders behind the install (below) |
 | an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
 | the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no**: the hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group | not needed |
 
