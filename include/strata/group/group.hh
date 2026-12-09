@@ -238,7 +238,7 @@ public:
 		  handoff_after_(c.options.timing.election_max * 1'000'000), opening_(std::make_unique<config>(std::move(c))), files_(directory), app_(&app), chore_(chore), ix_(&index) {
 		handoff_.self = this;
 		handoff_.fire = &handoff_fired;
-		group_access<layout>::on_built(*ix_, [this] { build_done(); });
+		built_ = group_access<layout>::on_built(*ix_, [this] { build_done(); });
 	}
 	group(const group&) = delete;
 	group& operator=(const group&) = delete;
@@ -247,7 +247,7 @@ public:
 	// loop's table and close() or a failed open() leaves it, both on the loop, so a host may
 	// destroy a group it never opened, closed or failed to open on any thread (the catalog does).
 	~group() override {
-		group_access<layout>::on_built(*ix_, {});  // no build's notifier reaches the group from here on
+		group_access<layout>::clear(built_);  // no build's notifier reaches the group from here on; the index may be gone
 		if (!attached_) { return; }
 		if (handoff_.armed()) { loop_->scheduler().cancel(handoff_); }
 		loop_->detach(id_);
@@ -2097,6 +2097,7 @@ private:
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
 	bool running_ = false, stalled_ = false, build_parked_ = false, closed_ = false;  // closed_: torn down, chore items refused
 	std::uint64_t build_seen_ = 0;  // on the chore
+	typename group_access<layout>::notifier built_;  // the index's build notifier, cleared at the end
 	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;

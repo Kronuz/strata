@@ -82,8 +82,12 @@ void basic_index<Layout>::seed_identities() {
 
 template <class Layout>
 void basic_index<Layout>::freeze() {
+	freeze_owed_ = false;  // whoever freezes, the owed freeze is this one
 	if (holds_rejected()) { wb_.reset(); }  // views that hold it keep it alive
-	if (!wb_ || wb_->order.size() == 0) { return; }
+	if (!wb_ || wb_->order.size() == 0) {
+		reserved_ = frozen_reserved_;  // nothing to write: the active buffer's reservations end, as at a flush
+		return;
+	}
 	assert(pending_docs_.empty());
 	buffer& b = *wb_;
 	auto j = std::make_shared<build_job>();
@@ -106,6 +110,8 @@ void basic_index<Layout>::freeze() {
 		if (b.inv) { b.inv->buf.drain_for_flush(); }  // the build reads only what the freeze drained
 	}
 	frozen_bytes_ += j->bytes;
+	j->reserved = reserved_ - frozen_reserved_;  // the active buffer's, since the last freeze
+	frozen_reserved_ += j->reserved;
 	b.job = std::move(j);
 	frozen_.push_back(std::move(wb_));
 }
@@ -147,7 +153,7 @@ void basic_index<Layout>::flush() {
 		install_built();
 	}
 	if (permit_) { permit_.settle(); }
-	reserved_ = 0;  // the buffer's bytes are on disk now
+	assert(reserved_ == 0 && frozen_reserved_ == 0);  // every buffer's bytes are on disk now
 	settle_storage();
 }
 
@@ -234,7 +240,7 @@ bool basic_index<Layout>::over_stall() const {
 	if (frozen_.empty()) { return false; }
 	const std::uint64_t limit = buffer_limit(), held = frozen_bytes_ + active_bytes() + active_map_bytes();
 	if (opts_.budget && opts_.budget->pressure()) { return held >= limit; }
-	return held >= 2 * limit;
+	return held / 2 >= limit;  // held >= 2L, without 2L's overflow at an unlimited share
 }
 
 template <class Layout>
@@ -286,7 +292,7 @@ auto basic_index<Layout>::settle_builds(bool all) -> rotation {
 		}
 	}
 	if (install_ready()) { return failed(); }
-	if (!all && (std::exchange(freeze_owed_, false) || holds_rejected())) {
+	if (!all && (freeze_owed_ || holds_rejected())) {
 		const std::size_t before = frozen_.size();
 		freeze();
 		if (frozen_.size() != before) { start_build(); }
@@ -339,7 +345,10 @@ void basic_index<Layout>::install_built() {
 	build_job& j = *fb->job;
 	assert(j.state.load(std::memory_order_acquire) == build_job::built);
 	frozen_bytes_ -= j.bytes;
+	// Its files replace its reservation in the storage count (N4).
 	for (const auto& [name, size] : j.files) { ledger_.track(name, size); }
+	reserved_ -= j.reserved;
+	frozen_reserved_ -= j.reserved;
 	for (std::size_t k = 0; k < j.out.size(); ++k) {
 		// In id order, which the manifest requires: a merge scheduled after the freeze holds a larger id.
 		const std::uint64_t id = j.out[k]->ref.id;
@@ -384,6 +393,7 @@ void basic_index<Layout>::install_built() {
 	}
 	fb->job.reset();
 	frozen_.erase(frozen_.begin());
+	settle_storage();
 	changed();
 }
 
@@ -583,11 +593,19 @@ struct group_access {
 	static rotation drain_builds(index& ix) { return ix.drain_builds(); }
 	// Read before rotate() or drain_builds(): a wait parks until it moves.
 	static std::uint64_t builds_finished(const index& ix) noexcept { return ix.built_->finished.load(std::memory_order_acquire); }
-	// Called on a builder's thread after each build ends; set before the first apply, cleared
-	// before the notifier's target goes.
-	static void on_built(index& ix, std::function<void()> f) {
+	// Called on a builder's thread after each build ends, set before the first apply. The handle
+	// outlives the index, so the notifier's target clears it whenever it goes (clear()).
+	using notifier = std::shared_ptr<typename index::build_signal>;
+	static notifier on_built(index& ix, std::function<void()> f) {
 		const std::lock_guard l(ix.built_->mu);
 		ix.built_->notify = std::move(f);
+		return ix.built_;
+	}
+	// No call reaches the notifier's target once this returns.
+	static void clear(const notifier& n) noexcept {
+		if (!n) { return; }
+		const std::lock_guard l(n->mu);
+		n->notify = nullptr;
 	}
 };
 

@@ -2134,6 +2134,7 @@ private:
 		std::exception_ptr error;           // a failed build's
 		bool reported = false;              // its failure stalled the group; the next rotate retries it
 		std::uint64_t bytes = 0;            // the buffer's at its freeze, in frozen_bytes_ until its install
+		std::uint64_t reserved = 0;         // its storage reservations, in reserved_ until its install (N4)
 		std::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;  // the install's, built on its first need
 		// queued -> running: whoever wins runs the build (a worker, or a waiter on its own thread).
 		bool claim() noexcept {
@@ -3059,6 +3060,7 @@ private:
 	std::vector<std::shared_ptr<buffer>> frozen_;
 	std::uint64_t freezes_ = 0;  // the last freeze number (rule 1)
 	std::uint64_t frozen_bytes_ = 0;  // the frozen buffers' bytes at their freezes (rule 4)
+	std::uint64_t frozen_reserved_ = 0;  // the part of reserved_ the frozen buffers hold (N4)
 	bool freeze_owed_ = false;  // a flush_owed answer the active buffer caused: the rotate freezes it
 	std::unique_ptr<executor::group> build_group_;  // the builds' flush-class group; none: inline
 	std::shared_ptr<build_signal> built_ = std::make_shared<build_signal>();

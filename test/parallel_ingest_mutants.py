@@ -31,9 +31,9 @@ MUTANTS = {
     "rule2-off": [(BUFFER, "if (active_bytes() >= buffer_limit() || active_map_bytes() >= opts_.buffer_share / 4) { return true; }",
                    "if (buffered_bytes() >= buffer_limit() || map_bytes() >= opts_.buffer_share / 4) { return true; }")],
     # Rule 2: the rotate freezes the active buffer at every flush point, not where the serial path does.
-    "freeze-always": [(FLUSH, "if (!all && (std::exchange(freeze_owed_, false) || holds_rejected())) {", "if (!all) {")],
+    "freeze-always": [(FLUSH, "if (!all && (freeze_owed_ || holds_rejected())) {", "if (!all) {")],
     # Rule 4: the stall at L, so the writer waits with one buffer in flight.
-    "stall-at-L": [(FLUSH, "\treturn held >= 2 * limit;\n", "\treturn held >= limit;\n")],
+    "stall-at-L": [(FLUSH, "\treturn held / 2 >= limit;", "\treturn held >= limit;")],
     # Rule 4 off: no stall; memory is unbounded.
     "stall-off": [(FLUSH, "\tif (frozen_.empty()) { return false; }\n\tconst std::uint64_t limit", "\tif (true) { return false; }\n\tconst std::uint64_t limit")],
     # A failed build's retry takes a new id (the serial run's segment ids differ).
@@ -41,6 +41,8 @@ MUTANTS = {
     # A failed build stalls nothing: it is installed as if built.
     "failure-ignored": [(FLUSH, "\t\tif (s == build_job::failed) { return true; }\n\t\tif (s != build_job::built) { return false; }",
                          "\t\tif (s == build_job::failed) { frozen_.front()->job->state.store(build_job::built); }\n\t\telse if (s != build_job::built) { return false; }")],
+    # N4: a frozen buffer's storage reservation outlives its install (reservations only grow).
+    "reservation-kept": [(FLUSH, "\treserved_ -= j.reserved;\n", "")],
 }
 
 

@@ -37,6 +37,10 @@ struct index_test_access {
 	static bool running(const Ix& ix, std::size_t i) { return ix.frozen_[i]->job->state.load() == Ix::build_job::running; }
 	template <class Ix>
 	static std::vector<std::uint64_t> ids(const Ix& ix, std::size_t i) { return ix.frozen_[i]->job->ids; }
+	template <class Ix>
+	static std::uint64_t reserved(const Ix& ix) { return ix.reserved_; }
+	template <class Ix>
+	static std::uint64_t frozen_reserved(const Ix& ix) { return ix.frozen_reserved_; }
 };
 }  // namespace strata
 
@@ -332,6 +336,39 @@ static void build_enospc() {
 	CHECK(ha == hb);
 }
 
+// N4 by value: a frozen buffer's storage reservation ends at its install, so the active buffer's
+// share equals the serial run's at every entry (the serial flush ends them all at its freeze).
+static void storage_reservation() {
+	byte_budget ss(std::uint64_t(1) << 40), sp(std::uint64_t(1) << 40);
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 7;
+	o.buffer_share = 2048;
+	o.buffered_docs_cap = 6;
+	kv_index::options os = o, op = o;
+	os.storage = &ss;
+	op.storage = &sp;
+	side serial(false, os), par(true, op);
+	std::mt19937_64 rs(11), rp(11), chaos(12);
+	std::size_t frozen_seen = 0;
+	for (int i = 0; i < 200; ++i) {
+		const transaction t = random_entry(rs, true);
+		(void)random_entry(rp, true);
+		CHECK(serial.apply(t).result == par.apply(t).result);
+		const std::uint64_t active = access::reserved(par.ix) - access::frozen_reserved(par.ix), want = access::reserved(serial.ix);
+		if (active != want) { std::fprintf(stderr, "FAIL: storage_reservation: entry %d: the active buffer reserves %llu, the serial run %llu\n", i, (unsigned long long)active, (unsigned long long)want); }
+		CHECK(active == want);
+		if (access::frozen(par.ix)) { ++frozen_seen; }
+		par.chaos(chaos);
+		if (i % 40 == 39) {
+			(void)serial.commit();
+			(void)par.commit();
+			CHECK(access::reserved(serial.ix) == 0 && access::reserved(par.ix) == 0 && access::frozen_reserved(par.ix) == 0);
+		}
+	}
+	CHECK(frozen_seen > 0);
+}
+
 // Builds on a real pool's workers while the writer applies and reads the frozen buffers they build
 // from (N3), as strata::group drives it: the TSan case. Every commit equals the inline run's.
 static void threaded(std::uint64_t seed) {
@@ -367,6 +404,7 @@ static void threaded(std::uint64_t seed) {
 		if (i % 50 == 49) {
 			while (gaccess::drain_builds(ix) == rotation::wait) { std::this_thread::yield(); }
 			ix.commit();
+			ix.wait_deletes();  // the pool's deletes, which the serial run makes inline
 			const std::uint64_t ha = serial.commit(), hb = files_hash(fs);
 			if (ha != hb) { std::fprintf(stderr, "FAIL: threaded seed %llu: commit at entry %d differs\n", (unsigned long long)seed, i); }
 			CHECK(ha == hb);
@@ -448,6 +486,7 @@ int main() {
 	CHECK(froze_behind > 0);
 	memory_bound();
 	build_enospc();
+	storage_reservation();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
 	xapiand_binding();
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }

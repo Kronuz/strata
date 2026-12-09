@@ -346,6 +346,8 @@ void basic_index<Layout>::clear_buffer() {
 	wb_.reset();
 	frozen_.clear();
 	frozen_bytes_ = 0;
+	reserved_ = 0;  // the discarded buffers' reservations
+	frozen_reserved_ = 0;
 	pending_docs_.clear();
 }
 
