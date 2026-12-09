@@ -160,6 +160,20 @@ devices in plain mode: every site flushes as before D199. A host that names `one
 drives, or `full` for a plain IO, gives up the guarantee: a cut can refuse the reopen. Off macOS a
 plain sync flushes already (fsync and fdatasync on Linux), so only macOS plain mode pays.
 
+The barrier orders only where the platform promises it. On macOS plain (`F_BARRIERFSYNC`) the order
+holds on an internal Apple SSD and is undocumented on external drives, Fusion and AppleRAID sets,
+disk images and VMs (completion `docs/mechanisms/barriers.md`); plain mode's own turns (D198)
+already rely on the same barrier. "One device" means one drive: two APFS volumes in one container
+have different `st_dev` and count as one device, since a barrier is a command to the drive. FreeBSD
+UFS issues no cache flush and gives no guarantee in either layout (as before D199). A host that
+cannot be sure of its drive names two devices, the default.
+
+The crash model cannot tell the barrier from no call on one device: with `settle` issuing nothing
+there, 2,016 cut cases still pass (probe 261209-013744-7d88c7), because the D198 ordered turns,
+strata's leading ordering points and the publication's ordering point already order one drive. The
+barrier is insurance on real hardware, one per head move and not per turn. `rule-table` proves it
+is issued, by value in every cell (A3).
+
 Every site of the two tables below (the commits that move strata's head, and every removal and
 rename) and of the install table above, with its restart twin. "J" is the journal host's IO
 (`loop.host().io()`), "I" the group's directory. Each group-issued call goes through one function,
@@ -245,8 +259,8 @@ stage to the end of the activation:
 |---|---|---|---|---|
 | a stage's start drops an earlier stage's marker | install.hh:494 | no complete stage | nothing: a marker found there never names the journal's base (`resume` activated or swept it at open; consensus starts no install before the last one's activation) | not needed |
 | a stage's marker, `ip.tmp` -> `ip` | install.hh:594 | a complete stage | its staged bytes, once consensus can take it as the base | the index flush before `validated` (next row); a marker a cut keeps without its bytes waits above the restored bundle, and the restage refetches by CRC32C |
-| the answer `validated` | group.hh:1777, 1791 | the journal's base at the image (consensus's record) | the complete stage | `flush_device()`, 1777 |
-| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1420, install.hh:665 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1420 |
+| the answer `validated` | group.hh:1813, 1827 | the journal's base at the image (consensus's record) | the complete stage | `settle(files_.io())`, 1813 |
+| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1445, install.hh:665 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1445 |
 | the staged manifest's removal | install.hh:678 | the stage stops being strata's fallback | strata's install (its rollover's manifest, its segment copies) | an ordering point, 677 |
 | the staged segments' removal | install.hh:680 | a stage without its strata files | the staged manifest's removal, so a repeat finds the whole staged checkpoint or strata holding it | an ordering point, 679 |
 | the set's files, `ia.*` renamed into place | install.hh:685 | the set at the pin's bytes | nothing of its own: a repeat renames what is left | not needed |
@@ -254,8 +268,8 @@ stage to the end of the activation:
 | `sweep`'s marker removal at the activation's end | install.hh:634 | the install done: the stage no longer the fallback | strata's install, the renames, `clear_damaged` | `sweep`'s ordering point, 633 |
 | `sweep` after a stage strata or the CRC32C refuses: `mark_damaged`, then the marker's removal | install.hh:657, 670, 634 | the stage gone, the replica damaged | the damage marker (`rd`) | `sweep`'s ordering point, 633 |
 | `sweep`'s other names after the marker | install.hh:641 | nothing: names no marker vouches for | nothing | not needed |
-| `release_quarantine` after the activation | group.hh:1428 | a damaged index's set-aside bytes gone | the reinstall | `sweep`'s ordering point: it follows the marker's removal |
-| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:702, group.hh:1782 | the stage gone | nothing: consensus never took it as the base | not needed (`sweep` orders it all the same) |
+| `release_quarantine` after the activation | group.hh:1453 | a damaged index's set-aside bytes gone | the reinstall | `sweep`'s ordering point: it follows the marker's removal |
+| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:702, group.hh:1818 | the stage gone | nothing: consensus never took it as the base | not needed (`sweep` orders it all the same) |
 
 At strata:dd61f3d2 the staged manifest's removal, the segments' and `sweep`'s marker removal had
 no ordering in plain mode: `release-cut 256`'s install case at the coin's end failed 28 of 2304
@@ -268,11 +282,12 @@ damaged stage's activation after its end; each ordering point has a mutant it ki
 activation-unordered` on `release-cut`). An ordering point is a barrier, not a device flush
 (`F_BARRIERFSYNC` on macOS plain), and runs once per activation.
 
-`refound_test release-cut` reaches three rows with the head moving, then cuts power at each end
-(each drive losing its cache in turn, and the coin), on one disk and two: a superseded pin's release
-(the voter's chore held while a write commits, so the write applies before the release), the stale
-pin's release after a kill and replay, and a learner's install. A head-moving release flushes the
-journal's device (checked by value). `running-cut` cuts a running group after a checkpoint raced
+`refound_test release-cut` reaches three rows where a release could move the head, then cuts power
+at each end (each drive losing its cache in turn, and the coin), on one disk and two: a superseded
+pin's release (the voter's chore held while a write commits, so the write applies before the
+release), the stale pin's release after a kill and replay, and a learner's install. Such a release
+waits and moves nothing (the head unmoved, no flush, checked by value); the next checkpoint runs it
+at its own head. `running-cut` cuts a running group after a checkpoint raced
 by a write, on one disk and two.
 
 ## Every removal and rename, and the record it relies on
@@ -294,24 +309,24 @@ twin does.
 
 Every site in `include/strata/group/` and `include/strata/core/`, by the operation that reaches it
 (retire, recovery, quarantine, reclaim, close, checkpoint, release, install, re-found). "Plain"
-names the call that puts the record on the device first in plain mode, on one disk and two; "Full"
-the same in full mode, where each sync is durable on return. F1 to F4 are round 5's correctness
+names the call that puts the record on the device first in plain mode (a device flush on two devices, an ordering point on one: the rule table); "Full"
+the same in full mode, where each sync is durable on return and a site issues nothing past it. F1 to F4 are round 5's correctness
 findings, C1 and C5 the whole-mechanism review's (Detent `.campaign/detent/reviews/`):
 
-| # | Operation: site | File:line | Removes or renames | Relies on | Plain, one disk and two | Full | Restart | Cut test | State |
+| # | Operation: site | File:line | Removes or renames | Relies on | Plain: two devices flush, one device barrier | Full | Restart | Cut test | State |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | checkpoint and close: `unlink_retired` after the publication | group.hh:1268 -> file_set.hh:106 | set files retired at or below the bundle | a bundle at or past the retire, in the journal: a cut must restore none that names the file | `unlink_through` (group.hh:1749-1750) unlinks only through the last bundle published before a journal device flush (`flush_journal`, group.hh:1314, which every `commit_at` that moves the head runs): a retired file waits one checkpoint longer. Without it none: the publication's turn is pushed, not flushed (journal turn_driver.h:60) | the same: the flush is a device flush in every mode, and the publication's turn is not synced | a new process holds no retired file: its recovery removes what the restored bundle omits (row 3) | `retire-cut`, `mid-cut` | F1 fixed; mutant `retire-unflushed` |
-| 2 | release: `release_superseded`'s `unlink_retired` | group.hh:1693 -> file_set.hh:106 | set files a released pin held | as row 1 | as row 1 | as row 1 | as row 1 | `retire-cut` | F1 fixed, as row 1 |
-| 3 | recovery and activation: `files_.recover`'s removals | group.hh:1435 -> file_set.hh:141 | set names the restored bundle omits | the restored bundle in the journal; after a kill it may be in the journal drive's cache only | `recover`'s `before_first_removal` (file_set.hh:140) is `flush_journal` (group.hh:1435): the journal's device flushed once, before the first removal, only when one is due | the same flush | itself: every open runs it, so a repeat after a kill flushes before its first removal | `kill-cut` (the kill before the retiring checkpoint: the second bundle cached, `up-900` retired) | F2 fixed; mutant `recover-unflushed` |
+| 1 | checkpoint and close: `unlink_retired` after the publication | group.hh:1281 -> file_set.hh:106 | set files retired at or below the bundle | a bundle at or past the retire, in the journal: a cut must restore none that names the file | `unlink_through` (group.hh:1785-1786) unlinks only through the last bundle published before a journal settle (`settle_journal`, group.hh:1337, which every `commit_at` that moves the head runs): a flush of the journal's device on two devices, a barrier on one; a retired file waits one checkpoint longer. Without the settle none: the publication's turn is pushed, not flushed (journal turn_driver.h:60) | none: a publication is a turn's write and data sync, durable on return (journal `TurnBarrier`), so `settle_journal` issues nothing in either layout and `unlink_through` gates the same | a new process holds no retired file: its recovery removes what the restored bundle omits (row 3) | `retire-cut`, `mid-cut` | F1 fixed; mutant `retire-unflushed` |
+| 2 | release: `release_superseded`'s `unlink_retired` | group.hh:1678 -> file_set.hh:106 | set files a released pin held | as row 1 | as row 1 | as row 1 | as row 1 | `retire-cut` | F1 fixed, as row 1 |
+| 3 | recovery and activation: `files_.recover`'s removals | group.hh:1460 -> file_set.hh:141 | set names the restored bundle omits | the restored bundle in the journal; after a kill it may be in the journal drive's cache only | `recover`'s `before_first_removal` (file_set.hh:140) is `settle_journal` (group.hh:1460): the journal's device settled once, before the first removal, only when one is due: a flush on two devices, a barrier on one | none: the journal's open ordered the killed process's last turn (turn_log.h, L7), a full flush in full mode | itself: every open runs it, so a repeat after a kill settles before its first removal | `kill-cut` (the kill before the retiring checkpoint: the second bundle cached, `up-900` retired) | F2 fixed; mutant `recover-unflushed` |
 | 4 | recovery: `files_.recover`'s truncation | file_set.hh:132 | a set file's bytes past the bundle's length | nothing: a name's length only grows from bundle to bundle (apply writes positionally; no name is reused) | not needed | not needed (the file's sync, file_set.hh:133) | a repeat truncates again | `kill-cut` | holds |
-| 5 | open: `open_index`'s damage marker, `rd.tmp` -> `rd` | group.hh:216 -> repair.hh:79 | the marker made visible | its reason's bytes (repair.hh:75) | an ordering point over the reason's file before the rename (repair.hh:77), as `write_marker`'s (refound_marker.hh:152-153) | the same point, then the directory sync (repair.hh:82) | an `rd.tmp` a kill left is rewritten from the start (repair.hh:71); a marker already there stays (repair.hh:67) with the bytes its rename was ordered behind | `quarantine-cut` (the reopen's reason is the marker's, by value) | F3 fixed; mutant `damage-reason-unordered` |
-| 6 | quarantine: `quarantine_strata`'s set-aside renames and removals | group.hh:217 -> repair.hh:103, 105 | strata's names, to `iq.*` | the damage marker's rename: without it the reopen finds no index and no marker, and the gate refuses ("the index is older than the journal") | an ordering point after the rename (repair.hh:81), ahead of the caller's next change (one directory in both layouts) | the same point, and the directory sync (repair.hh:82) | `mark_damaged` over a marker already there places the same point and sync (repair.hh:81-82): a kill between the rename and the point leaves the rename unordered, and the reopen's quarantine would share its epoch | `quarantine-cut`; `quarantine-kill-cut` (the damaged open killed at each index mutation, the reopen, then a cut) | F3 and C1 fixed; mutants `damage-rename-unordered`, `damage-marked-unordered` |
-| 7 | recovery, damage found: `mark_damaged` on the set's damage, then `adopt_damaged` | group.hh:1437 -> repair.hh:79 | the marker made visible | its reason's bytes, as row 5; nothing after it removes | as row 5 (repair.hh:77, 81) | as row 5 | as rows 5-6 | `kill-cut` (a damaged recovery) | F3 fixed (the same `mark_damaged`) |
-| 8 | any damage at run time: `become_damaged` | group.hh:1884 -> repair.hh:79 | the marker made visible | as row 7 | as row 5 | as row 5 | as rows 5-6 | none: a lost marker re-finds the damage at the next open | F3 fixed (the same `mark_damaged`) |
+| 5 | open: `open_index`'s damage marker, `rd.tmp` -> `rd` | group.hh:227 -> repair.hh:79 | the marker made visible | its reason's bytes (repair.hh:75) | an ordering point over the reason's file before the rename (repair.hh:77), as `write_marker`'s (refound_marker.hh:152-153) | the same point, then the directory sync (repair.hh:82) | an `rd.tmp` a kill left is rewritten from the start (repair.hh:71); a marker already there stays (repair.hh:67) with the bytes its rename was ordered behind | `quarantine-cut` (the reopen's reason is the marker's, by value) | F3 fixed; mutant `damage-reason-unordered` |
+| 6 | quarantine: `quarantine_strata`'s set-aside renames and removals | group.hh:228 -> repair.hh:103, 105 | strata's names, to `iq.*` | the damage marker's rename: without it the reopen finds no index and no marker, and the gate refuses ("the index is older than the journal") | an ordering point after the rename (repair.hh:81), ahead of the caller's next change (one directory in both layouts) | the same point, and the directory sync (repair.hh:82) | `mark_damaged` over a marker already there places the same point and sync (repair.hh:81-82): a kill between the rename and the point leaves the rename unordered, and the reopen's quarantine would share its epoch | `quarantine-cut`; `quarantine-kill-cut` (the damaged open killed at each index mutation, the reopen, then a cut) | F3 and C1 fixed; mutants `damage-rename-unordered`, `damage-marked-unordered` |
+| 7 | recovery, damage found: `mark_damaged` on the set's damage, then `adopt_damaged` | group.hh:1462 -> repair.hh:79 | the marker made visible | its reason's bytes, as row 5; nothing after it removes | as row 5 (repair.hh:77, 81) | as row 5 | as rows 5-6 | `kill-cut` (a damaged recovery) | F3 fixed (the same `mark_damaged`) |
+| 8 | any damage at run time: `become_damaged` | group.hh:1920 -> repair.hh:79 | the marker made visible | as row 7 | as row 5 | as row 5 | as rows 5-6 | none: a lost marker re-finds the damage at the next open | F3 fixed (the same `mark_damaged`) |
 | 9 | install: `sweep`'s damage paths, `mark_damaged` then `sweep` | install.hh:657, 670 -> repair.hh:79 | the marker made visible | as row 5; `sweep`'s ordering point (install.hh:633) orders the rename ahead of its removals | as row 5 | as row 5 | as rows 5-6; `sweep` places its point whenever the stage's marker is there | `install_test plain` (damaged stage) | F3 fixed (the same `mark_damaged`) |
-| 10 | install: `clear_damaged`, `release_quarantine` | install.hh:688 -> repair.hh:88; group.hh:1428 -> repair.hh:117 | the damage marker; `iq.*` | strata's install (the install table above) | install.hh:677; `sweep`'s point, install.hh:633 | the same points; their directory syncs (repair.hh:89, 118) | `clear_damaged` finding no marker (repair.hh:87) and `release_quarantine` finding no name (repair.hh:118) skip their syncs: what a killed activation removed was ordered behind its install (install.hh:677), and no record names an `iq.*` name | `install_test plain` | holds |
+| 10 | install: `clear_damaged`, `release_quarantine` | install.hh:688 -> repair.hh:88; group.hh:1453 -> repair.hh:117 | the damage marker; `iq.*` | strata's install (the install table above) | install.hh:677; `sweep`'s point, install.hh:633 | the same points; their directory syncs (repair.hh:89, 118) | `clear_damaged` finding no marker (repair.hh:87) and `release_quarantine` finding no name (repair.hh:118) skip their syncs: what a killed activation removed was ordered behind its install (install.hh:677), and no record names an `iq.*` name | `install_test plain` | holds |
 | 11 | re-found: the marker's rename | refound_marker.hh:155 | `rf.tmp` -> `rf` | its bytes | refound_marker.hh:153 | the same point; the sync and flush at refound_marker.hh:156-157 | a restart reads a whole marker (its bytes ordered first) and makes it durable (row 24) | `marker-cut`, `crash` | holds |
-| 12 | re-found: the marker's removal at the target's open | group.hh:329 -> refound_marker.hh:163 | `rf` | the found, durable in the journal | a found that returned (`create_from_capture`, group.hh:298) is durable on return, journal `Store::found` flushing the device in every mode (journal 804b671, L7); one the open recovers after a kill may be cached, so `flush_journal()` (group.hh:328) flushes the journal's device first | the same | the open after a kill finds the found recovered, not returned (`founded` false), and flushes (group.hh:328) | `crash` (both modes, one disk and two, kill and power) | holds; mutants `unlink-unbarriered` (`crash plain kill`), `found-unflushed` (`crash plain after`) |
+| 12 | re-found: the marker's removal at the target's open | group.hh:340 -> refound_marker.hh:163 | `rf` | the found, durable in the journal | a found that returned (`create_from_capture`, group.hh:309) is durable on return, journal `Store::found` flushing the device in every mode (journal 804b671, L7); one the open recovers after a kill may be cached, so `settle_journal()` (group.hh:339) settles the journal's device first: a flush on two devices, a barrier on one | none: the found is durable on return, and the open's recovery is row 3's (turn_log.h, L7) | the open after a kill finds the found recovered, not returned (`founded` false), and settles (group.hh:339) | `crash` (both modes, one disk and two, kill and power) | holds; mutants `unlink-unbarriered` (`crash plain kill`), `found-unflushed` (`crash plain after`) |
 | 13 | install: the stage's start, and its staged bytes trimmed or started over | install.hh:494, 497, 503; 510, 568, 579 (truncations) | an earlier stage's `ip`, `ip.tmp`, `is.*` and `ia.*`; a staged file's bytes past its pinned length (510), or all of one that fails its CRC32C (568, 579) | nothing: no record names a staging name, and no stage's marker names these bytes before they are rewritten and synced (install.hh:584-594) | not needed | not needed | a restage repeats them | `install_test crash` | holds |
 | 14 | install: the stage's marker, the activation's removals and renames, `sweep` | install.hh:594, 634, 641, 678, 680, 685 | the install table's rows | the install table's rows | the install table's rows | the same points; the syncs at install.hh:595, 635, 681, 687 | `resume` repeats the activation (install.hh:699): a strata install already held places its point again (install.hh:677); a staged manifest already removed skips 677 and 679, and `sweep`'s point (install.hh:633) orders that removal ahead of the marker's and the segments'; with the marker gone, `resume`'s `sweep` (install.hh:702) removes only names no marker vouches for | `install_test plain`, `release-cut` | holds |
 | 15 | every strata commit: the manifest log's rollover, `.tmp` -> `log-<g>` | index_commit.hh:275 | the new log made visible | the new log's bytes and the commit's files | index_commit.hh:273 | the same point; the directory sync, index_commit.hh:277 | an open after a kill takes the new log as its inherited head, owed until retention's gate (row 19) | `mid-cut` | holds |
@@ -332,7 +347,8 @@ and 24's twins skipped their first run's point (C1, C5) and now place it; every 
 its first run's point again, or orders what is left through a later point (rows 10 and 14,
 `sweep`'s). Rows 4, 13, 15, 20-23 rely on no record or are ordered already.
 
-What the points cost: row 3, one journal device flush per open or activation that removes a set
+What the points cost: row 3, one journal settle (a flush on two devices, a barrier on one, none in
+full mode) per open or activation that removes a set
 name (none when the directory already matches the bundle); rows 5-9, two ordering points on a
 damage path, and one point and one directory sync more when the replica was already marked (a
 reopen after a killed damaged open, or a second damage before the reinstall); rows 16-19, one
@@ -380,8 +396,8 @@ and the index's drive keeping its names and ordering points but none of its unfl
   leaves the marker with the re-found unfinished, cuts the restart (`refound_finish`, the target's
   open) at each journal mutation, plain and full, at two ends (the index's drive losing its cache
   while the journal's keeps it, and the coin; row 24's restart);
-- `held-cut` cuts after a close whose release moves strata's head, at the first three ends (the D197
-  table's `release_pins_held` row).
+- `held-cut` cuts after a close whose pin release would move strata's head and so waits, at the first
+  three ends (the D197 table's `release_pins_held` row); the next open releases the pin as stale.
 
 Every reopen in `refound_test` fails on damage it did not expect (`opened`), and each cut case,
 settled, checks that what both devices flushed survives and that its records equal a replay of
