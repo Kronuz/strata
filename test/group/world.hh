@@ -678,7 +678,8 @@ inline const char* name_of(kind k) { return k == kind::segment ? "segment" : k =
 // The helpers below read and write the index's directory (on one disk, `index/`).
 inline std::vector<std::string> names_in(node& x) {
 	std::vector<std::string> out;
-	for (auto c = x.index_io()->scan_directory(); auto n = c->next();) { out.push_back(*n); }
+	const auto io = x.index_io();
+	for (auto c = io->scan_directory(); auto n = c->next();) { out.push_back(*n); }
 	return out;
 }
 inline bool marked(node& x) { return sg::marked_damaged(*x.index_io()); }
