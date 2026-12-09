@@ -311,7 +311,7 @@ public:
 						// found that returned is durable, the old group's delete with it (journal's
 						// Store::found flushes the device); one recovered after a cut may be cached.
 						if (marked) {
-							if (!founded) { loop_->host().flush_device(); }
+							if (!founded) { flush_journal(); }
 							remove_marker(files_.io());
 						}
 					} catch (...) {
@@ -389,7 +389,8 @@ public:
 	}
 
 	// A checkpoint (D16): capture on the chore between two entries, sync the named files and
-	// the directory, commit strata, publish, then unlink what the bundle omits. One at a time:
+	// the directory, commit strata, publish, then unlink what an earlier bundle the journal
+	// flushed omits (unlink_through). One at a time:
 	// consensus refuses a second while one is pending, which would fail a close racing it.
 	// Once the close tore down, it answers `closed`.
 	task::task<cs::CheckpointPublished> checkpoint(task::cancel_token token = {}) {
@@ -1289,8 +1290,15 @@ private:
 	// flushes nothing.
 	template <class F>
 	decltype(auto) commit_at(cs::Index head, F&& commit) {
-		if (head > ix_->manifest().applied_index) { loop_->host().flush_device(); }
+		if (head > ix_->manifest().applied_index) { flush_journal(); }
 		return std::forward<F>(commit)();
+	}
+	// The journal's device flushed: every bundle published before the call is durable there, so a
+	// cut restores none older, and the set files they retired may go (unlink_through).
+	void flush_journal() {
+		const auto published = published_.load();
+		loop_->host().flush_device();
+		if (published > journal_flushed_.load()) { journal_flushed_.store(published); }
 	}
 
 	// --- recovery (D16) -------------------------------------------------------------------
@@ -1707,8 +1715,10 @@ private:
 			} catch (...) {}
 		}
 	}
-	// A retired set file a live pin names stays until the pin goes: unlinks stop below it.
+	// A retired set file goes once a bundle past its retire is flushed in the journal, so no cut
+	// restores one that names it (group-close.md, the removals' row 1), and no live pin names it.
 	cs::Index unlink_through(cs::Index through) const {
+		through = std::min(through, journal_flushed_.load());
 		std::lock_guard lock(mu_);
 		return !sources_ || sources_->pins.empty() ? through : std::min(through, sources_->pins.begin()->first);
 	}
@@ -2020,6 +2030,7 @@ private:
 	std::atomic<std::uint64_t> installs_{0};
 	std::atomic<std::uint64_t> epoch_{0};  // consensus's application epoch: each repair advances it
 	std::atomic<cs::Index> applied_{0}, readable_at_{0}, published_{0}, installed_at_{0};  // published_: the last bundle's P_b
+	std::atomic<cs::Index> journal_flushed_{0};  // the last bundle published before a journal device flush
 };
 
 }  // namespace strata::group

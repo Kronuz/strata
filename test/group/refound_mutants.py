@@ -41,15 +41,26 @@ MUTANTS = {
         "\t\tcommit_at(b.position, [&] {\n", "\t\tcommit_at(0, [&] {\n"), (GROUP,
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),
-    # D197: a pin's release commits strata at the applied position, past the checkpoint, with no
-    # journal flush first (journal older): the superseded pin's, the stale one's and the close's.
-    "release-unflushed": ("release-cut 8", [(GROUP,
+    # D197: the stale pin of an earlier process released after replay applied past the
+    # checkpoint, committing strata there with no journal flush first (journal older).
+    "release-stale-unflushed": ("release-cut 8", [(GROUP,
         "commit_at(ix_->applied().index, [&] { ix_->release(generation); });",
-        "commit_at(0, [&] { ix_->release(generation); });"), (GROUP,
+        "commit_at(0, [&] { ix_->release(generation); });")]),
+    # D197: a superseded pin released after a write applied past the checkpoint, committing
+    # strata there with no journal flush first (journal older).
+    "release-superseded-unflushed": ("release-cut 8", [(GROUP,
         "commit_at(ix_->applied().index, [&] { release_pin(*ix_, gone->pin); });",
-        "commit_at(0, [&] { release_pin(*ix_, gone->pin); });"), (GROUP,
-        "commit_at(ix_->applied().index, [&] { ix_->release(g); });",
-        "commit_at(0, [&] { ix_->release(g); });")]),
+        "commit_at(0, [&] { release_pin(*ix_, gone->pin); });")]),
+    # D197: an install's activation commits strata at the image's boundary with no journal flush
+    # first: a cut that loses the journal's cache holds no group under strata's head.
+    "activation-unflushed": ("release-cut 64", [(GROUP,
+        "\t\t\tif (commit_at(b.position, [&] { return ::strata::group::resume(files_.io(), b, *ix_); })) {\n",
+        "\t\t\tif (commit_at(0, [&] { return ::strata::group::resume(files_.io(), b, *ix_); })) {\n")]),
+    # Removals row 1 (F1): retired set files unlinked once their superseding bundle publishes,
+    # before a journal flush covers it: a cut that loses the journal's cache restores a bundle that
+    # names a removed file (damaged).
+    "retire-unflushed": ("retire-cut 4", [(GROUP,
+        "\t\tthrough = std::min(through, journal_flushed_.load());\n", "")]),
     # D197: a learner's complete stage left in the index drive's cache when it answers validated,
     # so consensus records the image as the journal's base: a cut loses the stage (index older).
     "install-unflushed": ("release-cut 2", [(GROUP,
@@ -62,7 +73,7 @@ MUTANTS = {
     # C1: a found recovered after a kill (its record in the drive's cache) and the marker unlinked
     # unflushed: a later power cut loses the found with the marker gone.
     "unlink-unbarriered": ("crash plain kill", [(GROUP,
-        "\t\t\t\t\t\t\tif (!founded) { loop_->host().flush_device(); }\n",
+        "\t\t\t\t\t\t\tif (!founded) { flush_journal(); }\n",
         "")]),
     # C1: journal's found not durable on return (its four device flushes gone: the founding table
     # commits' and its publication turn's), so nothing flushes before the marker's unlink.

@@ -154,19 +154,19 @@ answer; a later commit that a cut loses leaves P_H at an earlier head, which the
 
 Every site that commits strata a group's index sees. "Moves P_H" says when the head the commit
 records can pass the durable one; the group's sites all commit through `commit_at(head, commit)`
-(group.hh:1291), which flushes the journal's device when `head` is past `manifest().applied_index`:
+(group.hh:1292), which flushes the journal's device when `head` is past `manifest().applied_index`:
 
 | Site | File:line | Moves P_H | Journal flush before | Index flush after |
 |---|---|---|---|---|
-| a checkpoint's commit, `sync_and_commit` | group.hh:1264, 1266 | a fresh checkpoint: yes | `commit_at` | yes, 1279 |
-| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1264, install.hh:372 | as the checkpoint | `commit_at` | yes, 1279 |
+| a checkpoint's commit, `sync_and_commit` | group.hh:1265, 1267 | a fresh checkpoint: yes | `commit_at` | yes, 1280 |
+| a pinning checkpoint: `make_pin` in `sync_and_commit` (two commits, `basic_index::checkpoint`) | group.hh:1265, install.hh:372 | as the checkpoint | `commit_at` | yes, 1280 |
 | `make_pin`'s release after a failed listing | install.hh:378 | no: the head its checkpoint just recorded | not needed | not needed |
-| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1501 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (flushes nothing) | not needed |
-| `release_superseded`: the stale pins of an earlier process | group.hh:1624 | yes: queued at `recover` (1378), it can run after replay applied past P_H | `commit_at` | not needed |
-| `release_superseded`: a superseded pin | group.hh:1647 | yes: queued at a publication (1252), a refused one (1244), an activation (1765) and a flight's release (577), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
-| `release_pins_held`: a close's, made now or deferred | group.hh:1706 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | `commit_at` | not needed |
-| a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1733, 1738, 1752 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1738, before the answer |
-| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:665 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: the flushed complete stage is an accepted base (`binding`) until the stage's removal, which the activation orders behind the install (below) |
+| a flight's pin of the latest bundle, `pin_for` -> `make_pinned` | group.hh:1509 | no: it runs only with strata at the bundle (`applied() == recovered_.position`) | `commit_at` (flushes nothing) | not needed |
+| `release_superseded`: the stale pins of an earlier process | group.hh:1632 | yes: queued at `recover` (1386), it can run after replay applied past P_H | `commit_at` | not needed |
+| `release_superseded`: a superseded pin | group.hh:1655 | yes: queued at a publication (1253), a refused one (1245), an activation (1775) and a flight's release (578), each of which can run after applies past the checkpoint (review F1: applied 33, head 32, job 261208-091011-a26efc) | `commit_at` | not needed |
+| `release_pins_held`: a close's, made now or deferred | group.hh:1714 | yes when the close's checkpoints stopped short of the commit index (a refused publication), else no | `commit_at`; no test reaches it (a close whose publication consensus refuses, not Busy, after applies passed strata's head), and the review's mutant at this site alone survives every cut case (job 261208-143607-10755f) | not needed |
+| a learner's stage, `stage_image` -> `stage`, then the answer `validated` | group.hh:1743, 1748, 1762 | no strata commit; consensus records the image's boundary as the journal's base on the answer | not needed | yes, 1748, before the answer |
+| an install's activation: `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1396, install.hh:665 | yes: to the image's boundary, which consensus holds before it activates | `commit_at` | not needed: the flushed complete stage is an accepted base (`binding`) until the stage's removal, which the activation orders behind the install (below) |
 | an index open's rollover after a fallback (`commit_files`) | index_open.hh:380 | no: the same state again | not needed | not needed |
 | the catalog's `commit` hook on a group's index (merge output, shutdown, bound close, replace) | catalog_transitions.hh:437, 510, 530, 637 | yes: a bare commit while the group has applied past its checkpoint (group-catalog.md) | **no**: the hook is the host's (catalog.hh `commit`, default `index.commit()`), outside the group | not needed |
 
@@ -188,8 +188,8 @@ stage to the end of the activation:
 |---|---|---|---|---|
 | a stage's start drops an earlier stage's marker | install.hh:494 | no complete stage | nothing: a marker found there never names the journal's base (`resume` activated or swept it at open; consensus starts no install before the last one's activation) | not needed |
 | a stage's marker, `ip.tmp` -> `ip` | install.hh:594 | a complete stage | its staged bytes, once consensus can take it as the base | the index flush before `validated` (next row); a marker a cut keeps without its bytes waits above the restored bundle, and the restage refetches by CRC32C |
-| the answer `validated` | group.hh:1738, 1752 | the journal's base at the image (consensus's record) | the complete stage | `flush_device()`, 1738 |
-| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1388, install.hh:665 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1388 |
+| the answer `validated` | group.hh:1748, 1762 | the journal's base at the image (consensus's record) | the complete stage | `flush_device()`, 1748 |
+| the activation's strata commit, `adopt` -> `resume` -> `activate` -> `basic_index::install` | group.hh:1396, install.hh:665 | P_H at the image's boundary | the journal's log through it | `commit_at`, 1396 |
 | the staged manifest's removal | install.hh:678 | the stage stops being strata's fallback | strata's install (its rollover's manifest, its segment copies) | an ordering point, 677 |
 | the staged segments' removal | install.hh:680 | a stage without its strata files | the staged manifest's removal, so a repeat finds the whole staged checkpoint or strata holding it | an ordering point, 679 |
 | the set's files, `ia.*` renamed into place | install.hh:685 | the set at the pin's bytes | nothing of its own: a repeat renames what is left | not needed |
@@ -197,8 +197,8 @@ stage to the end of the activation:
 | `sweep`'s marker removal at the activation's end | install.hh:634 | the install done: the stage no longer the fallback | strata's install, the renames, `clear_damaged` | `sweep`'s ordering point, 633 |
 | `sweep` after a stage strata or the CRC32C refuses: `mark_damaged`, then the marker's removal | install.hh:657, 670, 634 | the stage gone, the replica damaged | the damage marker (`rd`) | `sweep`'s ordering point, 633 |
 | `sweep`'s other names after the marker | install.hh:641 | nothing: names no marker vouches for | nothing | not needed |
-| `release_quarantine` after the activation | group.hh:1396 | a damaged index's set-aside bytes gone | the reinstall | `sweep`'s ordering point: it follows the marker's removal |
-| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:702, group.hh:1743 | the stage gone | nothing: consensus never took it as the base | not needed (`sweep` orders it all the same) |
+| `release_quarantine` after the activation | group.hh:1404 | a damaged index's set-aside bytes gone | the reinstall | `sweep`'s ordering point: it follows the marker's removal |
+| a stale or refused stage's `sweep` (`resume` at or below the restored bundle; a stage `check_stage` refused) | install.hh:702, group.hh:1753 | the stage gone | nothing: consensus never took it as the base | not needed (`sweep` orders it all the same) |
 
 At strata:dd61f3d2 the staged manifest's removal, the segments' and `sweep`'s marker removal had
 no ordering in plain mode: `release-cut 256`'s install case at the coin's end failed 28 of 2304
@@ -234,25 +234,25 @@ the correctness review's findings (Detent `.campaign/detent/reviews/`):
 
 | # | Operation: site | File:line | Removes or renames | Relies on | Ordering, plain mode | Cut test | State |
 |---|---|---|---|---|---|---|---|
-| 1 | checkpoint and close: `unlink_retired` after the publication | group.hh:1251 -> file_set.hh:104 | set files retired at or below the bundle | a bundle at or past the retire, in the journal: a cut must restore none that names the file | 1 and 2: none; the publication's turn is pushed, not flushed (journal turn_driver.h:60) | `retire-cut`, `mid-cut` | F1 |
-| 2 | release: `release_superseded`'s `unlink_retired` | group.hh:1656 -> file_set.hh:104 | set files a released pin held | as row 1 | as row 1 | `retire-cut` (the same `unlink_through`) | F1 |
-| 3 | recovery and activation: `files_.recover`'s removals | group.hh:1400 -> file_set.hh:135 | set names the restored bundle omits | the restored bundle in the journal; after a kill it may be in the journal drive's cache only | 1: the journal's ordered turn stages it ahead; 2: none | `kill-cut` | F2 |
+| 1 | checkpoint and close: `unlink_retired` after the publication | group.hh:1252 -> file_set.hh:104 | set files retired at or below the bundle | a bundle at or past the retire, in the journal: a cut must restore none that names the file | 1 and 2: `unlink_through` (group.hh:1720-1721) unlinks only through the last bundle published before a journal device flush (`flush_journal`, 1298, which every `commit_at` that moves the head runs): no flush added, a retired file waits one checkpoint longer. Without it none: the publication's turn is pushed, not flushed (journal turn_driver.h:60) | `retire-cut`, `mid-cut` | F1 fixed; mutant `retire-unflushed` |
+| 2 | release: `release_superseded`'s `unlink_retired` | group.hh:1664 -> file_set.hh:104 | set files a released pin held | as row 1 | as row 1 | `retire-cut` (the same `unlink_through`) | F1 fixed, as row 1 |
+| 3 | recovery and activation: `files_.recover`'s removals | group.hh:1408 -> file_set.hh:135 | set names the restored bundle omits | the restored bundle in the journal; after a kill it may be in the journal drive's cache only | 1: the journal's ordered turn stages it ahead; 2: none | `kill-cut` | F2: the journal's device flushed before the first removal, only when one is due; blocked (file_set.hh is outside the quest's files) |
 | 4 | recovery: `files_.recover`'s truncation | file_set.hh:129 | a set file's bytes past the bundle's length | nothing: a name's length only grows from bundle to bundle (apply writes positionally; no name is reused) | not needed | `kill-cut` | holds |
-| 5 | open: `open_index`'s damage marker, `rd.tmp` -> `rd` | group.hh:213 -> repair.hh:76 | the marker made visible | its reason's bytes (repair.hh:73-74) | 1 and 2: none; a plain `File::sync` does not order them ahead of the rename (an empty reason) | `quarantine-cut` | F3 |
-| 6 | quarantine: `quarantine_strata`'s set-aside renames and removals | group.hh:214 -> repair.hh:98, 100 | strata's names, to `iq.*` | the damage marker's rename: without it the reopen finds no index and no marker, and the gate refuses ("the index is older than the journal") | 1 and 2 (one directory): none; `sync_directory` (repair.hh:77) orders nothing | `quarantine-cut` | F3 |
-| 7 | recovery, damage found: `mark_damaged` on the set's damage, then `adopt_damaged` | group.hh:1402 -> repair.hh:76 | the marker made visible | its reason's bytes, as row 5; nothing after it removes | as row 5 | `kill-cut` (a damaged recovery) | F3 (bytes) |
-| 8 | any damage at run time: `become_damaged` | group.hh:1845 -> repair.hh:76 | the marker made visible | as row 7 | as row 5 | none: a lost marker re-finds the damage at the next open | F3 (bytes) |
+| 5 | open: `open_index`'s damage marker, `rd.tmp` -> `rd` | group.hh:213 -> repair.hh:76 | the marker made visible | its reason's bytes (repair.hh:73-74) | 1 and 2: none; a plain `File::sync` does not order them ahead of the rename (an empty reason) | `quarantine-cut` | F3: an ordering point over the reason's file before the rename, as `write_marker` (refound_marker.hh:152-153); blocked (repair.hh) |
+| 6 | quarantine: `quarantine_strata`'s set-aside renames and removals | group.hh:214 -> repair.hh:98, 100 | strata's names, to `iq.*` | the damage marker's rename: without it the reopen finds no index and no marker, and the gate refuses ("the index is older than the journal") | 1 and 2 (one directory): none; `sync_directory` (repair.hh:77) orders nothing | `quarantine-cut` | F3: an ordering point after the rename (repair.hh); blocked |
+| 7 | recovery, damage found: `mark_damaged` on the set's damage, then `adopt_damaged` | group.hh:1410 -> repair.hh:76 | the marker made visible | its reason's bytes, as row 5; nothing after it removes | as row 5 | `kill-cut` (a damaged recovery) | F3 (bytes) |
+| 8 | any damage at run time: `become_damaged` | group.hh:1855 -> repair.hh:76 | the marker made visible | as row 7 | as row 5 | none: a lost marker re-finds the damage at the next open | F3 (bytes) |
 | 9 | install: `sweep`'s damage paths, `mark_damaged` then `sweep` | install.hh:657, 670 -> repair.hh:76 | the marker made visible | as row 5; `sweep`'s ordering point (633) orders the rename ahead of its removals | as row 5 | `install_test plain` (damaged stage) | F3 (bytes) |
-| 10 | install: `clear_damaged`, `release_quarantine` | install.hh:688 -> repair.hh:83; group.hh:1396 -> repair.hh:112 | the damage marker; `iq.*` | strata's install (the install table above) | install.hh:677; `sweep`'s 633 | `install_test plain` | holds |
+| 10 | install: `clear_damaged`, `release_quarantine` | install.hh:688 -> repair.hh:83; group.hh:1404 -> repair.hh:112 | the damage marker; `iq.*` | strata's install (the install table above) | install.hh:677; `sweep`'s 633 | `install_test plain` | holds |
 | 11 | re-found: the marker's rename | refound_marker.hh:155 | `rf.tmp` -> `rf` | its bytes | refound_marker.hh:153, then the flush at 157 | `marker-cut`, `crash` | holds |
 | 12 | re-found: the marker's removal at the target's open | group.hh:315 -> refound_marker.hh:163 | `rf` | the found, durable in the journal | `Host::flush_device`, group.hh:314 (a found that returned flushed) | `crash ... kill` | holds |
 | 13 | install: the stage's start, the old marker and stale names | install.hh:494, 497, 503 | an earlier stage's `ip`, `ip.tmp`, `is.*` and `ia.*` | nothing: no record names a staging name (the install table's row 1) | not needed | `install_test crash` | holds |
 | 14 | install: the stage's marker, the activation's removals and renames, `sweep` | install.hh:594, 634, 641, 678, 680, 685 | the install table's rows | the install table's rows | the install table's rows | `install_test plain`, `release-cut` | holds |
 | 15 | every strata commit: the manifest log's rollover, `.tmp` -> `log-<g>` | index_commit.hh:274 | the new log made visible | the new log's bytes and the commit's files | index_commit.hh:273 | `mid-cut` | holds |
-| 16 | checkpoint, close, release: `commit`'s reclaim after its edit | index_commit.hh:28 -> index_storage.hh:145, 155 (truncation, removal) | files the edit dropped: segments, a pin's files, earlier logs | the edit (`append_edit`'s plain sync, 318) or the rollover's rename (274) | 1 and 2 (the index's own device): none; `append_edit` orders only ahead of the edit (305), and `sync_dir` (276) orders nothing | `mid-cut`, `release-cut` | F4 |
+| 16 | checkpoint, close, release: `commit`'s reclaim after its edit | index_commit.hh:28 -> index_storage.hh:145, 155 (truncation, removal) | files the edit dropped: segments, a pin's files, earlier logs | the edit (`append_edit`'s plain sync, 318) or the rollover's rename (274) | 1 and 2 (the index's own device): none; `append_edit` orders only ahead of the edit (305), and `sync_dir` (276) orders nothing | `mid-cut`, `release-cut` | F4: an ordering point before a reclaim round's first truncation or removal, once per head change; blocked (strata core) |
 | 17 | reclaim posted to the delete executor | index_storage.hh:117 -> 41, 53 (`run_delete`) | as row 16 | as row 16 | as row 16 | none in the group's tests (their index runs no executor); strata core's `reclaim_bg_test` | F4 |
 | 18 | merge publication's reclaim; `reclaim()`; `drain()` | index_merge.hh:295; index_storage.hh:13, 238 | files the last commit's head dropped | as row 16: the last edit | as row 16 | none in the group's cut tests (row 16's fix is the same point) | F4 |
-| 19 | open: the opened head's retention after a kill | index_open.hh:390 (`retain_owed_`) -> index_checkpoint.hh:141-146, then row 18 | files the opened head drops | the opened head, which after a kill may be in the index drive's cache only | `sync_inherited` (index_storage.hh:195-203): `sync_files_and_directory`, which in plain mode orders nothing | `kill-cut` | F4 |
+| 19 | open: the opened head's retention after a kill | index_open.hh:390 (`retain_owed_`) -> index_checkpoint.hh:141-146, then row 18 | files the opened head drops | the opened head, which after a kill may be in the index drive's cache only | `sync_inherited` (index_storage.hh:195-203): `sync_files_and_directory`, which in plain mode orders nothing | `kill-cut` | F4: row 16's point, owed from the open; blocked (strata core) |
 | 20 | open: an earlier rollover's `.tmp` log | index_open.hh:394 | `log-<g>.tmp` | nothing: no head names a `.tmp` | not needed | `mid-cut` | holds |
 | 21 | open: `clear_uncreated` | index_open.hh:300 | strata names in a directory with no created index | nothing: no manifest names them | not needed | none | holds |
 | 22 | failure clean-up: a partial segment, log or merge output | index_flush.hh:52, 193, 296; index_merge.hh:229 | a file no edit named | nothing | not needed | none | holds |
@@ -261,6 +261,19 @@ the correctness review's findings (Detent `.campaign/detent/reviews/`):
 The table holds the class the review named: rows 1-3 and 16-19 removed what a record that may still
 be in a drive's cache names; rows 5-6 renamed before the record that vouches for them. Rows 4 and
 13-15, 20-23 rely on no record or are ordered already.
+
+The cut tests, plain, one disk and two, at four ends (each drive losing its cache in turn, the coin,
+and the index's drive keeping its names and ordering points but none of its unflushed bytes):
+
+- `retire-cut` cuts after the second checkpoint (the retired file kept) and after the third (unlinked);
+- `mid-cut` cuts at each index mutation of a checkpoint that drops a segment and unlinks a retired
+  set file, and after its end;
+- `kill-cut` kills at each of those mutations, reopens on what the caches hold, then cuts;
+- `quarantine-cut` cuts after an open that found a damaged index, marked it and set it aside.
+
+Every reopen in `refound_test` fails on damage it did not expect (`opened`), and each cut case,
+settled, checks that what both devices flushed survives and that its records equal a replay of
+what it applied (`replayed`).
 
 ## A created, never-written group
 
