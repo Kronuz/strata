@@ -373,6 +373,10 @@ MUTANTS = {
     "refound-marker-bytes": [(GROUP,
         "source{encode(base), 0, base.position",
         "source{b.marker->bundle, 0, base.position")],
+    # encode writes a membership decode refuses (--target=group_refound_test codec).
+    "bundle-encode-unchecked": [(BUNDLE,
+        "\t\tkronuz::consensus::validate_membership(*b.membership, kronuz::consensus::ceilings);\n",
+        "")],
 }
 
 
