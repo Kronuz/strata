@@ -154,7 +154,7 @@ MUTANTS = {
         " && entry) { co_await")]),
     # C3: the found stores no artifact; the target opens from the marker, a restart from nothing.
     "found-empty": ("records", [(GROUP,
-        "source{b.marker->bundle, 0, base.position, base.term, 0}",
+        "source{encode(base), 0, base.position, base.term, 0}",
         "source{std::string(), 0, base.position, base.term, 0}")]),
     # C3: the close-at-bundle check goes: a close that left a `none` write past it is marked.
     "marker-on-released": ("released", [(REFOUND,
