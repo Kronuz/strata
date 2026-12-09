@@ -136,6 +136,58 @@ moves) is quest strata-flush-cost's (D199); this mechanism keeps its no-loss rul
 A release that keeps the head (strata at the checkpoint) flushes nothing. A learner's install pays
 one index-device flush after its stage, beside a transfer of the whole image; it is not timed here.
 
+## The rule table: what each site issues, by device count and mode (D199)
+
+The flushes above order a record on one drive ahead of a change on another. Each site needs only
+what its layout lacks (D199):
+
+- two devices in plain mode: a device flush of the record's device (`IO::flush_device`), since
+  each drive orders only its own cache;
+- one device in plain mode: an ordering point on it (`IO::order_files_and_directory({})`,
+  `F_BARRIERFSYNC` on macOS), since the drive orders everything before the point ahead of
+  everything after it;
+- full mode, one device or two: nothing, since every sync before the site was a full flush
+  (`F_FULLFSYNC` on macOS) and the record is durable already.
+
+The host names the layout: `strata::group::loop::durability`, `{one_device, full}`, read at each
+site. `one_device` says the journal host's directory and every group's directory on the loop share
+one device; `full` says both IOs sync in `FlushMode::full`. strata cannot learn either through
+`IO` (it does not name its mode, and an `st_dev` match does not hold under faultfs's two-disk
+model, whose devices all report 1), so the default is the costliest and the safe one, two
+devices in plain mode: every site flushes as before D199. A host that names `one_device` for two
+drives, or `full` for a plain IO, gives up the guarantee: a cut can refuse the reopen. Off macOS a
+plain sync flushes already (fsync and fdatasync on Linux), so only macOS plain mode pays.
+
+Every site of the two tables below (the commits that move strata's head, and every removal and
+rename) and of the install table above, with its restart twin. "J" is the journal host's IO
+(`loop.host().io()`), "I" the group's directory. Each group-issued call goes through one function,
+`settle(io)`, so a cell's value is the layout's, never the site's:
+
+| Site | File | Orders | Plain, two devices | Plain, one device | Full, two devices | Full, one device | Restart twin |
+|---|---|---|---|---|---|---|---|
+| a checkpoint's commit, before it (`sync_and_commit` -> `commit_at`; the chore's, a close's, the re-found's close; `make_pin`'s two commits under one call) | group.hh | the journal's log through P_b ahead of strata's head at P_b | flush J | barrier J | none | none | a checkpoint after a kill commits again through the same `commit_at` |
+| a checkpoint's commit, after it, before the publication | group.hh | strata's commit ahead of the record that moves the journal's base | flush I | barrier I | none | none | as above |
+| an install's activation (`adopt` -> `resume` -> `basic_index::install`) | group.hh, install.hh | the journal's log through the image's boundary ahead of P_H there | flush J | barrier J | none | none | `resume` at the next open repeats it through `adopt`'s `commit_at` |
+| a learner's complete stage, before the answer `validated` | group.hh | the stage ahead of the journal's base at the image | flush I | barrier I | none | none | a restage after a kill re-answers through the same call |
+| a flight's pin, `pin_for` -> `make_pinned` | group.hh | nothing: strata at the bundle, the head kept | none | none | none | none | none |
+| a pin's release: `release_superseded` (stale pins at recover, superseded pins at a publication, a refusal, an activation, a flight's end) and `release_pins_held` at a close | group.hh | nothing: a release runs only with strata at its durable head (`head_moves()` false), so it records the same head; one that would move it waits | none | none | none | none | a release that waits runs inside the next checkpoint's chore item right after its commit (`release_pins`), at that commit's head; at a close, a pin left stays in strata's manifest and the next open's `held_pins` queues it as stale |
+| recovery's first removal of a set name the restored bundle omits (removals row 3) | group.hh, file_set.hh | the restored bundle, which a kill may have left in the journal drive's cache only, ahead of the removal | flush J | barrier J | none: the journal's open ordered the killed process's last turn (turn_log.h, L7), a full flush in full mode | none | it is its own twin: every open runs it |
+| the re-found target's open, the marker's unlink after a found it recovered (removals row 12) | group.hh | the found, which a kill may have left in the journal drive's cache only, ahead of the unlink | flush J | barrier J | none: as row 3 | none | the open after a kill: the same call |
+| `unlink_retired` (removals rows 1-2) | group.hh, file_set.hh | the bundles published before the journal's last `settle` | (relies on the first row: unlinks only through the last bundle published before it) | as two devices | as two devices: a publication is a turn's write and data sync, durable on return | as two devices | none: a new process holds no retired file |
+| the re-found's marker, `write_marker`, and its twin `refound_finish` (removals rows 11 and 24) | refound_marker.hh, refound.hh | the marker ahead of the old group's deletion; and the re-found's answer is a promise (refound.md D3) | flush I | flush I | flush I | flush I | `refound_finish` (the column's call) |
+| every ordering point of the removals table and the install table (rows 5-10, 13-19) | group/, core/ | as their rows | `order_files_and_directory` | the same | the same (the IO makes it a full flush) | the same | as their rows |
+| the catalog's `commit` hook on a group's index | catalog_transitions.hh | outside the group (the host's hook) | not issued | not issued | not issued | not issued | the host's |
+
+So two devices in plain mode keep one journal-device flush per head move and one index-device
+flush per base move (D197 unchanged there); one device pays one barrier for each instead; full mode
+pays nothing past its syncs. A pin's release never moves the head: before D199 a release made after
+applies past the checkpoint committed strata at its applied position and paid a journal flush of
+its own (review F1, the D197 table's two `release_superseded` rows); now it waits for the
+checkpoint that already pays for the head's move. The re-found's marker keeps its index-device
+flush in every layout: it is the re-found's commit point, rare, and its answer is a promise to the
+host that a cut must not take back (refound.md D3); its close's checkpoints follow the first two
+rows like every checkpoint's.
+
 ## Two devices: strata's head never passes the journal's flushed log (D197)
 
 A checkpoint is one of several strata commits. Every commit records strata's applied position as
