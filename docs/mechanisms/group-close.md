@@ -217,6 +217,51 @@ held while a write commits, so the write applies before the release), the stale 
 a kill and replay, and a learner's install. A head-moving release flushes the journal's device
 (checked by value). `running-cut` cuts a running group after a checkpoint raced by a write.
 
+## Every removal and rename, and the record it relies on
+
+A removal, a truncation or a rename destroys what an earlier state names. It is safe only once the
+record that stops naming it (a bundle in the journal, strata's manifest edit, a damage marker) is
+on the device ahead of it: a cut that keeps the change and loses the record reopens over a state
+that names what is gone (damaged), or that lacks what vouches for the change (refused). On one
+device that takes an ordering point between the record and the change; across the journal's and
+the index's devices it takes a device flush of the record's device. In full mode every sync is
+durable on return, so each row holds by the syncs already there; the defects are plain mode's.
+
+Every site in `include/strata/group/` and `include/strata/core/`, by the operation that reaches
+it (retire, recovery, quarantine, reclaim, close, checkpoint, release, install). "Ordering" names
+the call that puts the record on the device first, on one device (1) and on two (2). F1 to F4 are
+the correctness review's findings (Detent `.campaign/detent/reviews/`):
+
+| # | Operation: site | File:line | Removes or renames | Relies on | Ordering, plain mode | Cut test | State |
+|---|---|---|---|---|---|---|---|
+| 1 | checkpoint and close: `unlink_retired` after the publication | group.hh:1251 -> file_set.hh:104 | set files retired at or below the bundle | a bundle at or past the retire, in the journal: a cut must restore none that names the file | 1 and 2: none; the publication's turn is pushed, not flushed (journal turn_driver.h:60) | `retire-cut`, `mid-cut` | F1 |
+| 2 | release: `release_superseded`'s `unlink_retired` | group.hh:1656 -> file_set.hh:104 | set files a released pin held | as row 1 | as row 1 | `retire-cut` (the same `unlink_through`) | F1 |
+| 3 | recovery and activation: `files_.recover`'s removals | group.hh:1400 -> file_set.hh:135 | set names the restored bundle omits | the restored bundle in the journal; after a kill it may be in the journal drive's cache only | 1: the journal's ordered turn stages it ahead; 2: none | `kill-cut` | F2 |
+| 4 | recovery: `files_.recover`'s truncation | file_set.hh:129 | a set file's bytes past the bundle's length | nothing: a name's length only grows from bundle to bundle (apply writes positionally; no name is reused) | not needed | `kill-cut` | holds |
+| 5 | open: `open_index`'s damage marker, `rd.tmp` -> `rd` | group.hh:213 -> repair.hh:76 | the marker made visible | its reason's bytes (repair.hh:73-74) | 1 and 2: none; a plain `File::sync` does not order them ahead of the rename (an empty reason) | `quarantine-cut` | F3 |
+| 6 | quarantine: `quarantine_strata`'s set-aside renames and removals | group.hh:214 -> repair.hh:98, 100 | strata's names, to `iq.*` | the damage marker's rename: without it the reopen finds no index and no marker, and the gate refuses ("the index is older than the journal") | 1 and 2 (one directory): none; `sync_directory` (repair.hh:77) orders nothing | `quarantine-cut` | F3 |
+| 7 | recovery, damage found: `mark_damaged` on the set's damage, then `adopt_damaged` | group.hh:1402 -> repair.hh:76 | the marker made visible | its reason's bytes, as row 5; nothing after it removes | as row 5 | `kill-cut` (a damaged recovery) | F3 (bytes) |
+| 8 | any damage at run time: `become_damaged` | group.hh:1845 -> repair.hh:76 | the marker made visible | as row 7 | as row 5 | none: a lost marker re-finds the damage at the next open | F3 (bytes) |
+| 9 | install: `sweep`'s damage paths, `mark_damaged` then `sweep` | install.hh:657, 670 -> repair.hh:76 | the marker made visible | as row 5; `sweep`'s ordering point (633) orders the rename ahead of its removals | as row 5 | `install_test plain` (damaged stage) | F3 (bytes) |
+| 10 | install: `clear_damaged`, `release_quarantine` | install.hh:688 -> repair.hh:83; group.hh:1396 -> repair.hh:112 | the damage marker; `iq.*` | strata's install (the install table above) | install.hh:677; `sweep`'s 633 | `install_test plain` | holds |
+| 11 | re-found: the marker's rename | refound_marker.hh:155 | `rf.tmp` -> `rf` | its bytes | refound_marker.hh:153, then the flush at 157 | `marker-cut`, `crash` | holds |
+| 12 | re-found: the marker's removal at the target's open | group.hh:315 -> refound_marker.hh:163 | `rf` | the found, durable in the journal | `Host::flush_device`, group.hh:314 (a found that returned flushed) | `crash ... kill` | holds |
+| 13 | install: the stage's start, the old marker and stale names | install.hh:494, 497, 503 | an earlier stage's `ip`, `ip.tmp`, `is.*` and `ia.*` | nothing: no record names a staging name (the install table's row 1) | not needed | `install_test crash` | holds |
+| 14 | install: the stage's marker, the activation's removals and renames, `sweep` | install.hh:594, 634, 641, 678, 680, 685 | the install table's rows | the install table's rows | the install table's rows | `install_test plain`, `release-cut` | holds |
+| 15 | every strata commit: the manifest log's rollover, `.tmp` -> `log-<g>` | index_commit.hh:274 | the new log made visible | the new log's bytes and the commit's files | index_commit.hh:273 | `mid-cut` | holds |
+| 16 | checkpoint, close, release: `commit`'s reclaim after its edit | index_commit.hh:28 -> index_storage.hh:145, 155 (truncation, removal) | files the edit dropped: segments, a pin's files, earlier logs | the edit (`append_edit`'s plain sync, 318) or the rollover's rename (274) | 1 and 2 (the index's own device): none; `append_edit` orders only ahead of the edit (305), and `sync_dir` (276) orders nothing | `mid-cut`, `release-cut` | F4 |
+| 17 | reclaim posted to the delete executor | index_storage.hh:117 -> 41, 53 (`run_delete`) | as row 16 | as row 16 | as row 16 | none in the group's tests (their index runs no executor); strata core's `reclaim_bg_test` | F4 |
+| 18 | merge publication's reclaim; `reclaim()`; `drain()` | index_merge.hh:295; index_storage.hh:13, 238 | files the last commit's head dropped | as row 16: the last edit | as row 16 | none in the group's cut tests (row 16's fix is the same point) | F4 |
+| 19 | open: the opened head's retention after a kill | index_open.hh:390 (`retain_owed_`) -> index_checkpoint.hh:141-146, then row 18 | files the opened head drops | the opened head, which after a kill may be in the index drive's cache only | `sync_inherited` (index_storage.hh:195-203): `sync_files_and_directory`, which in plain mode orders nothing | `kill-cut` | F4 |
+| 20 | open: an earlier rollover's `.tmp` log | index_open.hh:394 | `log-<g>.tmp` | nothing: no head names a `.tmp` | not needed | `mid-cut` | holds |
+| 21 | open: `clear_uncreated` | index_open.hh:300 | strata names in a directory with no created index | nothing: no manifest names them | not needed | none | holds |
+| 22 | failure clean-up: a partial segment, log or merge output | index_flush.hh:52, 193, 296; index_merge.hh:229 | a file no edit named | nothing | not needed | none | holds |
+| 23 | spills and scratch files | index.hh:245, 276, 2377, 2402, 2441; section_io.hh:157 | a file no edit named | nothing | not needed | none | holds |
+
+The table holds the class the review named: rows 1-3 and 16-19 removed what a record that may still
+be in a drive's cache names; rows 5-6 renamed before the record that vouches for them. Rows 4 and
+13-15, 20-23 rely on no record or are ordered already.
+
 ## A created, never-written group
 
 A group created in this process and closed before its first write closes over its founding record:
