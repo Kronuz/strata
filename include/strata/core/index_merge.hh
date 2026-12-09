@@ -399,7 +399,9 @@ void basic_index<Layout>::carry_pending(const merge_job& job) {
 	}
 	if (!moved) { return; }
 	wb_->pending_keys.clear();
-	for (const auto& [id, ord] : wb_->pending) { wb_->pending_keys.insert(pending_key(id, ord)); }
+	for (const auto& [id, ord] : wb_->pending) {
+		if (!(id & frozen_copy)) { wb_->pending_keys.insert(pending_key(id, ord)); }
+	}
 }
 
 template <class Layout>

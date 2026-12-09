@@ -15,6 +15,7 @@ auto basic_index<Layout>::segments() const -> segment_list {
 	if (!wb_ || wb_->pending.empty()) { return out; }
 	std::vector<deleted_bits*> own(segs_.size(), nullptr);
 	for (const auto& [id, ord] : wb_->pending) {
+		if (id & frozen_copy) { continue; }  // a frozen buffer's copy: the newer buffer shadows it
 		const auto it = std::lower_bound(segs_.begin(), segs_.end(), id, [](const auto& x, std::uint64_t y) { return x->ref.id < y; });
 		const std::size_t i = std::size_t(it - segs_.begin());
 		if (!own[i]) {

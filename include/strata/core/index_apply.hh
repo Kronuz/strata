@@ -36,7 +36,7 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at, std
 	turn_guard turn{map_asked_};
 	// Stage 1 waits for room: the flush happens before this transaction, so a flush
 	// failure never loses an accepted transaction's verdict.
-	const auto flush_due = [&] { return needs_flush() || !fits(t) || buffer_size() + t.ops.size() > opts_.buffered_docs_cap; };
+	const auto flush_due = [&] { return needs_flush() || !fits(t) || active_docs() + t.ops.size() > opts_.buffered_docs_cap; };
 	if (!opts_.defer_io && (flush_due() || log_due())) { flush_point(); }
 	verdict v;
 	if (at != files::position{} && at <= cur_.applied) {
@@ -65,7 +65,7 @@ verdict basic_index<Layout>::apply(const transaction& t, files::position at, std
 	// Storage admission: the transaction's estimated bytes (and a segment's fixed bytes
 	// when it starts a buffer), then any growth of the commit allowance it causes (a
 	// first delete in a segment adds a deleted set to the edit), or no_space.
-	const std::uint64_t reserve = storage_permit_ ? estimate_bytes(t) + (buffer_size() == 0 ? segment_overhead : 0) : 0;
+	const std::uint64_t reserve = storage_permit_ ? estimate_bytes(t) + (active_docs() == 0 ? segment_overhead : 0) : 0;
 	const bool drained = std::exchange(drain_ran_, false);
 	if (opts_.defer_io) {
 		if (reserve && !storage_permit_.try_grow(reserve)) {
@@ -209,7 +209,7 @@ void basic_index<Layout>::rollback() {
 		case undo_step::key_slot: b->keys.restore(it->place); break;
 		case undo_step::docid_slot: b->docids.restore(it->place); break;
 		case undo_step::pending:
-			b->pending_keys.erase(pending_key(b->pending.back().first, b->pending.back().second));
+			if (!(b->pending.back().first & frozen_copy)) { b->pending_keys.erase(pending_key(b->pending.back().first, b->pending.back().second)); }
 			b->pending.pop_back();
 			break;
 		case undo_step::segment_dirty: segs_[it->a]->deletes_dirty = it->prev_dirty; break;
@@ -242,9 +242,19 @@ void basic_index<Layout>::rollback() {
 
 template <class Layout>
 void basic_index<Layout>::remove_copy(const copy& c) {
+	buffer& b = *wb_;
+	if (c.where == copy::frozen) {
+		// The copy becomes a segment copy at its buffer's install (rule 1): the delete names the
+		// buffer by its first segment id and the record, and waits for it.
+		const build_job& j = *frozen_[c.at]->job;
+		assert(!j.ids.empty() && j.ids.front() < (std::uint64_t(1) << 32));
+		reserve_undo(1);
+		b.pending.push_back({j.ids.front() | frozen_copy, ordinal_t(c.ref)});
+		undo_.push_back({undo_step::pending});
+		return;
+	}
 	if (c.where != copy::segment) { return; }
 	auto& s = *segs_[c.at];
-	buffer& b = *wb_;
 	assert(s.ref.id < (std::uint64_t(1) << 32));
 	reserve_undo(2);  // each step is logged before the change it undoes can fail
 	b.pending.push_back({s.ref.id, c.ord});
@@ -475,7 +485,7 @@ verdict basic_index<Layout>::evaluate(const transaction& t) {
 		// The superseded copy's key, when known: a tombstone for it shadows the copy (D6).
 		const std::string_view old_key = by_key ? *key : key_of_copy(target);
 		// A segment copy found by docid alone: readers at or above this position check docids (WB-22).
-		if (exists && target.where == copy::segment && !by_key) { note_docid_only(b); }
+		if (exists && (target.where == copy::segment || target.where == copy::frozen) && !by_key) { note_docid_only(b); }
 		if (o.type == operation::delete_key || o.type == operation::delete_docid) {
 			if (exists) {
 				remove_copy(target);

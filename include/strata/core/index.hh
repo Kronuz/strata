@@ -56,6 +56,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -1241,6 +1242,7 @@ public:
 private:
 	struct record;
 	struct buffer;
+	struct build_job;
 
 public:
 	// One published generation (D1): the segments, their live bits frozen (D3), and the fields
@@ -1687,13 +1689,20 @@ private:
 	static constexpr bool has_buffer_hooks() noexcept;
 	static constexpr std::uint64_t doc_overhead = 96;  // a document's allocations beyond its object and parts
 	static std::uint64_t doc_bytes(const document& d) { return sizeof(document) + doc_overhead + d.part_bytes(); }
-	// The buffers' maps, position indexes, and scan runs.
+	// The buffers' maps, position indexes, and scan runs: every buffer's, and one buffer's.
 	std::uint64_t map_bytes() const;
+	static std::uint64_t map_bytes_of(const buffer& b) noexcept;
 
 	// Brings the permit to what the buffer and version map hold now.
 	// The buffer's memory: the lane's chunks as they are taken (D3), and beyond it the whole
 	// records' estimate, or in an inverting layout the inverter's allocations.
 	std::uint64_t buffered_bytes() const noexcept;
+	std::uint64_t buffered_bytes_of(const buffer& b) const noexcept;
+	// The active buffer's alone: a freeze is decided by it (parallel-ingest rule 2).
+	std::uint64_t active_bytes() const noexcept { return wb_ ? buffered_bytes_of(*wb_) : 0; }
+	std::uint64_t active_map_bytes() const noexcept { return wb_ ? map_bytes_of(*wb_) : 0; }
+	std::size_t active_records() const noexcept { return wb_ ? wb_->order.size() : 0; }
+	std::size_t active_docs() const noexcept { return wb_ ? wb_->docs : 0; }
 	void charge();
 	// A buffer no accepted record references still holds a rejected transaction's records.
 	bool holds_rejected() const noexcept { return wb_ && wb_->order.size() == 0 && (wb_->bytes != 0 || wb_->lane.tell().chunks != 0); }
@@ -2084,8 +2093,29 @@ private:
 		mutable std::atomic<bool> wants_runs{false};
 		wbuf::run_job fresh, compaction;
 		std::vector<std::shared_ptr<const void>> retired_runs;
+		std::shared_ptr<build_job> job;  // set at its freeze, cleared at its install
 		~buffer() { delete runs.load(std::memory_order_relaxed); }
 	};
+	// A frozen buffer's build (parallel-ingest "Objects"): the freeze's plan, set on the writer;
+	// the build's output, read by the install on the writer once the state is built.
+	struct build_job {
+		enum state_t : std::uint8_t { queued, running, built, failed };
+		std::atomic<state_t> state{queued};
+		std::uint64_t freeze_number = 0;
+		std::vector<wbuf::ref_t> newest;                   // its newest live records, in position order
+		std::vector<std::uint64_t> ids;                    // a segment id per run, taken at the freeze
+		std::vector<std::array<std::uint8_t, 16>> identities;
+		// Deletes naming its copies (rule 1): the deleting buffer's freeze number, the record.
+		std::vector<std::pair<std::uint64_t, wbuf::ref_t>> deferred;
+		std::vector<std::unique_ptr<open_segment>> out;  // a segment per id, in id order
+		std::vector<std::pair<std::string, std::uint64_t>> files;  // their names and sizes, for the ledger
+		std::vector<flush_charge> charges;  // held until the install publishes the segments
+		std::vector<ordinal_t> order;       // an inverting build's ordinals in segment order; empty: as is
+		std::vector<const record*> docs;    // a documents build's records in segment order
+		std::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;  // the install's, built on its first need
+	};
+	// A pending delete naming a frozen buffer's record carries this bit in its id (rule 1).
+	static constexpr std::uint64_t frozen_copy = std::uint64_t(1) << 63;
 	// A live copy: in the active buffer, a frozen one, or a segment.
 	struct copy {
 		enum where_t : std::uint8_t { none, active, frozen, segment } where = none;
@@ -2744,32 +2774,41 @@ private:
 
 	// --- freeze and flush (D8) --------------------------------------------------------------
 
-	// Seals the active buffer at a transaction boundary: it becomes the newest frozen buffer, and
-	// its pending deletes go to the segments' live bits, copied on write (D6). O(1) in records.
+	// Seals the active buffer at a transaction boundary (parallel-ingest "Objects"): its pending
+	// deletes apply or defer (rule 1), its newest records are listed, and it takes the next freeze
+	// number and, when a record is left, its segments' ids and identities. It becomes the newest
+	// frozen buffer, read by lookups until its install.
 	void freeze();
-	// The active buffer's pending deletes set in their segments' bits (D6, D8).
-	void apply_pending();
+	// The active buffer's pending deletes at its freeze (D6, D8, rule 1): one naming a segment is
+	// set in its bits, copied on write; one naming a frozen buffer joins that buffer's deferred list.
+	void apply_pending(std::uint64_t freeze_number);
 
-	// Writes the buffers as new segments: a freeze, then each frozen buffer oldest first, each
-	// installed as it is written. Each run's memory is charged to the budget on its own permit,
-	// settled when its segment is published (D17); the sort's on another, settled when the flush
-	// ends. A failure keeps the frozen buffers unwritten for the next flush.
+	// Writes the buffers as new segments: a freeze, then each frozen buffer oldest first, built
+	// and installed. Each run's memory is charged to the budget on its own permit, settled at its
+	// install (D17). A failure keeps the frozen buffer, its ids and identities, for the next flush.
 	void flush();
 
-	// A flush's install (D6, WB-16): the oldest frozen buffer leaves, and the new segments (from
-	// segs_[first] on) lose every copy a newer buffer supersedes, by key through its key map, and
-	// a keyless document by docid through its docid map.
-	void install_flushed(std::size_t first);
+	// A frozen buffer's segments, written to their files, unsynced: a function of the buffer and
+	// its plan. ENOSPC removes the partial files durably and throws space_error; the plan stays.
+	void build(const buffer& b);
+
+	// The oldest frozen buffer's install (rule 3): its segments join segs_ in id order, the deletes
+	// deferred to it apply in freeze order, and the active buffer's pending deletes naming it are
+	// renamed to its segments. It publishes nothing (rule 7).
+	void install_built();
+	// Where a frozen buffer's record lands: its segment's id and ordinal, or none when the plan
+	// left it out.
+	std::optional<std::pair<std::uint64_t, ordinal_t>> landing(const buffer& b, wbuf::ref_t r) const;
 
 	// One segment from an inverting buffer: its postings as they are when its docids increase
 	// and every document is its docid's newest, else rebuilt in docid order without the others.
-	void flush_active(const buffer& b);
+	void flush_active(const buffer& b, build_job& j);
 
 	// More than one flush thread, or a layout without an inverter: a frozen buffer's newest
 	// records in contiguous runs, one segment each, inverted and encoded in parallel (D18). Runs
 	// are of docids, or of keys when the segments are key-ordered (format-14-kv D1a): keyed
 	// documents by key, then keyless ones by docid.
-	void flush_documents(buffer& b);
+	void flush_documents(const buffer& b, build_job& j);
 
 	// --- commit -----------------------------------------------------------------------------
 
@@ -2961,6 +3000,7 @@ private:
 	// Views hold them too (write-buffer D5, shared-reader D12).
 	std::shared_ptr<buffer> wb_;
 	std::vector<std::shared_ptr<buffer>> frozen_;
+	std::uint64_t freezes_ = 0;  // the last freeze number (rule 1)
 	std::uint64_t visible_ = 0;  // V (D5): the accepted prefix; readers load the published copy
 	std::shared_ptr<index_detail::log_state> logged_;
 	std::optional<std::vector<files::attribute>> attributes_owed_;  // the index's attributes the next commit writes (D7's join)

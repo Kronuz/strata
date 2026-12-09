@@ -62,17 +62,27 @@ constexpr bool basic_index<Layout>::has_buffer_hooks() noexcept {
 }
 
 template <class Layout>
+std::uint64_t basic_index<Layout>::map_bytes_of(const buffer& b) noexcept {
+	const wbuf::run_set* rs = b.runs.load(std::memory_order_relaxed);
+	return b.keys.bytes() + b.docids.bytes() + b.order.bytes() + (rs ? rs->bytes() : 0);
+}
+
+template <class Layout>
 std::uint64_t basic_index<Layout>::map_bytes() const {
 	std::uint64_t n = 0;
-	for_each_buffer([&](const buffer& b) { const wbuf::run_set* rs = b.runs.load(std::memory_order_relaxed);
-		n += b.keys.bytes() + b.docids.bytes() + b.order.bytes() + (rs ? rs->bytes() : 0); });
+	for_each_buffer([&](const buffer& b) { n += map_bytes_of(b); });
 	return n;
+}
+
+template <class Layout>
+std::uint64_t basic_index<Layout>::buffered_bytes_of(const buffer& b) const noexcept {
+	return (inverting() ? (b.inv ? b.inv->held.held() : 0) : b.bytes) + b.lane.bytes();
 }
 
 template <class Layout>
 std::uint64_t basic_index<Layout>::buffered_bytes() const noexcept {
 	std::uint64_t n = 0;
-	for_each_buffer([&](const buffer& b) { n += (inverting() ? (b.inv ? b.inv->held.held() : 0) : b.bytes) + b.lane.bytes(); });
+	for_each_buffer([&](const buffer& b) { n += buffered_bytes_of(b); });
 	return n;
 }
 
@@ -95,12 +105,15 @@ std::uint64_t basic_index<Layout>::buffer_limit() const noexcept {
 
 template <class Layout>
 bool basic_index<Layout>::needs_flush() const {
-	if (buffered_records() == 0 && !holds_rejected()) { return false; }
-	if (buffered_bytes() >= buffer_limit() || map_bytes() >= opts_.buffer_share / 4) { return true; }
+	// A failed build retries at the next flush point.
+	if (std::any_of(frozen_.begin(), frozen_.end(), [](const auto& b) { return b->job->state.load(std::memory_order_acquire) == build_job::failed; })) { return true; }
+	// The active buffer alone decides its freeze (rule 2).
+	if (active_records() == 0 && !holds_rejected()) { return false; }
+	if (active_bytes() >= buffer_limit() || active_map_bytes() >= opts_.buffer_share / 4) { return true; }
 	if (!opts_.budget || !opts_.budget->pressure()) { return false; }
 	const std::uint64_t div = opts_.pressure_flush_divisor;
 	const std::uint64_t share = std::min(opts_.buffer_share, opts_.budget->capacity());
-	return !div || buffered_bytes() + map_bytes() >= share / div;
+	return !div || active_bytes() + active_map_bytes() >= share / div;
 }
 
 template <class Layout>
