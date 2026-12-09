@@ -167,6 +167,77 @@ void codec() {
 	++cases;
 }
 
+// The bundle's membership field (strata-leave-rows, docs/design/leave-rows.md D7): version 2's
+// bytes fixed, absent and present round-trip, `encoded_size` exact, and every truncation, a flag
+// past 1, version 1, an unknown membership version and a byte past the membership refused.
+void bundle_codec() {
+	context = "bundle codec";
+	const auto le = [](std::uint64_t v, int n) {
+		std::string out;
+		for (int i = 0; i < n; ++i) { out.push_back(char((v >> (8 * i)) & 0xff)); }
+		return out;
+	};
+	sg::bundle b;
+	b.position = 41;
+	b.term = 3;
+	b.state = "s";
+	cs::Membership m;
+	m.members.push_back({1, 1, cs::MemberRole::Voter});
+	m.next_incarnation = 2;
+	b.membership = m;
+	const auto mb = cs::encode_membership(m);
+	std::string want("STGBND\0\x02", 8);
+	want += le(41, 8) + le(3, 8) + le(0, 4) + le(1, 4) + "s" + le(1, 1) + le(mb.size(), 4) + mb;
+	want += le(kronuz::crc32c::crc32c(want), 4);
+	const auto bytes = sg::encode(b);
+	check(bytes == want, "a bundle with a membership is version 2's bytes");
+	check(sg::decode(bytes) == b && sg::encoded_size(b) == bytes.size(), "it round-trips at its encoded size");
+	sg::bundle wide = b;
+	wide.files["vol-0"] = {12, 0xabcdef01u};
+	wide.membership->members.push_back({4, 4, cs::MemberRole::Learner});
+	wide.membership->members.push_back({5, 3, cs::MemberRole::Witness});
+	wide.membership->next_incarnation = 6;
+	wide.membership->leaving = 1;
+	wide.membership->limits = cs::Limits{};
+	for (const auto& x : {wide, sg::bundle{}}) {
+		const auto e = sg::encode(x);
+		check(sg::decode(e) == x && sg::encoded_size(x) == e.size(), "a bundle (" + std::to_string(x.membership ? x.membership->members.size() : 0) + " members) round-trips at its encoded size");
+	}
+	std::size_t refused = 0;
+	for (std::size_t n = 0; n < bytes.size(); ++n) {
+		try {
+			(void)sg::decode(std::string_view(bytes).substr(0, n));
+		} catch (const sg::corrupt_bundle&) {
+			++refused;
+		}
+	}
+	check(refused == bytes.size(), "every truncation is refused: " + std::to_string(refused) + " of " + std::to_string(bytes.size()));
+	const auto resealed = [&](std::string x) {
+		x.resize(x.size() - 4);
+		return x + le(kronuz::crc32c::crc32c(x), 4);
+	};
+	const auto flag_at = 8 + 16 + 4 + 4 + 1;
+	const auto refuses = [&](std::string x, const std::string& what) {
+		try {
+			(void)sg::decode(resealed(std::move(x)));
+			check(false, what + " is refused");
+		} catch (const sg::corrupt_bundle&) {}
+	};
+	auto flag = bytes;
+	flag[flag_at] = 2;
+	refuses(flag, "a membership flag of 2");
+	auto v1 = bytes;
+	v1[7] = 1;
+	refuses(v1, "version 1");
+	auto other = bytes;
+	other[flag_at + 1 + 4 + 4] ^= 0x01;  // a byte of the membership's version
+	refuses(other, "a membership of an unknown version");
+	refuses(std::string("STGBND\0\x02", 8) + le(41, 8) + le(3, 8) + le(0, 4) + le(1, 4) + "s" + le(1, 1) + le(mb.size() + 1, 4) + mb + "x" + le(0, 4),
+		"a membership with a byte past its encoding");
+	std::printf("refound: bundle codec, %zu bytes with one member\n", bytes.size());
+	++cases;
+}
+
 // The marker's write under a plain-mode power cut at each of its mutations, over `seeds` crash
 // seeds: the restart reads no marker or the whole one, never a torn one (its bytes are ordered
 // ahead of its rename), and once the write returns, the whole one.
@@ -881,6 +952,34 @@ void chained(std::uint64_t seed) {
 	++cases;
 }
 
+// The target's base names its own founding membership, not the old group's (strata-leave-rows,
+// docs/design/leave-rows.md D7): founded with limits, so the two differ, in memory and in the
+// published base a restart recovers from.
+void membership(std::uint64_t seed) {
+	context = "the target's membership, seed " + std::to_string(seed);
+	world w(1, seed);
+	std::mt19937_64 gen(seed);
+	if (!prepared(w, gen, 4)) { return; }
+	auto& x = *w.nodes.at(1);
+	const auto old = x.p->g->recovered().membership;
+	auto target = fresh(9);
+	cs::Membership founding;
+	founding.members.push_back({1, 1, cs::MemberRole::Voter});
+	founding.next_incarnation = 2;
+	founding.limits = target.options.limits;
+	target.options.founding = founding;
+	if (!check(old && *old != founding, "the old group's bundle names its own membership")) { return; }
+	carry_on_boot(w, target, x.p->host->entry(gid)->incarnation);
+	if (!carried(w, x, target)) { return; }
+	check(x.p->g->recovered().membership == founding, "the target's base names its founding membership");
+	w.shut(x, false);
+	w.boot(x);
+	if (!check(opened(w, x), "the target reopens: " + error_of(x.p->opening))) { return; }
+	check(x.p->g->recovered().membership == founding, "the published base a restart recovers names the target's founding membership");
+	written(w, x, *x.p->g, "P|m|after the restart");
+	++cases;
+}
+
 // C4, the open's rules: rule 1 (the old id's open), rule 2 (other identities) and rule 3 (H off
 // the bundle) refuse with the index, the set and the journal byte-equal.
 void open_refused(world& w, node& x, group_type::config c, const std::string& reason) {
@@ -1159,7 +1258,10 @@ void old_copy(std::uint64_t seed) {
 int main(int argc, char** argv) {
 	const std::string only = argc > 1 ? argv[1] : "";
 	auto wants = [&](const char* c) { return only.empty() || only == c; };
-	if (wants("codec")) { codec(); }
+	if (wants("codec")) {
+		codec();
+		bundle_codec();
+	}
 	if (wants("marker-cut")) { marker_cut(64); }
 	if (only == "crash") {  // `crash [seed=N[-M]] [word...]`: the configurations whose names hold every word
 		std::vector<std::string> words(argv + 2, argv + argc);
@@ -1209,6 +1311,7 @@ int main(int argc, char** argv) {
 		if (wants("records")) { records(seed); }
 		if (wants("points")) { points(seed); }
 		if (wants("old-copy")) { old_copy(seed); }
+		if (wants("membership")) { membership(seed); }
 	}
 	std::printf("refound: %llu cases: %s\n", ull(cases), failures ? "FAIL" : "ok");
 	return failures || !cases ? 1 : 0;

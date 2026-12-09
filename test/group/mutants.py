@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutants for strata::group (quests group-core, group-heal, group-catalog).
+"""Mutants for strata::group (quests group-core, group-heal, group-catalog, strata-leave-rows).
 
 Each mutant breaks one rule of the design or a criterion (named beside it); its test must fail
 with it. Usage:
@@ -342,6 +342,37 @@ MUTANTS = {
     "bounded-witness-created": [(WITNESS,
         "status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {",
         "status == jn::GroupStatus::closed) {")],
+    # The membership in force at an entry (quest strata-leave-rows A4, docs/design/leave-rows.md
+    # D7; --target=group_voters_test membership). An entry reads the Driver's newest membership.
+    "membership-newest": [(GROUP,
+        "\t\tconst entry view{e.index, e.term, e.kind, e.payload, membership_.get()};\n",
+        "\t\tconst auto newest = loop_->driver().state(id_);\n"
+        "\t\tconst cs::Membership newest_membership = newest ? newest->membership : cs::Membership{};\n"
+        "\t\tconst entry view{e.index, e.term, e.kind, e.payload, &newest_membership};\n")],
+    # A Configuration entry leaves the tracked membership as it was.
+    "membership-untracked": [(GROUP,
+        "\t\tif (e.kind == cs::EntryKind::Configuration) { membership_ = std::make_unique<const cs::Membership>(cs::decode_membership(e.payload)); }\n",
+        "")],
+    # The capture leaves the membership out of the bundle.
+    "membership-not-captured": [(GROUP,
+        "\t\t\tb.membership = membership_ ? std::optional<cs::Membership>(*membership_) : std::nullopt;\n",
+        "")],
+    # A recovery with no bundle knows no membership.
+    "membership-no-seed": [(GROUP,
+        "\t\t\trestored->membership = std::move(seed);\n",
+        "\t\t\t(void)seed;\n")],
+    # The founding seed ignores the options' founders' roles (a witness reads as a voter).
+    "membership-fixed-seed": [(GROUP,
+        "\t\tif (o.founding) { return o.founding; }\n",
+        "")],
+    # A re-found's base keeps the old group's membership (--target=group_refound_test membership).
+    "refound-old-membership": [(GROUP,
+        "\t\t\t\tbase.membership = seed;  // the new group's at its base, not the old group's\n",
+        "")],
+    # A re-found publishes the marker's bytes, the old group's membership, as its base.
+    "refound-marker-bytes": [(GROUP,
+        "source{encode(base), 0, base.position",
+        "source{b.marker->bundle, 0, base.position")],
 }
 
 

@@ -11,7 +11,7 @@
 // the log, every node applied the same entries (an installed one those past its install), and
 // every node's digest equals the others' and a replay from empty of the log.
 // `group_voters_test [schedules [first]]`; a failure names its voters, seed and crash point;
-// `0` schedules runs the named cases alone.
+// `0` schedules runs the named cases alone, `membership` A4's (strata-leave-rows) alone.
 #include "world.hh"
 
 #include <algorithm>
@@ -986,9 +986,128 @@ void write_paths(unsigned voters, std::uint64_t schedules) {
 		(unsigned long long)stale.placements, (unsigned long long)stale.unavailable);
 }
 
+// A4 (quest strata-leave-rows, docs/design/leave-rows.md D7): a drop's application reads the
+// membership in force at its index. A learner is added just before the drop and removed just
+// after; every data voter restarts once the remove committed and replays the drop from its
+// bundle: none (the founding membership), one before the add (`compacted`) or one between the
+// add and the drop (`between`). Each read, live or replayed, and the learner's (installed or
+// caught up past the add), is the membership with the learner.
+using seen_memberships = std::map<cs::NodeId, std::vector<std::optional<cs::Membership>>>;
+void watch_drops(node& x, seen_memberships& seen) {
+	x.app.after_effects = [&seen, id = x.id](const sg::entry& e) {
+		if (e.kind == cs::EntryKind::Command && e.command.starts_with("P|drop|")) {
+			seen[id].push_back(e.membership ? std::optional<cs::Membership>(*e.membership) : std::nullopt);
+		}
+	};
+}
+bool dropped(world& w, const std::string& command) {
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		auto* l = w.leader();
+		if (!l || l->witness) {
+			w.settle(false);
+			continue;
+		}
+		auto s = start(l->p->loop_ref(), l->p->g->propose(command));
+		l->run();
+		for (int i = 0; i < 40000 && !s->done; ++i) { w.step(); }
+		if (s->done && !s->error) { return w.settle(); }
+		w.settle(false);
+	}
+	return check(false, "the drop is acknowledged");
+}
+std::string named(const std::optional<cs::Membership>& m) {
+	if (!m) { return "unknown"; }
+	std::string out;
+	for (const auto& x : m->members) { out += (out.empty() ? "" : " ") + std::to_string(x.incarnation) + "@" + std::to_string(x.node) + "/" + std::to_string(int(x.role)); }
+	return "{" + out + "}";
+}
+// Every data voter restarted by a clean stop, one at a time, the cluster settled after each.
+void restart_voters(world& w) {
+	std::vector<node*> data;
+	for (auto& [id, x] : w.nodes) {
+		if (!x->witness && !x->joiner) { data.push_back(x.get()); }
+	}
+	for (auto* x : data) {
+		w.shut(*x, false);
+		w.boot(*x);
+		check(w.settle(), "the cluster settles after node " + std::to_string(x->id) + "'s restart");
+	}
+}
+void membership_at_drop(unsigned voters, std::uint64_t seed, bool compacted, bool between) {
+	context = "membership at a drop, " + std::to_string(voters) + " voters, seed " + std::to_string(seed) + (compacted ? ", compacted" : "") + (between ? ", bundle between" : "");
+	world w(voters, seed);
+	std::mt19937_64 gen(seed);
+	seen_memberships seen;
+	for (auto& [id, x] : w.nodes) { watch_drops(*x, seen); }
+	if (!check(w.settle(), "the cluster settles")) { return; }
+	if (compacted) { write_and_compact(w, gen, 4); }
+	const cs::NodeId learner = voters + 1;
+	watch_drops(w.add_joiner(learner), seen);
+	if (!change(w, voters, [&](cs::Membership& m) {
+			m.members.push_back({learner, learner, cs::MemberRole::Learner});
+			m.next_incarnation = std::max(m.next_incarnation, learner + 1);
+		}, 2)) { return; }
+	if (!check(w.settle(), "the cluster settles with the learner")) { return; }
+	auto* l = w.leader();
+	if (!check(l, "a leader after the add")) { return; }
+	const auto added = l->p->lp->driver().state(gid)->membership;
+	if (between) {
+		for (auto& [id, x] : w.nodes) {
+			auto k = start(x->p->loop_ref(), x->p->g->checkpoint());
+			for (int i = 0; i < 40000 && !k->done; ++i) { w.step(); }
+			check(k->done && !k->error, "node " + std::to_string(id) + "'s checkpoint between the add and the drop: " + what(k->error));
+		}
+	}
+	if (!dropped(w, "P|drop|" + std::to_string(seed))) { return; }
+	if (!change(w, voters, [&](cs::Membership& m) { std::erase_if(m.members, [&](const cs::Member& x) { return x.incarnation == learner; }); }, 2)) { return; }
+	if (!check(w.settle(), "the cluster settles without the learner")) { return; }
+	l = w.leader();
+	if (!check(l, "a leader after the remove")) { return; }
+	const auto removed = l->p->lp->driver().state(gid)->membership;
+	if (!check(holds(added, learner) && !holds(removed, learner), "the add and the remove are committed: " + named(added) + ", then " + named(removed))) { return; }
+	w.retire(learner);
+	restart_voters(w);
+	for (cs::NodeId id = 1; id <= learner; ++id) {
+		const auto& reads = seen[id];
+		check(reads.size() >= (id == learner ? 1u : 2u), "node " + std::to_string(id) + " applied the drop" + (id == learner ? "" : " live and in its replay") + ": " + std::to_string(reads.size()) + " reads");
+		for (const auto& m : reads) {
+			check(m == added, "node " + std::to_string(id) + "'s drop reads the membership at its index " + named(added) + ": " + named(m));
+		}
+	}
+	std::printf("%s: the drop read %s at each of %u nodes, live and replayed\n", context.c_str(), named(added).c_str(), voters + 1);
+}
+// The founding membership with a witness (D9): the drop reads the founders' roles, live and in
+// a replay from no bundle, not the fixed voters'.
+void founding_at_drop(std::uint64_t seed) {
+	context = "founding membership at a drop, witness, seed " + std::to_string(seed);
+	world w(3, seed, false, {3});
+	seen_memberships seen;
+	for (auto& [id, x] : w.nodes) { watch_drops(*x, seen); }
+	if (!check(w.settle(), "the cluster settles")) { return; }
+	if (!dropped(w, "P|drop|" + std::to_string(seed))) { return; }
+	restart_voters(w);
+	for (cs::NodeId id : {1, 2}) {
+		check(seen[id].size() >= 2, "node " + std::to_string(id) + " applied the drop live and in its replay: " + std::to_string(seen[id].size()) + " reads");
+		for (const auto& m : seen[id]) { check(m == w.founding, "node " + std::to_string(id) + "'s drop reads the founding membership " + named(w.founding) + ": " + named(m)); }
+	}
+	std::printf("%s: the drop read %s\n", context.c_str(), named(w.founding).c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+	if (argc > 1 && std::string(argv[1]) == "membership") {  // A4's cases alone (its mutants)
+		default_limits();
+		for (std::uint64_t seed : {1, 2}) {
+			membership_at_drop(3, seed, false, false);
+			membership_at_drop(3, seed, true, false);
+			membership_at_drop(3, seed, false, true);
+			founding_at_drop(seed);
+		}
+		membership_at_drop(5, 3, false, true);
+		std::printf("voters: membership at a drop: %s\n", failures ? "FAIL" : "ok");
+		return failures ? 1 : 0;
+	}
 	const std::uint64_t schedules = argc > 1 ? std::stoull(argv[1]) : 12, first = argc > 2 ? std::stoull(argv[2]) : 1;
 	default_limits();
 	settle_heals(3);
@@ -1016,6 +1135,10 @@ int main(int argc, char** argv) {
 	stalled_leader(5);
 	stalled_follower_elected(3);
 	stalled_follower_elected(5);
+	membership_at_drop(3, 1, false, false);
+	membership_at_drop(3, 1, true, false);
+	membership_at_drop(3, 1, false, true);
+	founding_at_drop(1);
 	// D109: the schedules whose ungated checkpoints left a replica behind settle by install,
 	// and 40 more ungated ones at 3 voters (group-heal A2). Which seeds leave one behind depends
 	// on the chore's item count per checkpoint (one since journal-binding.md D5's fused item).

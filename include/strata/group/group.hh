@@ -40,12 +40,15 @@ namespace strata::group {
 namespace cs = kronuz::consensus;
 namespace jn = kronuz::journal;
 
-// A committed entry as the application sees it.
+// A committed entry as the application sees it. `membership` is the one in force at `index`
+// (a Configuration entry's own included), null while unknown, valid for the call only
+// (docs/design/leave-rows.md D7).
 struct entry {
 	cs::Index index = 0;
 	cs::Term term = 0;
 	cs::EntryKind kind = cs::EntryKind::Command;
 	std::string_view command;
+	const cs::Membership* membership = nullptr;
 };
 
 // The application (Xapiand's command, D3): every function of the entry's starting state, so a
@@ -244,6 +247,15 @@ public:
 	const cs::FixedConfiguration& configuration() const noexcept { return configuration_; }
 	const jn::Identity& identity() const noexcept { return identity_; }
 
+	// The founding membership, by Core's rule at create: the options' when given, else the fixed
+	// voters' when this node is one of them, else unknown (a joiner).
+	static std::optional<cs::Membership> founding(const cs::GroupOptions& o) {
+		if (o.founding) { return o.founding; }
+		const auto& c = o.configuration;
+		if (std::find(c.voters.begin(), c.voters.end(), c.local) != c.voters.end()) { return cs::fixed_membership(c); }
+		return std::nullopt;
+	}
+
 	// Opens the group: joins the loop's table, then recovers it when the host's table holds it,
 	// else creates it. A bounded group (damage to its log) recovers too: the Store loses it and the
 	// open fails (journal's lost-bound.md). On the loop. A failed open fences the group, closes its row
@@ -259,6 +271,7 @@ public:
 		std::exception_ptr failed;
 		bool row = false;
 		try {
+			auto seed = founding(opening_->options);
 			driver.open(id_, std::move(opening_->options));
 			row = true;
 			// The binding (D2), read before the journal is: what the recovered log must hold.
@@ -277,11 +290,12 @@ public:
 			if (marked && status == jn::GroupStatus::none) {
 				// Rule 3: the found at the marker's bundle, strata's head on it, else nothing written.
 				auto base = decode(b.marker->bundle);
+				base.membership = seed;  // the new group's at its base, not the old group's
 				if (b.head != cs::LogBoundary{base.position, base.term}) {
 					throw group_fenced("strata::group: strata's durable head (" + std::to_string(b.head.index) + ", term " + std::to_string(b.head.term) +
 						") is not the re-found's base (" + std::to_string(base.position) + ", term " + std::to_string(base.term) + "): put its index back");
 				}
-				co_await driver.create_from_capture(id_, opening_->identity, source{b.marker->bundle, 0, base.position, base.term, 0}, base.term + refound_term_shift);
+				co_await driver.create_from_capture(id_, opening_->identity, source{encode(base), 0, base.position, base.term, 0}, base.term + refound_term_shift);
 				restored = std::move(base);
 				founded = true;
 			} else if (status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
@@ -304,9 +318,9 @@ public:
 				co_await driver.create(id_, opening_->identity);
 			}
 			co_await on_chore(
-				[this, b = std::move(restored), marked, founded]() mutable {
+				[this, b = std::move(restored), marked, founded, seed = std::move(seed)]() mutable {
 					try {
-						recover(std::move(b));
+						recover(std::move(b), std::move(seed));
 						// The new group whole, then the marker goes, before any range applies (D3). A
 						// found that returned is durable, the old group's delete with it (journal's
 						// Store::found flushes the device); one recovered after a cut may be cached.
@@ -936,7 +950,8 @@ private:
 	// --- apply (D3, D18) ------------------------------------------------------------------
 
 	step apply_entry(const cs::Entry& e) {
-		const entry view{e.index, e.term, e.kind, e.payload};
+		if (e.kind == cs::EntryKind::Configuration) { membership_ = std::make_unique<const cs::Membership>(cs::decode_membership(e.payload)); }
+		const entry view{e.index, e.term, e.kind, e.payload, membership_.get()};
 		if (phase_ == phase::effects) {
 			// 1. File effects from the entry's starting state, whatever strata will answer.
 			try {
@@ -1162,6 +1177,7 @@ private:
 			b.term = applied_term_;
 			b.files = files_.capture();
 			b.state = app_->encode(state_);
+			b.membership = membership_ ? std::optional<cs::Membership>(*membership_) : std::nullopt;
 			return step::done;
 		};
 	}
@@ -1355,8 +1371,16 @@ private:
 	// an earlier group over it closed); the file set as the bundle names it; the application state
 	// loaded. Core then delivers every committed entry above P_b: file effects re-run, strata
 	// skips at or below P_H; the open's gate checked that the recovered log holds P_H's entry.
-	void recover(std::optional<bundle> restored) {
-		adopt(restored.value_or(bundle{}), restored.has_value());
+	// With no bundle, the membership in force is the founding one (`seed`), as consensus's Core
+	// takes it at create; a joiner's is unknown until its install or its join's entry.
+	void recover(std::optional<bundle> restored, std::optional<cs::Membership> seed) {
+		if (!restored) {
+			restored.emplace();
+			restored->membership = std::move(seed);
+			adopt(*restored, false);
+		} else {
+			adopt(*restored, true);
+		}
 		// A pin outlives its process in strata's manifest; no flight does. Its release commits,
 		// so it waits on the chore, where short of space it stalls and never fails the open.
 		auto stale = held_pins(files_.io());
@@ -1393,6 +1417,7 @@ private:
 			return adopt_damaged(b, e.what());
 		}
 		state_ = restored ? app_->decode(b.state) : state_type{};
+		membership_ = b.membership ? std::make_unique<const cs::Membership>(*b.membership) : nullptr;
 		applied_term_ = b.term;
 		phase_ = phase::effects;
 		throws_ = 0;
@@ -1411,6 +1436,7 @@ private:
 	// The damage's reason: the newest found, else the marker's text (a reopen's).
 	void adopt_damaged(const bundle& b, std::optional<std::string> found = std::nullopt) {
 		state_ = state_type{};
+		membership_.reset();  // unknown until the reinstall's activation
 		applied_term_ = b.term;
 		phase_ = phase::effects;
 		throws_ = 0;
@@ -1973,6 +1999,7 @@ private:
 	index_type* ix_;
 	state_type state_{};
 	bundle recovered_;
+	std::unique_ptr<const cs::Membership> membership_;  // in force at the applied index (D7); null while unknown
 	files::position head_{};  // P_H at the last recovery
 	cs::Term applied_term_ = 0;
 	enum class phase : std::uint8_t { effects, strata } phase_ = phase::effects;
