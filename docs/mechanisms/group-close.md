@@ -265,9 +265,32 @@ flush. Rows 4 and 13-15, 20-23 rely on no record or are ordered already.
 
 What the points cost: row 3, one journal device flush per open or activation that removes a set
 name (none when the directory already matches the bundle); rows 5-9, two ordering points on a
-damage path; rows 16-19, one ordering point per reclaim round after a head change, so a commit
-that drops a file pays one (macOS plain: a barrier; Linux: a directory fsync; full mode on macOS:
-`F_FULLFSYNC`). strata-flush-cost (D199) measures them with the flushes above.
+damage path; rows 16-19, one ordering point per reclaim round whose queue holds a file dropped by a
+head no point has ordered yet, so a commit that drops a file and reclaims it pays one, and a drain
+after the next commit pays none (macOS plain: a barrier; Linux: a directory fsync; full mode on
+macOS: `F_FULLFSYNC`). strata-flush-cost (D199) measures them with the flushes above.
+
+### Reclaim's ordering point (rows 16-19)
+
+An ordering point on the index's directory orders every head written before it. Reclaim needs, for
+each file it truncates or removes, one point after the head that dropped the file; the next edit's
+own leading point (`append_edit`'s, over its new files) or a rollover's (before its rename) is one.
+Two flags in `basic_index` track it: `head_ordered_`, a point since strata's head last changed, and
+`reclaim_ordered_`, every queued file's dropping head ordered. `head_ordered_` implies
+`reclaim_ordered_`.
+
+| Event | `head_ordered_` | `reclaim_ordered_` | Point it places |
+|---|---|---|---|
+| construction, open (the inherited head, owed) | false | true: the queue is empty | none |
+| an ordering point: `append_edit`'s leading point, `roll_over`'s before its rename, `order_reclaim`'s, retention's gate (`sync_inherited`) | true | true | itself |
+| the head changes: `append_edit`'s edit, `roll_over`'s rename | false | unchanged | none |
+| `retain` queues files the head dropped | unchanged | false unless `head_ordered_` | none |
+| `retain` queues a file the open's inherited head dropped, that head owed | as the gate | as the gate | the gate, unless `head_ordered_` |
+| a merge output queued (no head named it); a posted delete requeued (ordered before its post) | unchanged | unchanged | none |
+| a reclaim round (queue and bytes), `reclaim_ordered_` | unchanged | unchanged | none |
+| a reclaim round, not `reclaim_ordered_`, the inherited head owed | true | true | the gate |
+| a reclaim round, not `reclaim_ordered_` | true | true | `order_reclaim`'s; failed: both unchanged, the round stops |
+| `sync_dir` (a directory sync; plain mode orders nothing) | unchanged | unchanged | none |
 
 The cut tests, plain, one disk and two, at four ends (each drive losing its cache in turn, the coin,
 and the index's drive keeping its names and ordering points but none of its unflushed bytes):
