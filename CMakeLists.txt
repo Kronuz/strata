@@ -176,6 +176,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case})
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()
+  # The same cases on parallel ingest's path: small buffers whose builds the writer claims
+  # (STRATA_GROUP_BUILDS, test/group/group_catalog_borrow.hh; docs/design/parallel-ingest.md).
+  foreach(case rule-table held-cut checkpoint-cut close-cut running-cut release-cut)
+    add_test(NAME group_refound_builds_${case} COMMAND group_refound_test ${case})
+    set_tests_properties(group_refound_builds_${case} PROPERTIES TIMEOUT 1200 ENVIRONMENT STRATA_GROUP_BUILDS=1)
+  endforeach()
   # A learner installs a pinned pack and file set through the Driver's install surface (group-heal A1).
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
