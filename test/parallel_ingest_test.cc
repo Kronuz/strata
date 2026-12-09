@@ -338,6 +338,6 @@ int main() {
 	CHECK(froze_behind > 0);
 	memory_bound();
 	build_enospc();
-	if (failures) { std::fprintf(stderr, "parallel_ingest: %d checks failed\n", failures); }
+	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }
