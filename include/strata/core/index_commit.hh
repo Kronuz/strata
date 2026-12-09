@@ -271,11 +271,12 @@ bool basic_index<Layout>::roll_over(std::vector<kronuz::journal::File*> files, f
 	files.push_back(log.get());
 	durable([&] {
 		io_->order_files_and_directory(files);
+		reclaim_ordered_ = head_ordered_ = true;  // the heads so far, the queue's included
 		io_->replace(tmp, name);
 		ledger_.rename(tmp, name);
 		sync_dir();
 	});
-	reclaim_ordered_ = false;  // a new head: reclaim orders it ahead of its removals
+	head_ordered_ = false;  // a new head: no point yet orders it
 	// Durable: the new log is the head's.
 	appender_.reset();
 	log_ = std::move(log);
@@ -303,7 +304,10 @@ template <class Layout>
 void basic_index<Layout>::append_edit(std::vector<kronuz::journal::File*>& files, const files::log_edit& e, const std::string& record) {
 	// The inherited tail and names go ahead of the edit: one record in flight (D3).
 	if (inherited_owed_) { files.push_back(log_.get()); }
-	if (!files.empty()) { io_->order_files_and_directory(files); }
+	if (!files.empty()) {
+		io_->order_files_and_directory(files);
+		reclaim_ordered_ = head_ordered_ = true;  // the heads so far, the queue's included
+	}
 	try {
 		appender_->write(record);
 	} catch (const std::system_error& x) {
@@ -318,7 +322,7 @@ void basic_index<Layout>::append_edit(std::vector<kronuz::journal::File*>& files
 	}
 	durable([&] { appender_->sync(); });
 	inherited_owed_ = false;  // ordered ahead of the edit, durable with it
-	reclaim_ordered_ = false;  // a new head: reclaim orders it ahead of its removals
+	head_ordered_ = false;  // a new head: no point yet orders it
 	try {
 		log_end_ = appender_->end();
 		ledger_.track(index_detail::manifest_name(log_g_), log_end_);

@@ -502,7 +502,7 @@ void default_path_unchanged() {
 		h = fnv(h, fs.view(n));
 	}
 	CHECK(verdicts == "000000000000000000000000000000000000000000000000000000000000000000000000000000000000005555555555555541");
-	CHECK(fs.mutations() == 117);
+	CHECK(fs.mutations() == 117);  // group-close.md rows 16-18: the drain's removals ride the next edit's ordering point
 	// The lane's 1 KiB chunks past a 6000 B share flush at main's points: main's files and digest.
 	CHECK(h == 0x8fcbdf80c350de1aull);  // the logs carry files::version (0x8000'0009)
 	CHECK(ix.digest() == 0x3f5d4f60c257eac3ull);

@@ -2554,10 +2554,11 @@ private:
 
 	// reclaim()'s file half: the queue, about `bytes` of it, behind order_reclaim().
 	std::uint64_t reclaim_files(std::uint64_t bytes);
-	// The head that dropped the queue's files ordered ahead of their first truncation or removal,
-	// once per head (an edit, a rollover, the open's): in plain mode the edit's sync orders nothing,
-	// and a cut that kept a removal and lost the edit would reopen damaged (group-close.md, the
-	// removals' rows 16-19). The open's head goes through sync_inherited. False: the round waits.
+	// The heads that dropped the queue's files ordered ahead of their first truncation or removal,
+	// unless a point since (an edit's or rollover's leading one) did: in plain mode an edit's sync
+	// orders nothing, and a cut that kept a removal and lost the edit would reopen damaged
+	// (group-close.md, "Reclaim's ordering point"). The open's head goes through sync_inherited.
+	// False: the round waits.
 	bool order_reclaim();
 
 	// --- storage accounting (T5) -------------------------------------------------------------
@@ -2981,7 +2982,8 @@ private:
 	std::map<std::uint64_t, std::vector<std::string>> kept_files_;  // a kept generation's files, its log included
 	bool retain_owed_ = false;  // an open's: retention waits for the first commit, reclaim() or a drain (D6.6)
 	bool inherited_owed_ = false;  // the open's head awaits its sync (sync-at-first-commit D1)
-	bool reclaim_ordered_ = false;  // the head is ordered ahead of reclaim's removals (order_reclaim)
+	bool head_ordered_ = false;  // an ordering point since the head last changed (order_reclaim)
+	bool reclaim_ordered_ = true;  // every queued file's dropping head is ordered ahead of its removal
 	std::uint64_t inherited_below_ = 0;  // segments below this id were on disk at open
 	std::deque<std::string> reclaim_;  // obsolete data files, oldest first
 	std::set<std::string> queued_;

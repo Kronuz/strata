@@ -22,6 +22,7 @@ GROUP = "include/strata/group/group.hh"
 INSTALL = "include/strata/group/install.hh"
 REPAIR = "include/strata/group/repair.hh"
 STORAGE = "include/strata/core/index_storage.hh"
+CHECKPOINT = "include/strata/core/index_checkpoint.hh"
 TARGET = "group_refound_test"
 JOURNAL = "journal:"  # a file of the build's journal source (BUILD_DIR/_deps/journal-src)
 
@@ -84,6 +85,10 @@ MUTANTS = {
     # `release-cut 64` (the superseded release's reclaim, which the damage check sees: F5).
     "reclaim-unordered": ("mid-cut 4", [(STORAGE,
         "\tif (!reclaim_.empty() && bytes && !order_reclaim()) { return 0; }\n", "")]),
+    # Removals row 16 (F4): retain queues the files a new head dropped and keeps the queue ordered,
+    # so reclaim places no point after the edit: a cut keeps the removal and loses the edit.
+    "queue-unordered": ("mid-cut 4", [(CHECKPOINT,
+        "\tif (!out.empty() && !head_ordered_) { reclaim_ordered_ = false; }  // their removal waits for a point\n", "")]),
     # Removals row 19 (F4): retention's gate syncs the open's inherited head, not ordering it ahead
     # of the removals it allows (and reclaim takes it as ordered): a cut keeps a removal and loses
     # the head (damaged).

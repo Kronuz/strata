@@ -138,6 +138,7 @@ void basic_index<Layout>::retain(bool) {
 	for (const auto& [n, size] : ledger_.files()) {
 		if (!referenced.count(n) && !queued_.count(n)) { out.push_back(n); }
 	}
+	if (!out.empty() && !head_ordered_) { reclaim_ordered_ = false; }  // their removal waits for a point
 	// A file the open's head dropped leaves only once that head is durable (D4).
 	if (inherited_owed_ && std::any_of(out.begin(), out.end(), [&](const std::string& n) { return inherited(n); })) { sync_inherited(); }
 	for (auto& n : out) {

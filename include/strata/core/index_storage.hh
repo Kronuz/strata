@@ -139,7 +139,7 @@ bool basic_index<Layout>::order_reclaim() {
 	} catch (const std::system_error&) {
 		return false;  // the commits stand; the files stay queued for a later round
 	}
-	reclaim_ordered_ = true;
+	reclaim_ordered_ = head_ordered_ = true;
 	return true;
 }
 
@@ -209,7 +209,7 @@ void basic_index<Layout>::sync_dir() {
 
 template <class Layout>
 void basic_index<Layout>::sync_inherited(bool durably) {
-	if (!durably && reclaim_ordered_) { return; }
+	if (!durably && head_ordered_) { return; }
 	durable([&] {
 		std::unique_ptr<kronuz::journal::File> opened;  // a demotion closed the log
 		kronuz::journal::File* f = log_.get();
@@ -221,7 +221,7 @@ void basic_index<Layout>::sync_inherited(bool durably) {
 		}
 	});
 	if (!durably) {
-		reclaim_ordered_ = true;
+		reclaim_ordered_ = head_ordered_ = true;
 		return;
 	}
 	ledger_.synced();
