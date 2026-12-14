@@ -1572,7 +1572,23 @@ private:
 	enum class rotation : std::uint8_t { ready, wait, stall };
 	rotation rotate();
 	rotation drain_builds();
-	rotation settle_builds(bool all);
+	// Every frozen buffer installed (all), or those frozen at or before freeze number `through`.
+	rotation settle_builds(bool all, std::uint64_t through = 0);
+
+	// The sealed commit (parallel-ingest "The seal table", rules 5 to 7). seal() freezes the
+	// active buffer at the applied position P and takes the commit's inputs as of P; it returns
+	// the seal's freeze number e_P. settle_builds(false, e_P) installs its buffers; commit_sealed()
+	// then writes its edit (none when a later edit covers it, rule 5) and finishes: the cut at P
+	// published (rule 7), merges finished meanwhile published (rule 6), retain and reclaim.
+	struct seal_state;
+	std::uint64_t seal();
+	void commit_sealed(std::uint64_t e);
+	// After a durable edit: the cut published (a seal's, rule 7; else the live state as a bare
+	// commit's), merges finished meanwhile published, views freed, files retained and reclaimed.
+	void finish_commit(const seal_state* cut);
+	seal_state& sealed(std::uint64_t e);
+	// The view of a seal's cut at P: its segments with their sealed bits, the head's state (rule 7).
+	std::unique_ptr<const view> build_cut_view(const seal_state& s);
 	// Ends the build group: queued builds dropped, running ones awaited, built files removed.
 	void end_builds() noexcept;
 	void drop_builds() noexcept;
@@ -2748,7 +2764,7 @@ private:
 		std::string key;
 		std::uint64_t prev_value = 0;
 		std::optional<std::string> prev_meta;
-		bool prev_dirty = false;
+		std::optional<std::uint64_t> prev_tag;  // the key's change-list tag before it
 	};
 	struct buffer_mark {
 		std::size_t records = 0, docs = 0;
@@ -2891,7 +2907,11 @@ private:
 	// first map failed its checks (corrupt_segment, until heal()), leaves the index as refresh()
 	// leaves it: flushed segments and installed merges in segs_, nothing durable, nothing fenced.
 	// The facts and bodies installed so far are true and stay.
-	void prepare_commit();
+	void prepare_commit() { prepare_commit(snapshot(freezes_ + 1)); }
+	void prepare_commit(const seal_state& s);
+	// The commit's inputs as they are now, tagged at or below `e` (a seal's, or the next freeze's
+	// for a commit with nothing between its snapshot and its edit).
+	seal_state snapshot(std::uint64_t e) const;
 
 	// A segment's live figures at the commit's target, and the ordinals the change list newly
 	// deleted in it when the head holds it (D3).
@@ -2902,18 +2922,18 @@ private:
 	// The head's figures less the change list's ordinals for a segment the head holds (costing
 	// those ordinals), else the record's own for a segment born since the head, whose entry
 	// carries its whole deleted set.
-	std::vector<live_figures> figures_now();
+	std::vector<live_figures> figures_now(const seal_state& s);
 	// The scalars the commit makes durable.
-	files::log_detail::scalar_values target_scalars(const std::vector<live_figures>& fig) const;
-	std::vector<std::uint64_t> target_pins() const;
+	files::log_detail::scalar_values target_scalars(const seal_state& s, const std::vector<live_figures>& fig) const;
+	std::vector<std::uint64_t> target_pins(const seal_state& s) const;
 	// A segment's entry: its record's facts, the figures, and its deleted set from its bits (D42).
-	static files::log_segment entry_of(const open_segment& s, const live_figures& f);
+	static files::log_segment entry_of(const sealed_segment& s, const live_figures& f);
 	// The edit from the head to the current state (D3): scalars that differ, pins, segments removed
 	// and added, the change list's deletes in segments the head holds, the keys it touched whose
 	// value differs from the head's, and the declarations past the head's table.
-	files::log_edit edit_now(const files::log_detail::scalar_values& target, const std::vector<std::uint64_t>& pins, const std::vector<live_figures>& fig) const;
+	files::log_edit edit_now(const seal_state& s, const files::log_detail::scalar_values& target, const std::vector<std::uint64_t>& pins, const std::vector<live_figures>& fig) const;
 	// The current state whole, as a rollover's snapshot at generation `g`.
-	files::log_state state_now(std::uint64_t g, const files::log_detail::scalar_values& target, std::vector<std::uint64_t> pins, const std::vector<live_figures>& fig) const;
+	files::log_state state_now(const seal_state& s, std::uint64_t g, const files::log_detail::scalar_values& target, std::vector<std::uint64_t> pins, const std::vector<live_figures>& fig) const;
 
 	// Makes the current state durable as the next generation (manifest-log D4, D5, D7). The new
 	// segment files and the directory are ordered first, only when the commit wrote one; then the
@@ -2922,7 +2942,11 @@ private:
 	// state is written as a fresh log. An unforced rollover whose temporary meets ENOSPC appends
 	// instead and owes the rollover to the next commit (D8), and never past the reader's 2x bound.
 	// ENOSPC leaves the index as it was; any other failure fences.
-	void commit_files();
+	void commit_files() {
+		seal_state s = snapshot(freezes_ + 1);
+		commit_files(s);
+	}
+	void commit_files(seal_state& s);
 
 	// A step past which the log's durable state is unknown or ahead of memory: any exception fences,
 	// not only a system error (an allocation failing in a barrier, a rename or the head's replay).
@@ -2952,7 +2976,7 @@ private:
 
 	void write_new(const std::string& name, std::string_view bytes) { write_unsynced(name, bytes)->sync(); }
 
-	std::uint64_t live_length(const open_segment& s) const;
+	std::uint64_t live_length(const open_segment& s, const deleted_bits& bits) const;
 
 	// --- retention --------------------------------------------------------------------------
 
@@ -3054,6 +3078,25 @@ private:
 		files::position applied;
 		std::uint64_t applied_term = 0;  // the term of the entry at `applied`
 	} cur_;
+	struct sealed_segment {
+		std::shared_ptr<open_segment> seg;
+		deleted_bits bits;  // a share at the seal, or at its install after the deletes tagged <= e_P
+		std::uint64_t dead = 0;
+		bool deletes_dirty = false;
+	};
+	struct seal_state {
+		std::uint64_t freeze_number = 0;  // e_P: every change tagged at or below it is the seal's
+		std::uint64_t edits = 0;          // edits_ at the seal: a later edit makes it stale (rule 5)
+		std::uint64_t changes = 0;        // the publication's change count at the seal
+		live_scalars scalars;
+		std::uint64_t applied_since = 0;  // applied_since_commit_ at the seal
+		std::vector<sealed_segment> segs;  // installed at the seal, then its frozen buffers' at their installs
+		std::shared_ptr<const std::map<std::string, std::string>> meta;  // null: the head's
+		std::size_t fields = 0;            // the field table's length (its prefix never changes)
+		std::optional<std::vector<files::attribute>> attributes_owed;
+		std::optional<std::uint64_t> pending_pin, pending_unpin;
+		bool drop_pins = false;
+	};
 	// The current log (manifest-log D1, D4): its descriptor while hot, its appender, the generation
 	// of its snapshot (0: none yet), its end and the edits it holds; a rollover is owed by the first
 	// commit, a dirty tail, install and open(..., to).
@@ -3064,8 +3107,16 @@ private:
 	std::uint64_t next_generation_ = 1;
 	// The change list (D3): ordinals newly deleted in segments since the head, and the metadata keys
 	// transactions touched since it.
-	std::vector<std::pair<std::uint64_t, std::uint64_t>> deleted_since_;
-	std::set<std::string> meta_since_;
+	// Each entry carries its tag, the freeze number of the buffer whose freeze applied it: a seal
+	// takes the entries tagged at or below its own (parallel-ingest "The seal table").
+	struct deleted_entry {
+		std::uint64_t id, ord, tag;
+		bool operator<(const deleted_entry& o) const noexcept { return id != o.id ? id < o.id : ord < o.ord; }
+	};
+	std::vector<deleted_entry> deleted_since_;
+	std::map<std::string, std::uint64_t> meta_since_;  // key -> tag of its last change
+	std::vector<std::unique_ptr<seal_state>> seals_;  // pending, oldest first
+	std::uint64_t edits_ = 0;  // commit_files' durable edits
 	std::vector<std::shared_ptr<open_segment>> segs_;  // by id, as the manifest lists them; a background merge shares its sources
 	key_ranges ranges_;  // segs_' mapped key ranges, for lookups (D9)
 	std::vector<std::shared_ptr<merge_job>> pending_;  // handed to the executor, oldest first

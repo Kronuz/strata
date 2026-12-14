@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <map>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -160,6 +162,17 @@ struct side {
 		ex.run_all();
 		return files_hash(fs);
 	}
+	// Item 2 of a group's checkpoint: the seal's builds, then its commit.
+	void complete(std::uint64_t e) {
+		for (int n = 0; n < 1000; ++n) {
+			const rotation r = gaccess::settle_seal(ix, e);
+			if (r == rotation::ready) { break; }
+			CHECK(r == rotation::wait);
+			on_wait();
+		}
+		gaccess::commit_sealed(ix, e);
+		ex.run_all();
+	}
 	// Between entries: a worker takes or finishes a build, or a queued one runs on the executor.
 	void chaos(std::mt19937_64& r) {
 		if (!parallel) { return; }
@@ -205,7 +218,11 @@ static transaction random_entry(std::mt19937_64& r, bool keyed) {
 			}
 			break;
 		case 4: op.type = operation::delete_docid; op.docid = 1 + r() % 50; break;
-		case 5: op.type = operation::set_meta; op.meta_key = "m" + std::to_string(r() % 4); op.meta_value = std::to_string(r() % 100); break;
+		case 5:
+			op.type = r() % 3 ? operation::set_meta : operation::delete_meta;
+			op.meta_key = "m" + std::to_string(r() % 4);
+			op.meta_value = std::to_string(r() % 100);
+			break;
 		default: op.type = operation::add; op.doc.stored = body(); break;
 		}
 		t.ops.push_back(std::move(op));
@@ -213,9 +230,35 @@ static transaction random_entry(std::mt19937_64& r, bool keyed) {
 	return t;
 }
 
+// The files a commit wrote, by name.
+static std::map<std::string, std::string> files_of(const fl::filesystem& fs) {
+	std::map<std::string, std::string> out;
+	for (const std::string& name : fs.list()) {
+		try {
+			out.emplace(name, std::string(fs.view(name)));
+		} catch (const std::exception&) {}
+	}
+	return out;
+}
+// A sealed commit's directory against the serial commit's at the seal: every file of the serial
+// one, byte for byte, and no other manifest (the builds after the seal leave segment files only).
+static bool same_at_seal(const std::map<std::string, std::string>& serial, const fl::filesystem& fs) {
+	for (const auto& [name, bytes] : serial) {
+		try {
+			if (fs.view(name) != bytes) { return false; }
+		} catch (const std::exception&) {
+			return false;
+		}
+	}
+	for (const std::string& name : fs.list()) {
+		if (!serial.count(name) && name.starts_with("manifest")) { return false; }
+	}
+	return true;
+}
+
 // A2 with builds off the writer, rule 1 (deletes naming frozen buffers), rule 2 (freeze points),
 // rule 3 (installs in freeze order): verdicts, reads and every commit's bytes equal the serial run's.
-static std::size_t froze_behind = 0;
+static std::size_t froze_behind = 0, sealed_commits = 0, covered_seals = 0;
 
 static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	std::mt19937_64 r(seed * 31 + runs + (keyed ? 7 : 0));
@@ -230,6 +273,19 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	CHECK(par.ex.flush_groups == 1);
 	std::mt19937_64 rs(seed), rp(seed);  // the same entries on both sides
 	std::mt19937_64 chaos(seed ^ 0x5eed);
+	// A group's checkpoint: sealed at one entry, completed a few entries later (the seal table, rules
+	// 5 to 7); the serial run commits at the seal's entry.
+	std::optional<std::uint64_t> seal;
+	std::map<std::string, std::string> at_seal;
+	int left = 0;
+	bool covered = false;  // a bare commit covers it, and the serial run commits only there
+	const auto complete = [&](int i) {
+		par.complete(*seal);
+		const bool same = same_at_seal(at_seal, par.fs);
+		if (!same) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the sealed commit completed at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+		CHECK(same);
+		seal.reset();
+	};
 	for (int i = 0; i < 300; ++i) {
 		const transaction t = random_entry(rs, keyed);
 		(void)random_entry(rp, keyed);
@@ -243,12 +299,41 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 			const std::string k = "Q" + std::to_string(chaos() % 20);
 			CHECK(serial.ix.get(k) == par.ix.get(k));
 		}
-		if (chaos() % 25 == 0) {
+		if (seal && left-- == 0 && !covered) {
+			complete(i);
+		} else if (seal && left < 0) {
+			// A catalog-style bare commit between the seal and its complete covers it (rule 5).
 			const std::uint64_t ha = serial.commit(), hb = par.commit();
-			if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: commit at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+			if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: a bare commit over a seal at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
 			CHECK(ha == hb);
+			par.complete(*seal);
+			CHECK(files_hash(par.fs) == hb);  // the stale seal writes nothing
+			seal.reset();
+			++covered_seals;
+		} else if (!seal && chaos() % 25 == 0) {
+			if (chaos() % 3) {
+				covered = chaos() % 4 == 0;
+				if (!covered) {
+					(void)serial.commit();
+					at_seal = files_of(serial.fs);
+				}
+				seal = gaccess::seal(par.ix);
+				left = int(chaos() % 6);
+				++sealed_commits;
+			} else {
+				const std::uint64_t ha = serial.commit(), hb = par.commit();
+				if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: commit at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+				CHECK(ha == hb);
+			}
 		}
 	}
+	if (seal && covered) {
+		const std::uint64_t ha = serial.commit(), hb = par.commit();
+		CHECK(ha == hb);
+		par.complete(*seal);
+		seal.reset();
+	}
+	if (seal) { complete(300); }
 	const std::uint64_t ha = serial.commit(), hb = par.commit();
 	if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the last commit differs\n", (unsigned long long)seed, int(keyed), runs); }
 	CHECK(ha == hb);
@@ -492,6 +577,8 @@ int main() {
 	}
 	if (froze_behind == 0) { std::fprintf(stderr, "FAIL: identity: no buffer froze behind an uninstalled one\n"); }
 	CHECK(froze_behind > 0);
+	if (sealed_commits == 0 || covered_seals == 0) { std::fprintf(stderr, "FAIL: identity: sealed %zu, covered %zu\n", sealed_commits, covered_seals); }
+	CHECK(sealed_commits > 0 && covered_seals > 0);
 	memory_bound();
 	build_enospc();
 	storage_reservation();

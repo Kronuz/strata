@@ -240,7 +240,7 @@ std::uint64_t basic_index<Layout>::commit_allowance() const {
 	for (const auto& s : segs_) {
 		if (!m_.segments.count(s->ref.id)) { n += 96 + (s->ref.doc_count + 7) / 8; }
 	}
-	for (const auto& k : meta_since_) {
+	for (const auto& [k, tag] : meta_since_) {
 		const auto it = meta_.find(k);
 		n += 20 + k.size() + (it != meta_.end() ? it->second.size() : 0);
 	}

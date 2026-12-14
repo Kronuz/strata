@@ -1210,30 +1210,45 @@ private:
 			return step::done;
 		};
 	}
-	// The checkpoint's chore item (D5): the capture at P_b, the named files synced, strata
-	// committed there and, while a peer awaits an install, pinned there, with no apply between.
+	// The checkpoint's chore items (D5; parallel-ingest "The group's driver"). Item 1 captures
+	// P_b and seals strata there; item 2 waits for the seal's builds, syncs the named files and
+	// writes the sealed commit, with entries above P_b applied between the two. While a peer
+	// awaits an install, or a release waits for a commit, item 1 does it all, as one item: the
+	// commit and the pin or the releases with no apply between (D199).
 	struct made_checkpoint {
-		bool fresh = false, fits = true;
+		bool fresh = false, fits = true, captured = false;
+		std::uint64_t sealed = 0;  // the seal's freeze number, for item 2; 0 in the one-item form
 		std::string bytes;
 		std::exception_ptr failed;
 	};
 	std::function<step()> checkpoint_work(bundle& b, made_checkpoint& out) {
 		return [this, &b, &out, capture = capture_work(b)] {
-			// The builds of everything frozen, before the capture: the commit then builds the rest here.
+			if (!out.captured) {
+				if (const auto r = capture(); r != step::done) { return r; }
+				// Nothing applied past the last bundle: it is this checkpoint (consensus refuses a
+				// capture at or below its base).
+				if (b.position <= published_.load()) { return step::done; }
+				out.fresh = true;
+				out.bytes = encode(b);
+				// The admission reserves at least the bundle and the log's bound from its replacement
+				// pool: one that cannot hold them would wait forever, so it fails here, before any sync.
+				if (log_bound_ + out.bytes.size() > replacement_pool_) {
+					out.fits = false;
+					return step::done;
+				}
+				out.captured = true;
+				if (!pin_wanted(b) && !release_owed()) {
+					try {
+						out.sealed = group_access<layout>::seal(*ix_);
+					} catch (...) {
+						out.failed = std::current_exception();
+					}
+					return step::done;
+				}
+			}
+			// The one-item form: every build in place (claim, then wait), then the commit.
 			note_builds();
 			if (const auto r = rotation_step(group_access<layout>::drain_builds(*ix_)); r != step::more) { return r; }
-			if (const auto r = capture(); r != step::done) { return r; }
-			// Nothing applied past the last bundle: it is this checkpoint (consensus refuses a
-			// capture at or below its base).
-			if (b.position <= published_.load()) { return step::done; }
-			out.fresh = true;
-			out.bytes = encode(b);
-			// The admission reserves at least the bundle and the log's bound from its replacement
-			// pool: one that cannot hold them would wait forever, so it fails here, before any sync.
-			if (log_bound_ + out.bytes.size() > replacement_pool_) {
-				out.fits = false;
-				return step::done;
-			}
 			try {
 				sync_and_commit(b);
 				// The releases that waited for a head move run at this commit's head (D199).
@@ -1243,6 +1258,31 @@ private:
 			}
 			return step::done;
 		};
+	}
+	// Item 2: the seal's builds settled, the named files synced, the sealed commit at P_b (P_H >=
+	// P_b) and its finish, then the index's device settled, as sync_and_commit does. It never
+	// pins or releases: a flight or a release that starts meanwhile waits for the one-item form.
+	std::function<step()> complete_work(bundle& b, made_checkpoint& out) {
+		return [this, &b, &out] {
+			note_builds();
+			if (const auto r = rotation_step(group_access<layout>::settle_seal(*ix_, out.sealed)); r != step::more) { return r; }
+			try {
+				sync_and_commit(b, out.sealed);
+			} catch (...) {
+				out.failed = std::current_exception();
+			}
+			return step::done;
+		};
+	}
+	// Whether a release waits for a commit that keeps the head (release_pins' work, D199).
+	bool release_owed() const {
+		std::lock_guard lock(mu_);
+		if (!sources_) { return false; }
+		if (!sources_->stale.empty()) { return true; }
+		for (const auto& [at, p] : sources_->pins) {
+			if (at != recovered_.position && p->flights.empty()) { return true; }
+		}
+		return false;
 	}
 	// A bundle's bytes as consensus's capture: a checkpoint's, or the re-found's base.
 	struct source {
@@ -1266,6 +1306,7 @@ private:
 		bundle b;
 		made_checkpoint made;
 		co_await on_chore_step(checkpoint_work(b, made));
+		if (made.sealed && !made.failed) { co_await on_chore_step(complete_work(b, made)); }
 		if (!made.fresh) { co_return cs::CheckpointPublished{0, published_.load()}; }
 		if (!made.fits) { throw std::length_error("strata::group: a checkpoint cannot fit the admission's replacement pool (size it to the group's limits)"); }
 		if (made.failed) {
@@ -1312,10 +1353,15 @@ private:
 	// of the bundle (make_pin's checkpoint commits and pins it). The index's device is settled
 	// after the commit, so the checkpoint's and the close's records never forget a log the index
 	// lacks (group-close.md); commit_at settled the journal's before it.
-	void sync_and_commit(const bundle& b) {
+	// With `sealed`, item 2's: that seal's commit, which never pins.
+	void sync_and_commit(const bundle& b, std::uint64_t sealed = 0) {
 		files_.sync(b.files);
 		std::shared_ptr<pinned> p;
 		commit_at(b.position, [&] {
+			if (sealed) {
+				group_access<layout>::commit_sealed(*ix_, sealed);
+				return;
+			}
 			if (!pin_wanted(b)) {
 				ix_->commit();
 				return;

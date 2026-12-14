@@ -252,6 +252,7 @@ void basic_index<Layout>::run_merge(merge_job& job, const merge_env& ctx, const 
 template <class Layout>
 void basic_index<Layout>::publish_merges(bool wait, bool space_throws) {
 	if (!group_ || pending_.empty()) { return; }
+	if (!wait && !seals_.empty()) { return; }  // rule 6: the seal's finish publishes them
 	if (wait) { group_->wait(); }
 	obsoleted_ = 0;
 	std::optional<std::string> space;  // the first refusal's own message: admission's or the disk's

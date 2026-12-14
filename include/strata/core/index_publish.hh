@@ -107,6 +107,36 @@ auto basic_index<Layout>::build_view() -> std::unique_ptr<const view> {
 }
 
 template <class Layout>
+auto basic_index<Layout>::build_cut_view(const seal_state& s) -> std::unique_ptr<const view> {
+	// After its edit the head is the seal's state: segments and bits from the seal, the rest from m_.
+	auto v = std::make_unique<view>();
+	v->keep_.reserve(s.segs.size());
+	v->bits_.reserve(s.segs.size());  // segment_views point into it
+	v->views_.reserve(s.segs.size());
+	for (const auto& x : s.segs) {
+		v->keep_.push_back(x.seg);
+		v->bits_.push_back(x.dead ? x.bits.share() : deleted_bits{});
+		v->views_.push_back({x.seg->ref.id, x.seg.get(), x.dead ? &v->bits_.back() : nullptr, x.dead});
+	}
+	const view* last = pub_->current.get();
+	v->visible_ = logged_visible();
+	v->generation_ = pub_->generation + 1;
+	v->meta_ = last && *last->meta_ == m_.metadata ? last->meta_ : std::make_shared<const std::map<std::string, std::string>>(m_.metadata);
+	if (last && last->fields_->size() == s.fields) {
+		v->fields_ = last->fields_;  // the prefix never changes: the same table
+		v->fields_epoch_ = last->fields_epoch_;
+	} else {
+		v->fields_ = std::make_shared<const field_table>(m_.fields);
+		v->fields_epoch_ = s.fields == fields_.size() ? fields_epoch_ : ~std::uint64_t(0);  // a shorter table is never reused
+	}
+	v->last_docid_ = s.scalars.last_docid;
+	v->schema_version_ = s.scalars.schema_version;
+	v->configured_ = s.scalars.configured;
+	v->position_ = s.scalars.applied;
+	return v;
+}
+
+template <class Layout>
 void basic_index<Layout>::publish_cover() {
 	maintain_runs();
 	const bool stamped = retire_tables();

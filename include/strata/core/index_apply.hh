@@ -224,7 +224,11 @@ void basic_index<Layout>::rollback() {
 			} else {
 				meta_.erase(it->key);
 			}
-			if (!it->prev_dirty) { meta_since_.erase(it->key); }
+			if (it->prev_tag) {
+				meta_since_[it->key] = *it->prev_tag;
+			} else {
+				meta_since_.erase(it->key);
+			}
 			break;
 		}
 	}
@@ -433,7 +437,7 @@ verdict basic_index<Layout>::evaluate(const transaction& t) {
 			if (o.meta_key.starts_with(files::reserved_meta_prefix)) { return reject(verdict::invalid); }  // the engine's (F20)
 			undo_step u{undo_step::meta};
 			u.key = o.meta_key;
-			u.prev_dirty = meta_since_.count(o.meta_key) != 0;
+			if (const auto d = meta_since_.find(o.meta_key); d != meta_since_.end()) { u.prev_tag = d->second; }
 			if (auto it = meta_.find(o.meta_key); it != meta_.end()) { u.prev_meta = it->second; }
 			undo_.push_back(std::move(u));
 			if (o.type == operation::set_meta) {
@@ -441,7 +445,7 @@ verdict basic_index<Layout>::evaluate(const transaction& t) {
 			} else {
 				meta_.erase(o.meta_key);
 			}
-			meta_since_.insert(o.meta_key);  // the change list's key (D3)
+			meta_since_[o.meta_key] = freezes_ + 1;  // the change list's key (D3), tagged with the active buffer's freeze to come
 			continue;
 		}
 		default:
