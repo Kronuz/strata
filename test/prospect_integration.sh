@@ -8,9 +8,21 @@ P=$1 M=$2 OUT=${3:-${JOB_OUT:-.scratch}/prospect}
 S=$PWD
 mkdir -p "$OUT"
 fail=0
-cfg() { cmake -S "$P" -B "$OUT/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_STRATA="$2" > "$OUT/$1-config.log" 2>&1; }
-cfg branch "$S" && ninja -C "$OUT/branch" -j4 > "$OUT/branch-build.log" 2>&1 || { echo "prospect build against $S failed"; exit 1; }
-cfg main "$M" && ninja -C "$OUT/main" -j4 prospect_engine > "$OUT/main-build.log" 2>&1 || { echo "prospect build against $M failed"; exit 1; }
+# prospect's shared dependencies at strata's own pins, as a host that pins both does (Xapiand):
+# strata's configure fetches them, and each becomes prospect's FETCHCONTENT_SOURCE_DIR_<NAME>.
+cfg() {
+	cmake -S "$2" -B "$OUT/$1-deps" -G Ninja -DCMAKE_BUILD_TYPE=Release > "$OUT/$1-deps-config.log" 2>&1 || return 1
+	local pins=() d n
+	for d in "$OUT/$1-deps"/_deps/*-src; do
+		n=$(basename "$d"); n=${n%-src}
+		pins+=("-DFETCHCONTENT_SOURCE_DIR_$(printf '%s' "$n" | tr 'a-z-' 'A-Z_')=$d")
+	done
+	cmake -S "$P" -B "$OUT/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_STRATA="$2" ${pins[@]+"${pins[@]}"} > "$OUT/$1-config.log" 2>&1
+}
+# A failed build prints its first errors: the logs stay under OUT.
+failed() { echo "prospect build against $2 failed"; grep -h -m 20 -E "error:|Error" "$OUT/$1"-*.log | head -20; exit 1; }
+cfg branch "$S" && ninja -C "$OUT/branch" -j4 > "$OUT/branch-build.log" 2>&1 || failed branch "$S"
+cfg main "$M" && ninja -C "$OUT/main" -j4 prospect_engine > "$OUT/main-build.log" 2>&1 || failed main "$M"
 if ctest --test-dir "$OUT/branch" --output-on-failure -j4 --timeout 1800 > "$OUT/ctest.log" 2>&1; then echo "ctest: $(grep 'tests passed' "$OUT/ctest.log")"; else echo "ctest FAILED: $(grep 'tests passed\|tests failed' "$OUT/ctest.log")"; fail=1; fi
 
 python3 "$S/test/prospect_churn_gen.py" plain > "$OUT/churn-plain.ops"
@@ -33,6 +45,6 @@ for th in 1 2; do
 		done
 	done
 done
-rm -rf "$OUT/branch" "$OUT/main"
+rm -rf "$OUT/branch" "$OUT/main" "$OUT/branch-deps" "$OUT/main-deps"
 [ $fail -eq 0 ] && echo "prospect integration: ok" || echo "prospect integration: FAILED"
 exit $fail
