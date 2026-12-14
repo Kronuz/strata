@@ -4,8 +4,9 @@ The writer (a group's journal-commit chore, or a bare host's thread) applies ent
 active write buffer. At a freeze the buffer becomes a frozen buffer with a **build job**; the job
 writes the buffer's segments on any thread; the writer **installs** them in freeze order. The
 design and its rules are in [../design/parallel-ingest.md](../design/parallel-ingest.md); the code
-is `include/strata/core/index_flush.hh` (freeze, build, install, `rotate`, `drain_builds`) and
-the group's chore in `include/strata/group/group.hh`.
+is `include/strata/core/index_flush.hh` (freeze, build, install, `rotate`, `drain_builds`),
+`include/strata/core/index_commit.hh` (the seal, the sealed edit and the finish) and the group's
+chore in `include/strata/group/group.hh`.
 
 ## The three steps
 
@@ -41,12 +42,42 @@ the group).
   was the one due (rule 2), posts its build, and under the memory bound (frozen plus active at 2L,
   L under the budget's pressure) claims queued builds until under it. Answers `ready`, `wait` (a
   worker runs the oldest: park until the finished count moves) or `stall` (a failed build).
-- `drain_builds()`, before a checkpoint's capture: every frozen buffer built and installed, with
+- `drain_builds()`, in a checkpoint's one-item form: every frozen buffer built and installed, with
   the same answers. Without an executor both run the serial flush (`refresh()`).
 
 Neither publishes a view or schedules a merge, as the group's `refresh()` at `flush_owed` did:
 views change at the checkpoint's finish (rule 7), merges are scheduled at its `commit()` and
 publish there or at the chores (design, "The group's driver").
+
+## The sealed commit
+
+A group's checkpoint is two chore items. Item 1 captures P_b and calls `seal()`: a freeze with a
+freeze number of its own (e_P, bumped even when the active buffer is empty) and a `seal_state`
+taken from the live state (`snapshot()`): the scalars, `applied_since_commit_`, each installed
+segment with a share of its deleted bits, its dead count and `deletes_dirty`, the metadata map
+when a key changed, the field table's length (its prefix never changes), attributes and pins.
+Entries apply above P_b. Item 2 settles the seal's builds (`settle_builds(false, e_P)`, claim
+then wait) and calls `commit_sealed(e_P)` through `sync_and_commit`, which writes the edit from
+the seal and finishes: the cut at P_b published (`build_cut_view`), merges finished meanwhile
+published, views freed, files retained and reclaimed. A pin or a release waiting for a commit
+keeps the one-item form: builds drained, `commit()`, the pin or releases, no apply between.
+
+The change lists carry tags. A delete carries the freeze number of the buffer whose freeze
+applied it (a deferred one, of the buffer that deferred it); a metadata key, the freeze to come
+when it changed (`freezes_ + 1`). An edit takes the entries tagged at or below its seal's number
+and its durable step drops only those; `applied_since_commit_` loses the seal's count; pins and
+attributes reset only when unchanged since the seal. A frozen buffer's install hands its segments
+to every pending seal at or after its freeze, with the bits as they stand after the deferred
+deletes tagged at or below that seal's number.
+
+A bare `commit()` flushes, takes `snapshot(freezes_ + 1)` and writes its edit at once: the same
+code, nothing between. Its edit covers every pending seal (rule 5): each seal records `edits_`,
+the count of durable edits, and `commit_sealed()` of a seal with an older count writes nothing.
+
+| Seal \ event | install of a buffer frozen at or before it | apply above P | bare commit's edit | `commit_sealed` | throw before the edit is durable | fence or close |
+|---|---|---|---|---|---|---|
+| pending | its segments join with their bits at the seal's tag | changes tag above e_P; no merge publishes (rule 6) | the seal goes stale | its edit, then the finish; the seal ends | the seal stays pending, first in line | stays with the index, which is gone |
+| stale | as pending | as pending | - | nothing written; merges may publish; the seal ends | - | as pending |
 
 ## Calls from inside a build
 
