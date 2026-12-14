@@ -245,8 +245,9 @@ files::log_edit basic_index<Layout>::edit_now(const seal_state& s, const files::
 		}
 	}
 	const std::map<std::string, std::string>& meta = s.meta ? *s.meta : m_.metadata;
+	// Every key changed since the head, its sealed value against the head's: a key changed only
+	// after the seal holds the head's value in the seal, and one changed before and after the seal's.
 	for (const auto& [k, tag] : meta_since_) {
-		if (tag > s.freeze_number) { continue; }  // after the seal: the next edit's
 		const auto c = meta.find(k);
 		const auto d = m_.metadata.find(k);
 		if (c != meta.end()) {

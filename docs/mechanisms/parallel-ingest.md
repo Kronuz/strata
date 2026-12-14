@@ -64,8 +64,10 @@ keeps the one-item form: builds drained, `commit()`, the pin or releases, no app
 
 The change lists carry tags. A delete carries the freeze number of the buffer whose freeze
 applied it (a deferred one, of the buffer that deferred it); a metadata key, the freeze to come
-when it changed (`freezes_ + 1`). An edit takes the entries tagged at or below its seal's number
-and its durable step drops only those; `applied_since_commit_` loses the seal's count; pins and
+when it last changed (`freezes_ + 1`). An edit takes the deletes tagged at or below its seal's
+number and every changed key, its sealed value against the head's (a key changed only after the
+seal holds the head's value there); its durable step drops the deletes and the keys tagged at or
+below the seal's number; `applied_since_commit_` loses the seal's count; pins and
 attributes reset only when unchanged since the seal. A frozen buffer's install hands its segments
 to every pending seal at or after its freeze, with the bits as they stand after the deferred
 deletes tagged at or below that seal's number.

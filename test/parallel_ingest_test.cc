@@ -227,6 +227,7 @@ static transaction random_entry(std::mt19937_64& r, bool keyed) {
 		}
 		t.ops.push_back(std::move(op));
 	}
+	if (r() % 12 == 0) { t.fields.push_back({"f" + std::to_string(r() % 6)}); }  // a declaration the seal must not see
 	return t;
 }
 
