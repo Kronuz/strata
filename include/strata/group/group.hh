@@ -799,6 +799,9 @@ private:
 		fail_waiters(std::make_exception_ptr(cs::closed{}));
 		wake_publication();
 		co_await chore_idle();
+		// No build's end reaches a closed group: the notifier goes with the index it belongs to.
+		group_access<layout>::clear(built_);
+		built_.reset();
 		for (auto n = serving_.load(); n; n = serving_.load()) { serving_.wait(n); }
 		files_.close();
 	}
