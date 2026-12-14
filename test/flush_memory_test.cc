@@ -505,7 +505,7 @@ static void close_awaits_a_worker_build() {
 	fl::io inner(fs);
 	kv_index* target = nullptr;
 	std::atomic<int> entered{0}, refused{0};
-	std::atomic<bool> release{false};
+	std::atomic<bool> release{false}, probed{false};
 	const auto writer = std::this_thread::get_id();
 	hook_io io(inner, [&] {
 		if (std::this_thread::get_id() == writer || entered.fetch_add(1) != 0) { return; }
@@ -514,6 +514,7 @@ static void close_awaits_a_worker_build() {
 		} catch (const std::logic_error&) {
 			++refused;
 		}
+		probed = true;  // the probe's outcome is counted
 		while (!release.load()) { std::this_thread::yield(); }
 	});
 	auto o = options(1);
@@ -532,7 +533,7 @@ static void close_awaits_a_worker_build() {
 	}
 	CHECK(rotated);
 	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-	while (entered.load() == 0 && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+	while (!probed.load() && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
 	CHECK(entered.load() == 1 && refused.load() == 1);
 	std::atomic<int> closed{0}, threw{0};
 	std::thread t([&] {

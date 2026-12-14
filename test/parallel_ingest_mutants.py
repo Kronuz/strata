@@ -50,6 +50,12 @@ MUTANTS = {
     "build-self-wait": [(BUFFER, "\trequire_outside_builds();  // else it would wait for the build it runs in\n", "")],
     # close() refuses a worker's running build (its pinned buffer) instead of waiting for it.
     "close-refuses-workers": [(OPEN, "\trequire_outside_builds();\n\tif (scanning_)", "\trequire_buffers_unpinned();\n\tif (scanning_)")],
+    # D4: a checkpoint waits for the builds through the executor's group (WorkGroup::wait).
+    "jc-waits-group": [(FLUSH, "\tif (install_ready()) { return failed(); }\n\tif (!all && (freeze_owed_",
+                        "\tif (all) { build_group_->wait(); }\n\tif (install_ready()) { return failed(); }\n\tif (!all && (freeze_owed_")],
+    # Rule 3 off: a finished build installs before the builds frozen ahead of it (completion order).
+    "install-on-completion": [(FLUSH, "\t\tif (s != build_job::built) { return false; }\n",
+                               "\t\tif (s != build_job::built) {\n\t\t\tconst auto it = std::find_if(frozen_.begin(), frozen_.end(), [](const auto& f) { return f->job->state.load() == build_job::built; });\n\t\t\tif (it == frozen_.end()) { return false; }\n\t\t\tstd::rotate(frozen_.begin(), it, it + 1);\n\t\t}\n")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test"}
