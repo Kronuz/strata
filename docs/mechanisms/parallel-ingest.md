@@ -15,8 +15,8 @@ chore in `include/strata/group/group.hh`.
   freeze order, as the serial flush took them), its bytes (`frozen_bytes_`, rule 4) and its
   storage reservation (`frozen_reserved_`). The buffer stays in `frozen_` and lookups read it.
 - **Build** (`run_build()`, static, any thread once claimed): a function of the frozen buffer and
-  its job. It writes the segment files unsynced and leaves the job `built`, or removes the partial
-  files and leaves it `failed` with the error.
+  its job. It writes the segment files unsynced and leaves the job `built`, or removes every name
+  of its ids, best effort, and leaves it `failed` with the error.
 - **Install** (`install_built()`, on the writer, oldest first): the segments join `segs_` in id
   order, the ledger takes their files and the reservation ends, the deletes deferred to the buffer
   apply, and the active buffer's pending deletes naming it are renamed to its segments. An install
@@ -27,14 +27,19 @@ chore in `include/strata/group/group.hh`.
 | State \ event | claim (a worker or a waiter) | build ends | build throws | install | `resume()` / retry | close |
 |---|---|---|---|---|---|---|
 | queued | running, on the claimer's thread | - | - | - | - | claimed by `drop_builds()`, never run |
-| running | refused | built, `notify_all`, the finished count bumps | failed, files removed | - | - | awaited on the word |
+| running | refused | built, `notify_all`, the finished count bumps | failed, its names removed (best effort) | - | - | awaited on the word |
 | built | refused | - | - | the job leaves with its buffer | - | its files removed |
-| failed | refused | - | - | stalls (`rotation::stall`); ENOSPC only, else fence | the writer runs it again with the same ids | as built, no files |
+| failed | refused | - | - | stalls (`rotation::stall`); ENOSPC only, else fence | the writer removes its names, syncs the directory, runs it again with the same ids | as built, no files |
 
 Whoever wins the compare-and-swap from queued to running runs the build. A waiter never waits
 through the executor: it claims queued builds itself and waits only for a build a worker runs, on
 the job's word (`await_build`, a synchronous caller) or by parking the chore (`step::build_wait`,
 the group).
+
+A rerun reuses the freeze's ids, which no other job holds, so any file under those names is the
+failed attempt's: a create that failed may leave its name, and a failure after the writes leaves
+the files. The rerun removes them all (`clear_attempt()`; a missing name is a success) and makes
+the removal durable before the build's exclusive creates.
 
 ## The writer's two calls
 
@@ -95,5 +100,6 @@ wait for the build it runs in. From the writer, `close()` waits for a worker's r
 The chore item that got `wait` returns `step::build_wait` after reading the finished count
 (`note_builds()`); `drain()` parks the chore only if the count has not moved since. A build's
 posted work bumps the count, then calls the notifier under its mutex; the notifier clears the
-park and kicks the chore. The notifier's handle outlives the index, and the group clears it in its
-destructor, so no notify reaches a destroyed group.
+park and kicks the chore. The notifier's handle outlives the index; the group clears it and drops
+the handle at its tear-down, once its chore is idle (and again in its destructor, for a group never
+opened), so no notify reaches a closed group and a closed group holds no build state.
