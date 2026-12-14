@@ -244,6 +244,66 @@ static std::map<std::string, std::string> files_of(const fl::filesystem& fs) {
 	}
 	return out;
 }
+// Where two directories part: each differing file, its first differing byte and, for a manifest
+// log, the first generation whose state differs and the parts that do. `sealed`: the parallel
+// side may hold segment files the builds after a seal wrote.
+static void explain(const std::map<std::string, std::string>& serial, const std::map<std::string, std::string>& par, bool sealed) {
+	namespace sc = files::log_scalar;
+	static const char* const scalar_names[sc::count] = {"revision", "last_docid", "next_segment", "applied_index", "applied_count", "applied_term", "schema_version",
+		"configured", "mask", "min_version", "max_version", "doc_count", "total_length", "live_count", "live_length"};
+	for (const auto& [name, bytes] : serial) {
+		if (!par.count(name)) { std::fprintf(stderr, "  only serial: %s (%zu bytes)\n", name.c_str(), bytes.size()); }
+	}
+	for (const auto& [name, bytes] : par) {
+		const auto it = serial.find(name);
+		if (it == serial.end()) {
+			if (!sealed || name.starts_with("manifest")) { std::fprintf(stderr, "  only parallel: %s (%zu bytes)\n", name.c_str(), bytes.size()); }
+			continue;
+		}
+		const std::string& a = it->second;
+		if (a == bytes) { continue; }
+		std::size_t at = 0;
+		while (at < a.size() && at < bytes.size() && a[at] == bytes[at]) { ++at; }
+		std::fprintf(stderr, "  %s differs at byte %zu (serial %zu bytes, parallel %zu)\n", name.c_str(), at, a.size(), bytes.size());
+		const auto p = index_detail::parse_name(name);
+		if (!p || p->type != index_detail::parsed_name::manifest) { continue; }
+		try {
+			const std::uint64_t head = std::max(files::read_log(a, p->a).state.generation, files::read_log(bytes, p->a).state.generation);
+			for (std::uint64_t g = p->a; g <= head; ++g) {
+				const files::log_state x = files::read_log(a, p->a, {}, g).state, y = files::read_log(bytes, p->a, {}, g).state;
+				if (x == y) { continue; }
+				std::fprintf(stderr, "    generation %llu:", (unsigned long long)g);
+				for (unsigned i = 0; i < sc::count; ++i) {
+					const std::uint64_t u = x.*files::log_scalars[i], v = y.*files::log_scalars[i];
+					if (u != v) { std::fprintf(stderr, " %s %llu/%llu", scalar_names[i], (unsigned long long)u, (unsigned long long)v); }
+				}
+				for (const auto& [id, s] : x.segments) {
+					const auto o = y.segments.find(id);
+					if (o == y.segments.end()) {
+						std::fprintf(stderr, " seg %llu only serial;", (unsigned long long)id);
+					} else if (!(o->second == s)) {
+						const files::log_segment& t = o->second;
+						std::fprintf(stderr, " seg %llu (docs %llu/%llu, live %llu/%llu, length %llu/%llu, deleted %llu/%llu, size %llu/%llu);", (unsigned long long)id,
+							(unsigned long long)s.doc_count, (unsigned long long)t.doc_count, (unsigned long long)s.live_count, (unsigned long long)t.live_count,
+							(unsigned long long)s.live_length, (unsigned long long)t.live_length, (unsigned long long)s.deleted.size(), (unsigned long long)t.deleted.size(),
+							(unsigned long long)s.size, (unsigned long long)t.size);
+					}
+				}
+				for (const auto& [id, s] : y.segments) {
+					if (!x.segments.count(id)) { std::fprintf(stderr, " seg %llu only parallel;", (unsigned long long)id); }
+				}
+				if (x.metadata != y.metadata) { std::fprintf(stderr, " metadata (%zu/%zu keys);", x.metadata.size(), y.metadata.size()); }
+				if (!(x.fields == y.fields)) { std::fprintf(stderr, " fields;"); }
+				if (x.pins != y.pins) { std::fprintf(stderr, " pins;"); }
+				if (x.attributes != y.attributes) { std::fprintf(stderr, " attributes;"); }
+				std::fprintf(stderr, "\n");
+				break;
+			}
+		} catch (const std::exception& e) {
+			std::fprintf(stderr, "    unreadable: %s\n", e.what());
+		}
+	}
+}
 // A sealed commit's directory against the serial commit's at the seal: every file of the serial
 // one, byte for byte, and no other manifest (the builds after the seal leave segment files only).
 static bool same_at_seal(const std::map<std::string, std::string>& serial, const fl::filesystem& fs) {
@@ -283,10 +343,14 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	std::map<std::string, std::string> at_seal;
 	int left = 0;
 	bool covered = false;  // a bare commit covers it, and the serial run commits only there
+	int explained = 0;  // the first difference only: later ones follow from it
 	const auto complete = [&](int i) {
 		par.complete(*seal);
 		const bool same = same_at_seal(at_seal, par.fs);
-		if (!same) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the sealed commit completed at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+		if (!same) {
+			std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the sealed commit completed at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i);
+			if (!explained++) { explain(at_seal, files_of(par.fs), true); }
+		}
 		CHECK(same);
 		seal.reset();
 	};
@@ -308,7 +372,10 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 		} else if (seal && left < 0) {
 			// A catalog-style bare commit between the seal and its complete covers it (rule 5).
 			const std::uint64_t ha = serial.commit(), hb = par.commit();
-			if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: a bare commit over a seal at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+			if (ha != hb) {
+				std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: a bare commit over a seal at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i);
+				if (!explained++) { explain(files_of(serial.fs), files_of(par.fs), false); }
+			}
 			CHECK(ha == hb);
 			par.complete(*seal);
 			CHECK(files_hash(par.fs) == hb);  // the stale seal writes nothing
@@ -326,7 +393,10 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 				++sealed_commits;
 			} else {
 				const std::uint64_t ha = serial.commit(), hb = par.commit();
-				if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: commit at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i); }
+				if (ha != hb) {
+					std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: commit at entry %d differs\n", (unsigned long long)seed, int(keyed), runs, i);
+					if (!explained++) { explain(files_of(serial.fs), files_of(par.fs), false); }
+				}
 				CHECK(ha == hb);
 			}
 		}
@@ -339,7 +409,10 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	}
 	if (seal) { complete(300); }
 	const std::uint64_t ha = serial.commit(), hb = par.commit();
-	if (ha != hb) { std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the last commit differs\n", (unsigned long long)seed, int(keyed), runs); }
+	if (ha != hb) {
+		std::fprintf(stderr, "FAIL: identity seed %llu keyed %d runs %zu: the last commit differs\n", (unsigned long long)seed, int(keyed), runs);
+		if (!explained++) { explain(files_of(serial.fs), files_of(par.fs), false); }
+	}
 	CHECK(ha == hb);
 	CHECK(serial.ix.digest() == par.ix.digest());
 }

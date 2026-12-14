@@ -350,7 +350,11 @@ static durable_outcome durable_attempt(const durable_case& c, std::size_t n, con
 		held.reset();
 		w.rd.reset();
 	}
-	if (!threw) { return digest(*w.ix) == new_digest ? durable_outcome::not_thrown : durable_outcome::wrong; }
+	if (!threw) {
+		if (digest(*w.ix) == new_digest) { return durable_outcome::not_thrown; }
+		std::fprintf(stderr, "%s alloc N=%zu: absorbed, not the twin's\n", c.name, n);
+		return durable_outcome::wrong;
+	}
 	if (w.ix->fenced()) {
 		try {
 			w.ix.reset();
@@ -366,16 +370,18 @@ static durable_outcome durable_attempt(const durable_case& c, std::size_t n, con
 		std::fprintf(stderr, "%s alloc N=%zu: unfenced with its log changed\n", c.name, n);
 		return durable_outcome::wrong;
 	}
+	std::string live = "-", reopened = "-";
 	try {
 		c.step(w);
-		const bool same = digest(*w.ix) == new_digest;
+		live = digest(*w.ix);
 		w.ix->close();
 		w.ix.reset();
-		if (same && digest(w.ix.emplace(kv_index::open(w.io, w.o))) == new_digest) { return durable_outcome::retried; }
+		reopened = digest(w.ix.emplace(kv_index::open(w.io, w.o)));
+		if (live == new_digest && reopened == new_digest) { return durable_outcome::retried; }
 	} catch (const std::exception& e) {
 		std::fprintf(stderr, "%s alloc N=%zu: the retry failed: %s\n", c.name, n, e.what());
 	}
-	std::fprintf(stderr, "%s alloc N=%zu: unfenced, the retry is not the twin's\n", c.name, n);
+	std::fprintf(stderr, "%s alloc N=%zu: unfenced, the retry is not the twin's (digest %s, reopened %s, twin %s)\n", c.name, n, live.c_str(), reopened.c_str(), new_digest.c_str());
 	return durable_outcome::wrong;
 }
 
