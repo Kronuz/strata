@@ -19,6 +19,7 @@ APPLY = "include/strata/core/index_apply.hh"
 FLUSH = "include/strata/core/index_flush.hh"
 BUFFER = "include/strata/core/index_buffer.hh"
 OPEN = "include/strata/core/index_open.hh"
+COMMIT = "include/strata/core/index_commit.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
 
@@ -56,6 +57,28 @@ MUTANTS = {
     # Rule 3 off: a finished build installs before the builds frozen ahead of it (completion order).
     "install-on-completion": [(FLUSH, "\t\tif (s != build_job::built) { return false; }\n",
                                "\t\tif (s != build_job::built) {\n\t\t\tconst auto it = std::find_if(frozen_.begin(), frozen_.end(), [](const auto& f) { return f->job->state.load() == build_job::built; });\n\t\t\tif (it == frozen_.end()) { return false; }\n\t\t\tstd::rotate(frozen_.begin(), it, it + 1);\n\t\t}\n")],
+    # The seal table, one field read live instead of sealed (the identity test's sealed commits):
+    # the deleted bits,
+    "sealed-bits-live": [(COMMIT, "x.bits.data(), x.bits.size(), s.ref.doc_count", "x.seg->deleted.data(), x.seg->deleted.size(), s.ref.doc_count")],
+    # the dead counts,
+    "sealed-dead-live": [(COMMIT, "f.count = s.ref.doc_count - x.dead;", "f.count = s.ref.doc_count - s.dead;")],
+    # the metadata values,
+    "sealed-meta-live": [(COMMIT, "const std::map<std::string, std::string>& meta = s.meta ? *s.meta : m_.metadata;", "const std::map<std::string, std::string>& meta = meta_;")],
+    # the metadata keys changed after the seal,
+    "meta-untagged": [(COMMIT, "if (tag > s.freeze_number) { continue; }", "(void)tag;")],
+    # the deletes applied after the seal,
+    "deletes-untagged": [(COMMIT, "if (deleted_since_[j].tag <= sealed.freeze_number)", "if (true)")],
+    # the scalars.
+    "sealed-scalars-live": [(COMMIT, "const live_scalars& c = sealed.scalars;", "const live_scalars& c = cur_;")],
+    # The durable step clears whole what the seal took only part of: the change lists,
+    "deleted-since-cleared": [(COMMIT, "std::erase_if(deleted_since_, [&](const deleted_entry& d) { return d.tag <= e; });", "deleted_since_.clear();")],
+    "meta-since-cleared": [(COMMIT, "std::erase_if(meta_since_, [&](const auto& k) { return k.second <= e; });", "meta_since_.clear();")],
+    # and the applied count (the next edit's revision).
+    "applied-since-reset": [(COMMIT, "applied_since_commit_ -= sealed.applied_since;", "applied_since_commit_ = 0;")],
+    # Rule 5 off: a stale seal writes its edit after the bare commit that covered it.
+    "stale-seal-written": [(COMMIT, "if (s->edits != edits_) {", "if (false) {")],
+    # An install hands a seal its segments after every deferred delete, the post-seal ones too.
+    "install-seal-late": [(FLUSH, "\t\ttake(tag);\n", "")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test"}
