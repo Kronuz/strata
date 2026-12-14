@@ -87,11 +87,18 @@ void basic_index<Layout>::install(kronuz::journal::IO& source, std::uint64_t gen
 		cur_.applied = {theirs.applied_index, theirs.applied_count};
 		cur_.applied_term = theirs.applied_term;  // the source's, with its position
 		cur_.configured = theirs.configured;
-		// The content is replaced whole: a rollover, the pins dropped, the change list moot.
+		// The content is replaced whole: a rollover, the pins dropped, no segment delete owed. The
+		// metadata's change list names every key that differs from the head: the seal reads it.
 		rollover_owed_ = true;
 		drop_pins_ = true;
 		deleted_since_.clear();
 		meta_since_.clear();
+		for (const auto& [k, v] : m_.metadata) {
+			if (const auto it = meta_.find(k); it == meta_.end() || it->second != v) { meta_since_[k] = freezes_ + 1; }
+		}
+		for (const auto& [k, v] : meta_) {
+			if (!m_.metadata.count(k)) { meta_since_[k] = freezes_ + 1; }
+		}
 		applied_since_commit_ = 1;
 		changed();
 		commit_files();

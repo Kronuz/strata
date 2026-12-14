@@ -20,6 +20,7 @@ FLUSH = "include/strata/core/index_flush.hh"
 BUFFER = "include/strata/core/index_buffer.hh"
 OPEN = "include/strata/core/index_open.hh"
 COMMIT = "include/strata/core/index_commit.hh"
+CHECKPOINT = "include/strata/core/index_checkpoint.hh"
 GROUP = "include/strata/group/group.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
@@ -87,6 +88,10 @@ MUTANTS = {
     "stale-seal-written": [(COMMIT, "if (s->edits != edits_) {", "if (false) {")],
     # An install hands a seal its segments after every deferred delete, the post-seal ones too.
     "install-seal-late": [(FLUSH, "\t\ttake(tag);\n", "")],
+    # The seal table's metadata at an install: the change list cleared, not naming the keys the
+    # source's metadata changes, so the rollover writes the old head's metadata (install_metadata).
+    "install-meta-unlisted": [(CHECKPOINT, "it == meta_.end() || it->second != v) { meta_since_[k] = freezes_ + 1; }", "(void)it, false) {}"),
+                              (CHECKPOINT, "if (!m_.metadata.count(k)) { meta_since_[k] = freezes_ + 1; }", "(void)v;")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test"}

@@ -641,6 +641,48 @@ static void storage_reservation() {
 	CHECK(frozen_seen > 0);
 }
 
+// An install replaces the metadata whole: its rollover writes the source's keys, values and
+// removals, which the seal reads from the change list, so a reopen reads what the live index does.
+static void install_metadata() {
+	using meta = std::map<std::string, std::string>;
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 3;
+	fl::filesystem sfs;
+	fl::io sio{sfs};
+	std::uint64_t g = 0;
+	{
+		auto s = kv_index::create(sio, o, uuid_of("pi-source"));
+		s.apply(tx({add("S1", "one"), set_meta("b", "3"), set_meta("s", "1")}), {});
+		s.commit();
+		g = s.checkpoint();
+		s.close();
+	}
+	fl::filesystem fs;
+	fl::io io{fs};
+	const meta want{{"b", "3"}, {"s", "1"}};
+	{
+		auto ix = kv_index::create(io, o, uuid_of("pi"));
+		ix.apply(tx({add("T1", "x"), set_meta("a", "1"), set_meta("b", "2")}), {});
+		ix.commit();
+		ix.apply(tx({set_meta("c", "uncommitted")}), {});
+		ix.install(sio, g);
+		CHECK(ix.metadata() == want);
+		ix.close();
+	}
+	{
+		auto ix = kv_index::open(io, o);
+		if (ix.metadata() != want) { std::fprintf(stderr, "FAIL: install_metadata: the reopened install holds %zu keys, not the source's 2\n", ix.metadata().size()); }
+		CHECK(ix.metadata() == want);
+		CHECK(ix.get("S1") == std::optional<std::string>("one") && !ix.get("T1"));
+		ix.apply(tx({set_meta("d", "4")}), {});
+		ix.commit();  // an edit on the rolled head
+		ix.close();
+	}
+	const meta after{{"b", "3"}, {"d", "4"}, {"s", "1"}};
+	CHECK(kv_index::open(io, o).metadata() == after);
+}
+
 // Builds on a real pool's workers while the writer applies and reads the frozen buffers they build
 // from (N3), as strata::group drives it: the TSan case. Every commit equals the inline run's.
 static void threaded(std::uint64_t seed) {
@@ -764,6 +806,7 @@ int main() {
 	build_leftover();
 	seal_enospc();
 	storage_reservation();
+	install_metadata();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
 	xapiand_binding();
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }
