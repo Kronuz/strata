@@ -43,6 +43,9 @@ struct index_test_access {
 	static std::uint64_t reserved(const Ix& ix) { return ix.reserved_; }
 	template <class Ix>
 	static std::uint64_t frozen_reserved(const Ix& ix) { return ix.frozen_reserved_; }
+	// The next commit rolls the manifest log over (a snapshot, not an edit).
+	template <class Ix>
+	static void owe_rollover(Ix& ix) { ix.rollover_owed_ = true; }
 };
 }  // namespace strata
 
@@ -432,6 +435,41 @@ static void build_enospc() {
 	CHECK(ha == hb);
 }
 
+// D1 by value: between a seal and its complete, deletes from a sealed installed segment and from a
+// sealed unbuilt buffer (rule 1), metadata set and removed, a field declared, and a rotate that
+// applies them; the complete rolls the log over. Its state equals the serial run's at the seal,
+// and the next commit carries the post-seal changes once: equal to the serial run's.
+static void post_seal_writes() {
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 77;
+	o.buffered_docs_cap = 4;
+	side serial(false, o), par(true, o);
+	const auto both = [&](const transaction& t) { CHECK(serial.apply(t).result == par.apply(t).result); };
+	both(tx({add("A1", "a"), add("A2", "b"), set_meta("m1", "x"), set_meta("m2", "y")}));
+	CHECK(serial.commit() == par.commit());
+	both(tx({add("B1", "c"), add("B2", "d")}));
+	peek::owe_rollover(serial.ix);
+	(void)serial.commit();
+	const auto at_seal = files_of(serial.fs);
+	peek::owe_rollover(par.ix);
+	const std::uint64_t e = gaccess::seal(par.ix);
+	CHECK(peek::frozen(par.ix) == 1);  // B1 and B2, unbuilt
+	operation drop;
+	drop.type = operation::delete_meta;
+	drop.meta_key = "m2";
+	transaction t = tx({erase("A1"), erase("B1"), set_meta("m1", "z"), drop});
+	t.fields.push_back({"f1"});
+	both(t);
+	for (int i = 0; i < 8 && peek::frozen(par.ix) < 2; ++i) { both(tx({add("C" + std::to_string(i), "e")})); }  // a rotate freezes and applies the deletes
+	CHECK(peek::frozen(par.ix) == 2);
+	par.complete(e);
+	if (!same_at_seal(at_seal, par.fs)) { std::fprintf(stderr, "FAIL: post_seal_writes: the sealed rollover differs from the serial commit at the seal\n"); ++failures; }
+	const std::uint64_t ha = serial.commit(), hb = par.commit();
+	if (ha != hb) { std::fprintf(stderr, "FAIL: post_seal_writes: the next commit differs from the serial run's\n"); ++failures; }
+	CHECK(!par.ix.get("A1") && !par.ix.get("B1") && par.ix.get("B2"));
+}
+
 // The writer's own rerun (a commit after one whose build failed) reuses the freeze's ids: a name
 // the failed attempt left under them is removed first, and the commit equals the serial run's.
 static void build_leftover() {
@@ -614,6 +652,7 @@ int main() {
 	if (sealed_commits == 0 || covered_seals == 0) { std::fprintf(stderr, "FAIL: identity: sealed %zu, covered %zu\n", sealed_commits, covered_seals); }
 	CHECK(sealed_commits > 0 && covered_seals > 0);
 	memory_bound();
+	post_seal_writes();
 	build_enospc();
 	build_leftover();
 	storage_reservation();
