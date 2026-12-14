@@ -2765,7 +2765,8 @@ private:
 		std::string key;
 		std::uint64_t prev_value = 0;
 		std::optional<std::string> prev_meta;
-		std::optional<std::uint64_t> prev_tag;  // the key's change-list tag before it
+		bool prev_dirty = false;                // segment_dirty's
+		std::optional<std::uint64_t> prev_tag;  // meta's: the key's change-list tag before it
 	};
 	struct buffer_mark {
 		std::size_t records = 0, docs = 0;
