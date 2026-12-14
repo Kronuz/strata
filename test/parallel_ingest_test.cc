@@ -342,7 +342,7 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	std::optional<std::uint64_t> seal;
 	std::map<std::string, std::string> at_seal;
 	int left = 0;
-	bool covered = false;  // a bare commit covers it, and the serial run commits only there
+	bool covered = false;  // a bare commit covers it: the serial run flushes at the seal and commits only there
 	int explained = 0;  // the run stops at its first difference: later ones follow from it
 	const auto complete = [&](int i) {
 		par.complete(*seal);
@@ -388,6 +388,8 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 				if (!covered) {
 					(void)serial.commit();
 					at_seal = files_of(serial.fs);
+				} else {
+					serial.ix.refresh();  // the seal's freeze, whose edit the bare commit writes
 				}
 				seal = gaccess::seal(par.ix);
 				left = int(chaos() % 6);

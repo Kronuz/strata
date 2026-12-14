@@ -486,7 +486,8 @@ Each finding of the design review names the case that proves its fix (in bracket
     executor that delays and reorders builds by seed and a catalog-style bare commit between a
     seal and its complete. At every commit both directories are equal byte for byte (manifest
     logs and segment files), and both equal main's at the same stream (`test/digest_vs_ref.py`'s
-    method, T6).
+    method, T6). The serial run commits at a seal's entry; at a seal a bare commit covers, it
+    flushes there instead (the seal's freeze, with no edit) and commits at the bare commit.
   - `post_seal_writes` [D1]: between a seal and its complete, a rotate deletes from a sealed
     installed segment and from a sealed unbuilt one, sets and removes metadata, declares a field,
     sets attributes; then a rollover forced inside the complete. The edit and the rolled state
