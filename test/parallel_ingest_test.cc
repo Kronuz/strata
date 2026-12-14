@@ -470,6 +470,40 @@ static void post_seal_writes() {
 	CHECK(!par.ix.get("A1") && !par.ix.get("B1") && par.ix.get("B2"));
 }
 
+// D6 with a seal pending: ENOSPC on the seal's build with a later buffer frozen behind it. Item 2
+// stalls with nothing installed, the retry (the resume) keeps the ids and removes what the failed
+// attempt left, and the sealed commit and the next one equal the serial run's.
+static void seal_enospc() {
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 55;
+	o.buffered_docs_cap = 4;
+	side serial(false, o), par(true, o);
+	const auto both = [&](const transaction& t) { CHECK(serial.apply(t).result == par.apply(t).result); };
+	both(tx({add("A1", "a"), add("A2", "b")}));
+	(void)serial.commit();
+	const auto at_seal = files_of(serial.fs);
+	const std::uint64_t e = gaccess::seal(par.ix);
+	CHECK(peek::frozen(par.ix) == 1);
+	if (peek::frozen(par.ix) != 1) { return; }
+	const auto ids = peek::ids(par.ix, 0);
+	for (int i = 0; i < 8 && peek::frozen(par.ix) < 2; ++i) { both(tx({add("C" + std::to_string(i), "c")})); }
+	CHECK(peek::frozen(par.ix) == 2);
+	par.fs.add_fault({fl::op::write, 1, ENOSPC});
+	CHECK(gaccess::settle_seal(par.ix, e) == rotation::stall);
+	CHECK(peek::frozen(par.ix) == 2 && peek::ids(par.ix, 0) == ids && !par.ix.fenced());
+	par.io.create_exclusive(index_detail::segment_name(ids.front())).reset();  // a name the failed attempt left
+	try {
+		par.complete(e);
+		if (!same_at_seal(at_seal, par.fs)) { std::fprintf(stderr, "FAIL: seal_enospc: the sealed commit differs from the serial commit at the seal\n"); ++failures; }
+		const std::uint64_t ha = serial.commit(), hb = par.commit();
+		if (ha != hb) { std::fprintf(stderr, "FAIL: seal_enospc: the next commit differs from the serial run's\n"); ++failures; }
+	} catch (const std::exception& x) {
+		std::fprintf(stderr, "FAIL: seal_enospc: the retry failed: %s\n", x.what());
+		++failures;
+	}
+}
+
 // The writer's own rerun (a commit after one whose build failed) reuses the freeze's ids: a name
 // the failed attempt left under them is removed first, and the commit equals the serial run's.
 static void build_leftover() {
@@ -655,6 +689,7 @@ int main() {
 	post_seal_writes();
 	build_enospc();
 	build_leftover();
+	seal_enospc();
 	storage_reservation();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
 	xapiand_binding();
