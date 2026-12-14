@@ -123,6 +123,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(group_lone_voter_test PRIVATE strata::group)
   add_test(NAME group_crash_lone_voter COMMAND group_lone_voter_test)
   set_tests_properties(group_crash_lone_voter PROPERTIES TIMEOUT 1500)
+  # The same crashes on parallel ingest's path: frozen buffers, writer-claimed builds, the sealed
+  # checkpoint's two items (docs/design/parallel-ingest.md, A3).
+  add_test(NAME group_crash_lone_voter_builds COMMAND group_lone_voter_test)
+  set_tests_properties(group_crash_lone_voter_builds PROPERTIES TIMEOUT 1500 ENVIRONMENT STRATA_GROUP_BUILDS=1)
   # Three and five voters in process: one crash per schedule, space short on two replicas (A2).
   add_executable(group_voters_test test/group/voters_test.cc)
   target_link_libraries(group_voters_test PRIVATE strata::group)
