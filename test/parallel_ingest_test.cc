@@ -44,7 +44,7 @@ struct index_test_access {
 };
 }  // namespace strata
 
-using access = strata::index_test_access;
+using peek = strata::index_test_access;
 using gaccess = strata::group_access<document_layout>;
 using rotation = gaccess::rotation;
 
@@ -106,9 +106,9 @@ struct side {
 	}()), parallel(par) {}
 	// A worker finishes the oldest build it took (claimed, not run): false when it holds none.
 	bool finish_one() {
-		for (std::size_t i = 0; i < access::frozen(ix); ++i) {
-			if (access::running(ix, i)) {
-				access::finish(ix, i);
+		for (std::size_t i = 0; i < peek::frozen(ix); ++i) {
+			if (peek::running(ix, i)) {
+				peek::finish(ix, i);
 				return true;
 			}
 		}
@@ -116,8 +116,8 @@ struct side {
 	}
 	// A worker takes the oldest queued build.
 	void hold_one() {
-		for (std::size_t i = 0; i < access::frozen(ix); ++i) {
-			if (access::hold(ix, i)) { return; }
+		for (std::size_t i = 0; i < peek::frozen(ix); ++i) {
+			if (peek::hold(ix, i)) { return; }
 		}
 	}
 	// What a wait answer asks: a build a worker runs ends.
@@ -237,7 +237,7 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 		CHECK(a.result == b.result);
 		CHECK(a.docids == b.docids);
 		CHECK(a.versions == b.versions);
-		if (access::frozen(par.ix) > 1) { ++froze_behind; }  // a buffer behind an uninstalled one
+		if (peek::frozen(par.ix) > 1) { ++froze_behind; }  // a buffer behind an uninstalled one
 		par.chaos(chaos);
 		if (keyed) {
 			const std::string k = "Q" + std::to_string(chaos() % 20);
@@ -262,7 +262,7 @@ static void memory_bound() {
 	o.keyed = true;
 	o.buffer_share = 4096;
 	side p(true, o);
-	const std::uint64_t L = access::limit(p.ix);
+	const std::uint64_t L = peek::limit(p.ix);
 	std::uint64_t peak = 0, waits = 0, largest = 0;
 	for (int i = 0; i < 200; ++i) {
 		transaction t;
@@ -276,15 +276,15 @@ static void memory_bound() {
 			}
 			const rotation r = gaccess::rotate(p.ix);
 			// A worker takes every queued build at once: none runs on the writer.
-			for (std::size_t k = 0; k < access::frozen(p.ix); ++k) { (void)access::hold(p.ix, k); }
+			for (std::size_t k = 0; k < peek::frozen(p.ix); ++k) { (void)peek::hold(p.ix, k); }
 			if (r == rotation::wait) {
 				++waits;
-				CHECK(access::frozen_bytes(p.ix) + access::active_bytes(p.ix) >= 2 * L);
+				CHECK(peek::frozen_bytes(p.ix) + peek::active_bytes(p.ix) >= 2 * L);
 				p.finish_one();
 			}
 		}
-		peak = std::max(peak, access::frozen_bytes(p.ix) + access::active_bytes(p.ix));
-		if (i == 20) { CHECK(access::frozen(p.ix) >= 1); }  // a build in flight did not stop the writer
+		peak = std::max(peak, peek::frozen_bytes(p.ix) + peek::active_bytes(p.ix));
+		if (i == 20) { CHECK(peek::frozen(p.ix) >= 1); }  // a build in flight did not stop the writer
 	}
 	if (waits == 0) { std::fprintf(stderr, "FAIL: memory_bound: the writer never waited at 2L\n"); }
 	CHECK(waits > 0);
@@ -314,13 +314,13 @@ static void build_enospc() {
 				const rotation r = gaccess::rotate(par.ix);
 				if (r == rotation::stall) {
 					stalled = true;
-					CHECK(access::frozen(par.ix) >= 1);
-					CHECK(access::ids(par.ix, 0) == failed_ids);  // the retry keeps its ids
+					CHECK(peek::frozen(par.ix) >= 1);
+					CHECK(peek::ids(par.ix, 0) == failed_ids);  // the retry keeps its ids
 					continue;  // the host's resume(): the next rotate retries
 				}
 				CHECK(r == rotation::ready);
-				if (!failed && access::frozen(par.ix) >= 1 && !par.ex.queue.empty()) {
-					failed_ids = access::ids(par.ix, 0);
+				if (!failed && peek::frozen(par.ix) >= 1 && !par.ex.queue.empty()) {
+					failed_ids = peek::ids(par.ix, 0);
 					par.fs.add_fault({fl::op::write, 1, ENOSPC});
 					par.ex.run_all();  // the oldest build's first write fails
 					failed = true;
@@ -355,15 +355,15 @@ static void storage_reservation() {
 		const transaction t = random_entry(rs, true);
 		(void)random_entry(rp, true);
 		CHECK(serial.apply(t).result == par.apply(t).result);
-		const std::uint64_t active = access::reserved(par.ix) - access::frozen_reserved(par.ix), want = access::reserved(serial.ix);
+		const std::uint64_t active = peek::reserved(par.ix) - peek::frozen_reserved(par.ix), want = peek::reserved(serial.ix);
 		if (active != want) { std::fprintf(stderr, "FAIL: storage_reservation: entry %d: the active buffer reserves %llu, the serial run %llu\n", i, (unsigned long long)active, (unsigned long long)want); }
 		CHECK(active == want);
-		if (access::frozen(par.ix)) { ++frozen_seen; }
+		if (peek::frozen(par.ix)) { ++frozen_seen; }
 		par.chaos(chaos);
 		if (i % 40 == 39) {
 			(void)serial.commit();
 			(void)par.commit();
-			CHECK(access::reserved(serial.ix) == 0 && access::reserved(par.ix) == 0 && access::frozen_reserved(par.ix) == 0);
+			CHECK(peek::reserved(serial.ix) == 0 && peek::reserved(par.ix) == 0 && peek::frozen_reserved(par.ix) == 0);
 		}
 	}
 	CHECK(frozen_seen > 0);
