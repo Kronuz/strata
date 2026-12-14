@@ -35,7 +35,7 @@ MUTANTS = {
     "rule2-off": [(BUFFER, "if (active_bytes() >= buffer_limit() || active_map_bytes() >= opts_.buffer_share / 4) { return true; }",
                    "if (buffered_bytes() >= buffer_limit() || map_bytes() >= opts_.buffer_share / 4) { return true; }")],
     # Rule 2: the rotate freezes the active buffer at every flush point, not where the serial path does.
-    "freeze-always": [(FLUSH, "if (!all && (freeze_owed_ || holds_rejected())) {", "if (!all) {")],
+    "freeze-always": [(FLUSH, "if (!all && !through && (freeze_owed_ || holds_rejected())) {", "if (!all && !through) {")],
     # Rule 4: the stall at L, so the writer waits with one buffer in flight.
     "stall-at-L": [(FLUSH, "\treturn held / 2 >= limit;", "\treturn held >= limit;")],
     # Rule 4 off: no stall; memory is unbounded.
@@ -52,8 +52,8 @@ MUTANTS = {
     # close() refuses a worker's running build (its pinned buffer) instead of waiting for it.
     "close-refuses-workers": [(OPEN, "\trequire_outside_builds();\n\tif (scanning_)", "\trequire_buffers_unpinned();\n\tif (scanning_)")],
     # D4: a checkpoint waits for the builds through the executor's group (WorkGroup::wait).
-    "jc-waits-group": [(FLUSH, "\tif (install_ready()) { return failed(); }\n\tif (!all && (freeze_owed_",
-                        "\tif (all) { build_group_->wait(); }\n\tif (install_ready()) { return failed(); }\n\tif (!all && (freeze_owed_")],
+    "jc-waits-group": [(FLUSH, "\tif (install_ready()) { return failed(); }\n\tif (!all && !through && (freeze_owed_",
+                        "\tif ((all || through) && build_group_) { build_group_->wait(); }\n\tif (install_ready()) { return failed(); }\n\tif (!all && !through && (freeze_owed_")],
     # Rule 3 off: a finished build installs before the builds frozen ahead of it (completion order).
     "install-on-completion": [(FLUSH, "\t\tif (s != build_job::built) { return false; }\n",
                                "\t\tif (s != build_job::built) {\n\t\t\tconst auto it = std::find_if(frozen_.begin(), frozen_.end(), [](const auto& f) { return f->job->state.load() == build_job::built; });\n\t\t\tif (it == frozen_.end()) { return false; }\n\t\t\tstd::rotate(frozen_.begin(), it, it + 1);\n\t\t}\n")],
