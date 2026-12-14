@@ -58,6 +58,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace strata {
@@ -2142,6 +2143,13 @@ private:
 			return state.compare_exchange_strong(q, running, std::memory_order_acq_rel);
 		}
 	};
+	// Builds finished, counted where a waiter reads it before it parks; the host's notifier, called
+	// on the builder's thread after each (set before the first build posts).
+	struct build_signal {
+		std::atomic<std::uint64_t> finished{0};
+		std::mutex mu;
+		std::function<void()> notify;  // under mu
+	};
 	// What a build reads besides its buffer and plan: never the index, which may move or change.
 	struct build_env {
 		kronuz::journal::IO* io;
@@ -2149,13 +2157,16 @@ private:
 		format::structure_bits structures;
 		std::shared_ptr<load_context> load;
 		bool inverting;
+		const build_signal* owner;  // the index's identity, which moves with it: only compared
 	};
-	// Builds finished, counted where a waiter reads it before it parks; the host's notifier, called
-	// on the builder's thread after each (set before the first build posts).
-	struct build_signal {
-		std::atomic<std::uint64_t> finished{0};
-		std::mutex mu;
-		std::function<void()> notify;  // under mu
+	// The index whose segment build runs on this thread, the build's own or one of its runs'.
+	static inline thread_local const build_signal* building_ = nullptr;
+	struct build_mark {
+		const build_signal* prev;
+		explicit build_mark(const build_signal* owner) noexcept : prev(std::exchange(building_, owner)) {}
+		~build_mark() { building_ = prev; }
+		build_mark(const build_mark&) = delete;
+		build_mark& operator=(const build_mark&) = delete;
 	};
 	// A pending delete naming a frozen buffer's record carries this bit in its id (rule 1).
 	static constexpr std::uint64_t frozen_copy = std::uint64_t(1) << 63;
@@ -2813,6 +2824,11 @@ private:
 
 	// Nothing may change a buffer a flush borrows from (core/borrow.hh).
 	void require_buffers_unpinned() const;
+	// Refuses, from inside one of this index's builds, a call that would wait for its builds or
+	// change what they read: the build would wait on itself.
+	void require_outside_builds() const {
+		if (building_ && building_ == built_.get()) { throw std::logic_error("strata: the index was called inside its own segment build"); }
+	}
 	void clear_buffer();
 
 	// --- freeze and flush (D8) --------------------------------------------------------------
@@ -2835,7 +2851,7 @@ private:
 	// its plan, on any thread once claimed. A failure removes the partial files and leaves the
 	// state failed with its error; the writer makes the removal durable before it retries.
 	static void run_build(const buffer& b, build_job& j, const build_env& env) noexcept;
-	build_env build_env_now() const { return {io_, opts_.budget, configured_structures(), load_, inverting()}; }
+	build_env build_env_now() const { return {io_, opts_.budget, configured_structures(), load_, inverting(), built_.get()}; }
 	// Claims and runs the build on this thread if it is queued, else waits on its word while a
 	// worker runs it (never through the executor's wait: parallel-ingest "Waits", R2).
 	void await_build(const buffer& b);

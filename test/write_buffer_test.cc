@@ -366,8 +366,9 @@ void forced_merges_drop_pending() {
 	std::printf("forced merges drop pending: ok\n");
 }
 
-// WB-16: a frozen buffer keeps no live bits; a newer record or tombstone shadows its copies, and
-// its flush's install clears in the new segment every copy a newer buffer holds.
+// WB-16: a frozen buffer keeps no live bits; a newer record or tombstone shadows its copies. A
+// delete of a frozen copy waits in the active buffer's pending list, names the new segment at the
+// install and applies at that buffer's freeze (parallel-ingest rule 1).
 void flush_install_clears() {
 	fl::filesystem fs;
 	fl::io io(fs);
@@ -377,15 +378,16 @@ void flush_install_clears() {
 	CHECK(index_test_access::frozen(ix) == 1 && index_test_access::records(ix) == 0);
 	CHECK(*ix.get("ka") == "a1" && ix.find_key("kb")->second == 1);  // read through the frozen buffer
 	CHECK(ok(ix.apply(tx({replace("ka", "a2"), erase("kx")}), {})));
-	CHECK(index_test_access::pending(ix) == 0);  // a frozen copy takes no pending delete
+	CHECK(index_test_access::pending(ix) == 2);  // ka's and kx's frozen copies
 	CHECK(*ix.get("ka") == "a2" && !ix.get("kx") && ix.find_key("ka")->second == 2);
 	CHECK(scanned(ix) == (std::map<std::string, std::string>{{"ka", "a2"}, {"kb", "b"}}));
 	(void)ix.check();
 	index_test_access::flush_oldest(ix);
-	CHECK(index_test_access::frozen(ix) == 0 && index_test_access::segment_dead(ix, 0) == 2);
+	CHECK(index_test_access::frozen(ix) == 0 && index_test_access::pending(ix) == 2 && index_test_access::segment_dead(ix, 0) == 0);
 	CHECK(*ix.get("ka") == "a2" && !ix.get("kx"));
 	(void)ix.check();
 	ix.refresh();
+	CHECK(index_test_access::segment_dead(ix, 0) == 2);
 	CHECK(*ix.get("ka") == "a2" && !ix.get("kx") && contents(ix).size() == 2);
 	CHECK(scanned(ix) == (std::map<std::string, std::string>{{"ka", "a2"}, {"kb", "b"}}));
 	(void)ix.check();
@@ -393,7 +395,7 @@ void flush_install_clears() {
 }
 
 // WB-16, D6: keyless documents in a frozen buffer, deleted or replaced by docid, are shadowed
-// through the active buffer's docid map, and the frozen buffer's install drops them.
+// through the active buffer's docid map; their deletes apply at the active buffer's freeze.
 void keyless_docid_shadowing() {
 	fl::filesystem fs;
 	fl::io io(fs);
@@ -411,10 +413,11 @@ void keyless_docid_shadowing() {
 	CHECK(!ix.get("ka") && *ix.get("kz") == "z");
 	(void)ix.check();
 	index_test_access::flush_oldest(ix);
-	CHECK(index_test_access::segment_dead(ix, 0) == 3);
+	CHECK(index_test_access::pending(ix) == 3 && index_test_access::segment_dead(ix, 0) == 0);
 	CHECK(!ix.has_docid(d1) && ix.has_docid(d2) && !ix.get("ka"));
 	(void)ix.check();
 	ix.refresh();
+	CHECK(index_test_access::segment_dead(ix, 0) == 3);
 	const auto c = contents(ix);
 	CHECK(c.size() == 2 && !c.count(d1) && c.count(d2) && c.at(d2).second == "two-b" && c.at(da).second == "z");
 	(void)ix.check();

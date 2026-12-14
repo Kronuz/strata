@@ -341,6 +341,7 @@ void basic_index<Layout>::require_buffers_unpinned() const {
 
 template <class Layout>
 void basic_index<Layout>::clear_buffer() {
+	require_outside_builds();  // else it would wait for the build it runs in
 	drop_builds();
 	require_buffers_unpinned();
 	wb_.reset();

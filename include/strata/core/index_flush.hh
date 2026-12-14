@@ -145,6 +145,7 @@ void basic_index<Layout>::apply_pending(std::uint64_t freeze_number) {
 
 template <class Layout>
 void basic_index<Layout>::flush() {
+	require_outside_builds();
 	await_log();
 	if (!m_.generation && buffer_size()) { commit_empty(); }  // the first manifest before any data file
 	freeze();
@@ -159,6 +160,7 @@ void basic_index<Layout>::flush() {
 
 template <class Layout>
 void basic_index<Layout>::run_build(const buffer& b, build_job& j, const build_env& env) noexcept {
+	const build_mark mark{env.owner};
 	try {
 		if (env.inverting) {
 			flush_active(b, j, env);
@@ -260,6 +262,7 @@ auto basic_index<Layout>::drain_builds() -> rotation {
 
 template <class Layout>
 auto basic_index<Layout>::settle_builds(bool all) -> rotation {
+	require_outside_builds();
 	const writer_scope leased{*this};
 	live();
 	guarded([&] {
@@ -339,6 +342,7 @@ void basic_index<Layout>::drop_builds() noexcept {
 template <class Layout>
 void basic_index<Layout>::install_built() {
 	// Nothing may change a buffer a flush borrows from; later frozen buffers' builds may hold theirs.
+	require_outside_builds();
 	const std::shared_ptr<buffer> fb = frozen_.front();
 	fb->lane.require_unpinned();
 	if (wb_) { wb_->lane.require_unpinned(); }
@@ -503,6 +507,7 @@ void basic_index<Layout>::flush_documents(const buffer& b, build_job& j, const b
 	std::vector<std::exception_ptr> errors(runs);
 	std::vector<flush_charge> charges(runs);  // each run's, held until its segment is published
 	auto stream = [&](std::size_t k) {
+		const build_mark mark{env.owner};  // a run's thread is inside the build too
 		try {
 			const std::size_t begin = docs.size() * k / runs, end = docs.size() * (k + 1) / runs;
 			flush_charge charge(env.budget);  // on the run's own thread

@@ -9,6 +9,7 @@
 #include "strata/core/writer.hh"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <random>
@@ -491,6 +492,63 @@ static void close_inside_a_flush() {
 	}
 }
 
+// A build a worker runs (strata::group's path): a call from inside it that would wait for it is
+// refused, and close() from the writer waits for it, then removes its file (parallel-ingest).
+static void close_awaits_a_worker_build() {
+	WorkPool::Options po;
+	po.threads = 1;
+	po.reserve = 0;
+	po.name_format = "build{:02}";
+	WorkPool pool(po);
+	work_pool_executor exec(pool);
+	fl::filesystem fs;
+	fl::io inner(fs);
+	kv_index* target = nullptr;
+	std::atomic<int> entered{0}, refused{0};
+	std::atomic<bool> release{false};
+	const auto writer = std::this_thread::get_id();
+	hook_io io(inner, [&] {
+		if (std::this_thread::get_id() == writer || entered.fetch_add(1) != 0) { return; }
+		try {
+			target->close();
+		} catch (const std::logic_error&) {
+			++refused;
+		}
+		while (!release.load()) { std::this_thread::yield(); }
+	});
+	auto o = options(1);
+	o.background = &exec;
+	o.defer_io = true;
+	o.buffer_share = 16 << 10;
+	auto ix = kv_index::create(io, o, uuid);
+	target = &ix;
+	io.armed = 1;
+	bool rotated = false;
+	for (int d = 0; !rotated && d < 10000; ++d) {
+		if (ix.apply(tx({replace("Q" + std::to_string(d), std::string(200, 'a'))}), {}).result == verdict::flush_owed) {
+			CHECK(group_access<document_layout>::rotate(ix) == group_access<document_layout>::rotation::ready);
+			rotated = true;
+		}
+	}
+	CHECK(rotated);
+	const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	while (entered.load() == 0 && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
+	CHECK(entered.load() == 1 && refused.load() == 1);
+	std::atomic<int> closed{0}, threw{0};
+	std::thread t([&] {
+		try {
+			ix.close();
+			++closed;
+		} catch (...) { ++threw; }
+	});
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	CHECK(closed.load() == 0 && threw.load() == 0);  // waiting for the build
+	release = true;
+	t.join();
+	CHECK(closed.load() == 1 && threw.load() == 0);
+	CHECK(segment_files(fs).empty());  // the build's file went with its buffer
+}
+
 // A run that fails mid-stream leaves no file and no segment; the retry writes one copy.
 static void failure_paths() {
 	for (const std::size_t threads : {std::size_t(1), std::size_t(3)}) {
@@ -546,6 +604,7 @@ int main(int argc, char** argv) {
 	writer_holds_no_copy();
 	owner_pins_before_the_files();
 	close_inside_a_flush();
+	close_awaits_a_worker_build();
 	budget_returns();
 	failure_paths();
 	// The segment bytes each flush shape writes, as the commit before this change wrote them.

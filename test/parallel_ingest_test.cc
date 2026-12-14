@@ -256,22 +256,27 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 }
 
 // Rule 4 by value: with one build held the next byte-driven freeze proceeds; past twice the limit
-// the writer waits for the build a worker holds; the peak stays below 2L + T.
+// the writer waits for the build a worker holds. Every apply starts below 2L, so the peak stays
+// below 2L + T, T the most one apply adds to the accounted bytes: its records, its map entries and
+// a lane chunk it opens, charged whole (4 KiB past a lane's first; L is 4 KiB here).
 static void memory_bound() {
 	kv_index::options o;
 	o.keyed = true;
 	o.buffer_share = 4096;
 	side p(true, o);
 	const std::uint64_t L = peek::limit(p.ix);
-	std::uint64_t peak = 0, waits = 0, largest = 0;
+	const auto held = [&] { return peek::frozen_bytes(p.ix) + peek::active_bytes(p.ix); };
+	std::uint64_t peak = 0, waits = 0, T = 0, late = 0;
 	for (int i = 0; i < 200; ++i) {
 		transaction t;
 		t.ops.push_back(replace("K" + std::to_string(i), std::string(300, 'x')));
-		largest = std::max<std::uint64_t>(largest, 600);
 		for (int n = 0; n < 100; ++n) {
+			const std::uint64_t before = held();
 			const verdict v = p.ix.apply(t, {});
 			if (v.result != verdict::flush_owed) {
 				CHECK(v.result == verdict::accepted);
+				if (before >= 2 * L && late++ == 0) { std::fprintf(stderr, "FAIL: memory_bound: entry %d applied at %llu, past 2L (L %llu)\n", i, (unsigned long long)before, (unsigned long long)L); }
+				T = std::max<std::uint64_t>(T, held() - before);
 				break;
 			}
 			const rotation r = gaccess::rotate(p.ix);
@@ -279,17 +284,20 @@ static void memory_bound() {
 			for (std::size_t k = 0; k < peek::frozen(p.ix); ++k) { (void)peek::hold(p.ix, k); }
 			if (r == rotation::wait) {
 				++waits;
-				CHECK(peek::frozen_bytes(p.ix) + peek::active_bytes(p.ix) >= 2 * L);
+				CHECK(held() >= 2 * L);
 				p.finish_one();
 			}
 		}
-		peak = std::max(peak, peek::frozen_bytes(p.ix) + peek::active_bytes(p.ix));
+		peak = std::max(peak, held());
 		if (i == 20) { CHECK(peek::frozen(p.ix) >= 1); }  // a build in flight did not stop the writer
 	}
+	std::printf("memory_bound: L %llu, T %llu, peak %llu, %llu waits\n", (unsigned long long)L, (unsigned long long)T, (unsigned long long)peak, (unsigned long long)waits);
 	if (waits == 0) { std::fprintf(stderr, "FAIL: memory_bound: the writer never waited at 2L\n"); }
 	CHECK(waits > 0);
-	if (peak >= 2 * L + 4 * largest) { std::fprintf(stderr, "FAIL: memory_bound: peak %llu past 2L + T (L %llu)\n", (unsigned long long)peak, (unsigned long long)L); }
-	CHECK(peak < 2 * L + 4 * largest);
+	CHECK(late == 0);
+	CHECK(T <= wbuf::next_chunk(L) + 2048);  // one opened chunk, a record and its map growth
+	if (peak >= 2 * L + T) { std::fprintf(stderr, "FAIL: memory_bound: peak %llu past 2L + T (L %llu, T %llu)\n", (unsigned long long)peak, (unsigned long long)L, (unsigned long long)T); }
+	CHECK(peak < 2 * L + T);
 	p.commit();
 }
 

@@ -189,7 +189,9 @@ Lucene's commit does not pause indexing; Tantivy's does; (c)'s does not.
 3. **Installs run in freeze order** (Lucene's ticket order): a finished build waits for the builds
    frozen before it.
 4. **The memory bound (Lucene's stall).** Let L be `buffer_limit()` and T the largest
-   transaction's bytes. Before an apply, JC waits while the frozen bytes plus the active buffer's
+   transaction's bytes, as the buffer accounts them: its records and map entries, and a lane
+   chunk it opens, charged whole (`next_chunk`: 4 KiB past a lane's first, a 32nd of the lane
+   past 128 KiB; at a 4 KiB share T is about L). Before an apply, JC waits while the frozen bytes plus the active buffer's
    bytes are at or above 2L; under the budget's pressure, at or above L. The active buffer
    freezes at L (rule 2), at most T past it, so:
    - **Byte-driven ingest pipelines.** A buffer F1 of L freezes and builds while the next one
@@ -392,7 +394,14 @@ documents and their deletes are still the serial ones; only segment boundaries m
 
 - **flush_owed** (group.hh:1005): the group calls `rotate()` instead of `refresh()`: install what
   is built, freeze when the active buffer is due, queue the build, and wait only under rule 4.
-  The entry retries at once.
+  The entry retries at once. Unlike the `refresh()` it replaces, `rotate()` publishes no view and
+  schedules no merge. A publish there is no cut while a frozen buffer is unbuilt (rule 7), and
+  publishing finished merges there would put one between a seal and its complete once the
+  checkpoint's items run apart (rule 6). Finished merges publish at the chores (`run_chores`)
+  and the finish; `maybe_merge()` runs at each checkpoint's `commit()`. A merge of segments
+  installed between checkpoints starts at the next checkpoint: no searcher sees them before it
+  (rule 7), so search cost is unchanged, and the merge starts at most one checkpoint interval
+  later.
 - **Installs** run as chore items between entries, queued by the build notifier, so an idle group
   keeps no frozen buffer once its build ends.
 - **A checkpoint** splits into two chore items around the build. Item 1 is `checkpoint_work`'s

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Mutants for parallel ingest (docs/design/parallel-ingest.md, quest strata-parallel-ingest).
 
-Each mutant breaks one rule; test/parallel_ingest_test.cc must fail with it. Usage:
+Each mutant breaks one rule; its test (parallel_ingest_test unless TESTS names another) must fail
+with it, or hang past HANG seconds, which counts as a failure. Usage:
   test/parallel_ingest_mutants.py BUILD_DIR NAME   one mutant: its test's status
   test/parallel_ingest_mutants.py BUILD_DIR --list
 BUILD_DIR is a configured build of this checkout. The mutant is applied, the test rebuilt and run,
@@ -17,7 +18,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 APPLY = "include/strata/core/index_apply.hh"
 FLUSH = "include/strata/core/index_flush.hh"
 BUFFER = "include/strata/core/index_buffer.hh"
+OPEN = "include/strata/core/index_open.hh"
 TEST = "parallel_ingest_test"
+HANG = 120
 
 # name: [(file, text, replacement)]
 MUTANTS = {
@@ -43,7 +46,13 @@ MUTANTS = {
                          "\t\tif (s == build_job::failed) { frozen_.front()->job->state.store(build_job::built); }\n\t\telse if (s != build_job::built) { return false; }")],
     # N4: a frozen buffer's storage reservation outlives its install (reservations only grow).
     "reservation-kept": [(FLUSH, "\treserved_ -= j.reserved;\n", "")],
+    # A teardown from inside a build waits for that build: the build waits on itself.
+    "build-self-wait": [(BUFFER, "\trequire_outside_builds();  // else it would wait for the build it runs in\n", "")],
+    # close() refuses a worker's running build (its pinned buffer) instead of waiting for it.
+    "close-refuses-workers": [(OPEN, "\trequire_outside_builds();\n\tif (scanning_)", "\trequire_buffers_unpinned();\n\tif (scanning_)")],
 }
+# The test each mutant's failure shows in, when not TEST.
+TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test"}
 
 
 def main():
@@ -57,6 +66,7 @@ def main():
     if name not in MUTANTS:
         print(f"no mutant {name!r}", file=sys.stderr)
         return 127
+    test = TESTS.get(name, TEST)
     saved = {}
     try:
         for path, old, new in MUTANTS[name]:
@@ -66,17 +76,21 @@ def main():
                 print(f"mutant {name}: {path} does not hold its text once", file=sys.stderr)
                 return 127
             f.write_text(text.replace(old, new))
-        built = subprocess.run(["cmake", "--build", str(build), "--target", TEST, "-j", "4"], capture_output=True, text=True)
+        built = subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True, text=True)
         if built.returncode != 0:
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
             return 127
-        run = subprocess.run([str(build / TEST)])
-        print(f"mutant {name}: the test {'fails (killed)' if run.returncode else 'passes (survives)'}")
-        return run.returncode
+        try:
+            rc = subprocess.run([str(build / test)], timeout=HANG).returncode
+        except subprocess.TimeoutExpired:
+            print(f"FAIL: mutant {name}: {test} hung past {HANG} s")
+            rc = 124
+        print(f"FAIL: mutant {name}: {test} fails (killed)" if rc else f"mutant {name}: {test} passes (survives)")
+        return rc
     finally:
         for f, text in saved.items():
             f.write_text(text)
-        subprocess.run(["cmake", "--build", str(build), "--target", TEST, "-j", "4"], capture_output=True)
+        subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True)
 
 
 if __name__ == "__main__":

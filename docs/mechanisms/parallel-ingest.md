@@ -44,6 +44,19 @@ the group).
 - `drain_builds()`, before a checkpoint's capture: every frozen buffer built and installed, with
   the same answers. Without an executor both run the serial flush (`refresh()`).
 
+Neither publishes a view or schedules a merge, as the group's `refresh()` at `flush_owed` did:
+views change at the checkpoint's finish (rule 7), merges are scheduled at its `commit()` and
+publish there or at the chores (design, "The group's driver").
+
+## Calls from inside a build
+
+A build marks its thread, and each of its runs' threads, with the index's build signal
+(`build_mark`, a thread-local the index's moves keep valid). From a marked thread, `close()`,
+`clear_buffer()`, `flush()` (so `refresh()` and `commit()`), `rotate()`, `drain_builds()` and
+`install_built()` throw `std::logic_error` before they change or wait for anything: each would
+wait for the build it runs in. From the writer, `close()` waits for a worker's running build
+(`drop_builds()`), then removes its files.
+
 ## The group's park
 
 The chore item that got `wait` returns `step::build_wait` after reading the finished count

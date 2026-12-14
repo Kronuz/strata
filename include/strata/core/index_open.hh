@@ -81,9 +81,10 @@ basic_index<Layout>::~basic_index() {
 
 template <class Layout>
 void basic_index<Layout>::close() {
-	// Refused inside a flush or a scan's callback before anything is reset, and before the
-	// lease: a flush's run thread may call it, and a refusal changes nothing.
-	require_buffers_unpinned();
+	// Refused inside a build or a scan's callback before anything is reset, and before the
+	// lease: a build's run thread may call it, and a refusal changes nothing. A build a worker
+	// runs is awaited (end_merges), not refused.
+	require_outside_builds();
 	if (scanning_) { throw std::logic_error("strata: the index was closed inside a scan's callback"); }
 	const writer_scope leased{*this};
 	if (closing()) { throw index_fenced("strata: the index is closing"); }
