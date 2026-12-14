@@ -173,9 +173,28 @@ void basic_index<Layout>::run_build(const buffer& b, build_job& j, const build_e
 		j.out.clear();
 		j.files.clear();
 		j.charges.clear();
+		try {
+			discard_outputs(*env.io, j);  // the space returns now; the rerun removes them again
+		} catch (...) {
+		}
 		j.state.store(build_job::failed, std::memory_order_release);
 	}
 	j.state.notify_all();
+}
+
+template <class Layout>
+void basic_index<Layout>::discard_outputs(kronuz::journal::IO& io, const build_job& j) {
+	for (const std::uint64_t id : j.ids) {
+		io.remove(index_detail::segment_name(id));
+		io.remove(index_detail::spill_name(id));
+	}
+}
+
+template <class Layout>
+void basic_index<Layout>::clear_attempt(build_job& j) {
+	discard_outputs(*io_, j);
+	sync_dir();
+	j.error = nullptr;
 }
 
 template <class Layout>
@@ -186,8 +205,7 @@ void basic_index<Layout>::await_build(const buffer& b) {
 		if (s == build_job::built) { return; }
 		if (s == build_job::failed) {
 			// The retry, with the freeze's ids: the partial files' removal is durable first.
-			sync_dir();
-			j.error = nullptr;
+			clear_attempt(j);
 			j.state.store(build_job::queued, std::memory_order_relaxed);
 			s = build_job::queued;
 		}
@@ -288,7 +306,7 @@ auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through) -> rota
 		// The retry after resume(): on the writer, as a synchronous caller runs a queued build.
 		const buffer& b = *frozen_.front();
 		if (b.job->state.load(std::memory_order_acquire) == build_job::failed && b.job->reported) {
-			b.job->error = nullptr;
+			guarded([&] { clear_attempt(*b.job); });
 			b.job->reported = false;
 			b.job->state.store(build_job::running, std::memory_order_relaxed);
 			run_build(b, *b.job, build_env_now());

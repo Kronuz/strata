@@ -410,6 +410,8 @@ static void build_enospc() {
 					stalled = true;
 					CHECK(peek::frozen(par.ix) >= 1);
 					CHECK(peek::ids(par.ix, 0) == failed_ids);  // the retry keeps its ids
+					// A name the failed attempt left (a create that failed may): the rerun removes it.
+					par.io.create_exclusive(index_detail::segment_name(failed_ids.front())).reset();
 					continue;  // the host's resume(): the next rotate retries
 				}
 				CHECK(r == rotation::ready);
@@ -428,6 +430,37 @@ static void build_enospc() {
 	const std::uint64_t ha = serial.commit(), hb = par.commit();
 	if (ha != hb) { std::fprintf(stderr, "FAIL: build_enospc: the index differs from the serial run\n"); }
 	CHECK(ha == hb);
+}
+
+// The writer's own rerun (a commit after one whose build failed) reuses the freeze's ids: a name
+// the failed attempt left under them is removed first, and the commit equals the serial run's.
+static void build_leftover() {
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = 98;
+	side twin(false, o), s(false, o);
+	const transaction first = tx({add("Q1", "a"), add("Q2", "b")}), second = tx({add("Q3", "c"), replace("Q1", "d")});
+	CHECK(twin.apply(first).result == verdict::accepted && s.apply(first).result == verdict::accepted);
+	(void)twin.commit();
+	(void)s.commit();
+	CHECK(twin.apply(second).result == verdict::accepted && s.apply(second).result == verdict::accepted);
+	const std::uint64_t want = twin.commit();
+	s.fs.add_fault({fl::op::write, 1, ENOSPC});
+	bool space = false;
+	try {
+		s.ix.commit();
+	} catch (const std::system_error& e) {
+		space = e.code().value() == ENOSPC;
+	}
+	CHECK(space && !s.ix.fenced() && peek::frozen(s.ix) == 1);
+	if (!space || peek::frozen(s.ix) != 1) { return; }
+	s.io.create_exclusive(index_detail::segment_name(peek::ids(s.ix, 0).front())).reset();
+	try {
+		if (s.commit() != want) { std::fprintf(stderr, "FAIL: build_leftover: the index differs from the serial run\n"); ++failures; }
+	} catch (const std::exception& e) {
+		std::fprintf(stderr, "FAIL: build_leftover: the rerun failed: %s\n", e.what());
+		++failures;
+	}
 }
 
 // N4 by value: a frozen buffer's storage reservation ends at its install, so the active buffer's
@@ -582,6 +615,7 @@ int main() {
 	CHECK(sealed_commits > 0 && covered_seals > 0);
 	memory_bound();
 	build_enospc();
+	build_leftover();
 	storage_reservation();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
 	xapiand_binding();

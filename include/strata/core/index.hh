@@ -1580,6 +1580,7 @@ private:
 	// the seal's freeze number e_P. settle_builds(false, e_P) installs its buffers; commit_sealed()
 	// then writes its edit (none when a later edit covers it, rule 5) and finishes: the cut at P
 	// published (rule 7), merges finished meanwhile published (rule 6), retain and reclaim.
+	struct sealed_segment;
 	struct seal_state;
 	std::uint64_t seal();
 	void commit_sealed(std::uint64_t e);
@@ -2867,6 +2868,11 @@ private:
 	// its plan, on any thread once claimed. A failure removes the partial files and leaves the
 	// state failed with its error; the writer makes the removal durable before it retries.
 	static void run_build(const buffer& b, build_job& j, const build_env& env) noexcept;
+	// Removes every file a build of `j` may have left under the freeze's ids (a create that failed
+	// may leave its name; a missing name is a success). The rerun calls it before reusing them.
+	static void discard_outputs(kronuz::journal::IO& io, const build_job& j);
+	// A failed build made ready to rerun with the freeze's ids: its names removed, durably.
+	void clear_attempt(build_job& j);
 	build_env build_env_now() const { return {io_, opts_.budget, configured_structures(), load_, inverting(), built_.get()}; }
 	// Claims and runs the build on this thread if it is queued, else waits on its word while a
 	// worker runs it (never through the executor's wait: parallel-ingest "Waits", R2).

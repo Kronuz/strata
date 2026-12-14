@@ -20,6 +20,7 @@ FLUSH = "include/strata/core/index_flush.hh"
 BUFFER = "include/strata/core/index_buffer.hh"
 OPEN = "include/strata/core/index_open.hh"
 COMMIT = "include/strata/core/index_commit.hh"
+GROUP = "include/strata/group/group.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
 
@@ -42,6 +43,10 @@ MUTANTS = {
     "stall-off": [(FLUSH, "\tif (frozen_.empty()) { return false; }\n\tconst std::uint64_t limit", "\tif (true) { return false; }\n\tconst std::uint64_t limit")],
     # A failed build's retry takes a new id (the serial run's segment ids differ).
     "retry-new-id": [(FLUSH, "\t\t\tb.job->reported = false;\n", "\t\t\tb.job->reported = false;\n\t\t\tb.job->ids.front() = cur_.next_segment++;\n")],
+    # A failed build's rerun keeps what the failed attempt left under the freeze's ids (EEXIST).
+    "leftover-kept": [(FLUSH, "\tdiscard_outputs(*io_, j);\n\tsync_dir();\n", "\tsync_dir();\n")],
+    # A closed group keeps its index's build notifier (its heap past the bound).
+    "notifier-kept": [(GROUP, "\t\tgroup_access<layout>::clear(built_);\n\t\tbuilt_.reset();\n", "")],
     # A failed build stalls nothing: it is installed as if built.
     "failure-ignored": [(FLUSH, "\t\tif (s == build_job::failed) { return true; }\n\t\tif (s != build_job::built) { return false; }",
                          "\t\tif (s == build_job::failed) { frozen_.front()->job->state.store(build_job::built); }\n\t\telse if (s != build_job::built) { return false; }")],
@@ -84,7 +89,7 @@ MUTANTS = {
     "install-seal-late": [(FLUSH, "\t\ttake(tag);\n", "")],
 }
 # The test each mutant's failure shows in, when not TEST.
-TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test"}
+TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test"}
 
 
 def main():
@@ -99,15 +104,16 @@ def main():
         print(f"no mutant {name!r}", file=sys.stderr)
         return 127
     test = TESTS.get(name, TEST)
-    saved = {}
+    saved, mutated = {}, {}
     try:
         for path, old, new in MUTANTS[name]:
             f = ROOT / path
-            text = saved.setdefault(f, f.read_text())
+            text = mutated.get(f) or saved.setdefault(f, f.read_text())  # a second edit of a file applies on the first
             if text.count(old) != 1:
                 print(f"mutant {name}: {path} does not hold its text once", file=sys.stderr)
                 return 127
-            f.write_text(text.replace(old, new))
+            mutated[f] = text.replace(old, new)
+            f.write_text(mutated[f])
         built = subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True, text=True)
         if built.returncode != 0:
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
