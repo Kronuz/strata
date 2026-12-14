@@ -90,7 +90,7 @@ def main():
             rc = subprocess.run([str(build / test)], timeout=HANG).returncode
         except subprocess.TimeoutExpired:
             print(f"FAIL: mutant {name}: {test} hung past {HANG} s")
-            rc = 124
+            rc = 3  # not 124, which a job reads as its own timeout
         print(f"FAIL: mutant {name}: {test} fails (killed)" if rc else f"mutant {name}: {test} passes (survives)")
         return rc
     finally:
