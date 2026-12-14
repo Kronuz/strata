@@ -343,7 +343,7 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 	std::map<std::string, std::string> at_seal;
 	int left = 0;
 	bool covered = false;  // a bare commit covers it, and the serial run commits only there
-	int explained = 0;  // the first difference only: later ones follow from it
+	int explained = 0;  // the run stops at its first difference: later ones follow from it
 	const auto complete = [&](int i) {
 		par.complete(*seal);
 		const bool same = same_at_seal(at_seal, par.fs);
@@ -355,6 +355,7 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 		seal.reset();
 	};
 	for (int i = 0; i < 300; ++i) {
+		if (explained) { return; }
 		const transaction t = random_entry(rs, keyed);
 		(void)random_entry(rp, keyed);
 		const verdict a = serial.apply(t), b = par.apply(t);
@@ -401,6 +402,7 @@ static void identity(std::uint64_t seed, bool keyed, std::size_t runs) {
 			}
 		}
 	}
+	if (explained) { return; }
 	if (seal && covered) {
 		const std::uint64_t ha = serial.commit(), hb = par.commit();
 		CHECK(ha == hb);
