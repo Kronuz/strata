@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -41,6 +42,8 @@ std::string what(std::exception_ptr e) {
 	if (!e) { return "no error"; }
 	try {
 		std::rethrow_exception(e);
+	} catch (const cs::rejected& x) {
+		return std::string(x.what()) + " (reason " + std::to_string(int(x.reason)) + ")";
 	} catch (const std::exception& x) {
 		return x.what();
 	} catch (...) {}
@@ -159,8 +162,8 @@ group_type::config config() {
 	c.options.admission = admission;
 	c.options.limits.command_bytes = 4096;
 	c.options.limits.rpc_bytes = 8192;
-	c.options.limits.log_bytes = 64 * 1024;
-	c.options.limits.log_entries = 64;
+	c.options.limits.log_bytes = 1 << 20;  // 1,024 entries between checkpoints, as a host's are thousands
+	c.options.limits.log_entries = 1024;
 	c.options.limits.control_entries = 4;
 	c.options.limits.rpc_entries = 8;
 	c.options.timing = cs::Timing{20, 40, 100, 200, 60000};
@@ -286,32 +289,57 @@ int main(int argc, char** argv) {
 	const auto t0 = steady::now();
 	const double main0 = cpu_s(CLOCK_THREAD_CPUTIME_ID), proc0 = cpu_s(CLOCK_PROCESS_CPUTIME_ID);
 	const std::uint64_t idle0 = idle_passes;
-	std::vector<std::pair<std::size_t, std::shared_ptr<started<sg::answer>>>> flying;
+	std::vector<std::tuple<std::size_t, std::size_t, std::shared_ptr<started<sg::answer>>>> flying;
 	std::shared_ptr<started<cs::CheckpointPublished>> k;
-	std::size_t next = 0, acked = 0, committed_at = 0, checkpoints = 0;
+	std::size_t next = 0, acked = 0, committed_at = 0, checkpoints = 0, full = 0;
+	// A full log answers LogFull: as a host does, the range is proposed again once a checkpoint
+	// published (Xapiand's propose_entry), and `full` counts those refusals.
+	std::vector<std::pair<std::size_t, std::size_t>> again;  // (first, count)
+	bool log_full = false;
 	auto checkpoint_done = [&] {
 		if (!k || !k->done) { return; }
 		if (k->error) { die("checkpoint: " + what(k->error)); }
 		++checkpoints;
+		log_full = false;
 		k.reset();
 	};
+	auto propose = [&](std::size_t first, std::size_t count) {
+		flying.emplace_back(first, count, start(loop_ref, g->propose("D|" + std::to_string(first) + "|" + std::to_string(count))));
+	};
 	while (acked < n) {
-		while (next < n && flying.size() < 16) {
+		while (!log_full && !again.empty() && flying.size() < 16) {
+			propose(again.back().first, again.back().second);
+			again.pop_back();
+		}
+		while (!log_full && next < n && flying.size() < 16) {
 			const std::size_t count = std::min(per_entry, n - next);
-			flying.emplace_back(count, start(loop_ref, g->propose("D|" + std::to_string(next) + "|" + std::to_string(count))));
+			propose(next, count);
 			next += count;
 		}
 		pump();
 		std::erase_if(flying, [&](auto& f) {
-			if (!f.second->done) { return false; }
-			if (f.second->error) { die("propose: " + what(f.second->error)); }
-			const auto& v = f.second->value->applied;
-			if (!v || v->result != strata::verdict::accepted || v->docids.size() != f.first) { die("an entry was not accepted whole"); }
-			acked += f.first;
+			auto& [first, count, s] = f;
+			if (!s->done) { return false; }
+			if (s->error) {
+				try {
+					std::rethrow_exception(s->error);
+				} catch (const cs::rejected& r) {
+					if (r.reason != cs::RejectReason::LogFull) { die("propose: " + what(s->error)); }
+				} catch (...) {
+					die("propose: " + what(s->error));
+				}
+				++full;
+				log_full = true;
+				again.emplace_back(first, count);
+				return true;
+			}
+			const auto& v = s->value->applied;
+			if (!v || v->result != strata::verdict::accepted || v->docids.size() != count) { die("an entry was not accepted whole"); }
+			acked += count;
 			return true;
 		});
 		checkpoint_done();
-		if (!k && acked >= committed_at + commit_every && acked < n) {
+		if (!k && (log_full || acked >= committed_at + commit_every) && acked < n) {
 			committed_at = acked;
 			k = start(loop_ref, g->checkpoint());
 		}
@@ -339,8 +367,8 @@ int main(int argc, char** argv) {
 	exec.reset();
 	const double teardown_s = since(t_down);
 
-	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f\n",
-		label.c_str(), n, threads, per_group, per_entry, commit_every, checkpoints, double(n) / wall, wall, main_cpu, main_cpu / wall, proc_cpu - main_cpu, (proc_cpu - main_cpu) / wall,
+	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu log_full=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f\n",
+		label.c_str(), n, threads, per_group, per_entry, commit_every, checkpoints, full, double(n) / wall, wall, main_cpu, main_cpu / wall, proc_cpu - main_cpu, (proc_cpu - main_cpu) / wall,
 		(unsigned long long)idle, setup_s, teardown_s);
 	return 0;
 }
