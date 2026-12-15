@@ -704,8 +704,10 @@ struct group_access {
 	// The seal's builds, taken on the writer after seal(): a checkpoint waits off the writer until
 	// every one ended (built or failed), reading only their states (parallel-ingest "Waits").
 	using build_handle = std::shared_ptr<const typename index::build_job>;
+	// None without an executor: nothing else runs a queued build, so item 2 runs them (serial).
 	static std::vector<build_handle> seal_builds(const index& ix, std::uint64_t e) {
 		std::vector<build_handle> out;
+		if (!ix.build_group_) { return out; }
 		for (const auto& b : ix.frozen_) {
 			if (b->job->freeze_number <= e) { out.push_back(b->job); }
 		}

@@ -107,6 +107,8 @@ it queues item 2 at the chore's back, behind the ranges queued meanwhile. Item 2
 `rotate()` or a synchronous `flush()` installed first), and its claim loop finds nothing queued.
 The wait takes no cancel token: the serializer (`checkpoints_`) stays held until the seal
 commits, so one seal is pending at most; a cancel reaches only the publication.
+Without an executor item 1 takes no handles: nothing else runs a queued build, so item 2 queues
+at once and runs the seal's builds itself, the serial path.
 
 | Item 2 \ event | a later buffer's build ends first | the seal's build ends on a worker | the seal's build ends on JC | the seal's build fails | entry applied, freeze above e_P | cancel | fence | damage | close | `drop_builds` | power cut |
 |---|---|---|---|---|---|---|---|---|---|---|---|
