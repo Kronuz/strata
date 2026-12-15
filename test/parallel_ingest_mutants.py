@@ -23,6 +23,7 @@ COMMIT = "include/strata/core/index_commit.hh"
 CHECKPOINT = "include/strata/core/index_checkpoint.hh"
 MERGE = "include/strata/core/index_merge.hh"
 GROUP = "include/strata/group/group.hh"
+CATALOG_PIN = "include/strata/core/catalog_pin.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
 
@@ -143,8 +144,23 @@ MUTANTS = {
     # The notifier fires from the worker's task, not run_build's end: a seal build the writer ran
     # wakes no waiting checkpoint (group_build_wait seal-on-jc).
     "notifier-in-task": [(FLUSH, "\tenv.owner->ended();  // wherever it ran: a worker, or the writer (parallel-ingest \"Waits\")\n", ""),
-                         (FLUSH, "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t});", "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t\tsig->ended();\n\t});")],    # D209: item 2 commits a seal an image install voided, publishing its bundle older than the image.
+                         (FLUSH, "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t});", "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t\tsig->ended();\n\t});")],
+    # D209: item 2 commits a seal an image install ended, publishing its bundle older than the image.
     "item2-commits-void": [(GROUP, "\t\t\tif (group_access<layout>::seal_void(*ix_, out.sealed)) {", "\t\t\tif (false) {")],
+    # L1: a build's end wakes the waiting checkpoint with the caller scheduler's own-thread post, from
+    # the builder's thread (TSan: group_build_wait inline checkpoint; BUILD_DIR is a TSan build).
+    "wake-posts": [(GROUP, "\t\tif (sealing) { strata::wake(sealing->home, sealing->handle); }", "\t\tif (sealing) { sealing->home.post(sealing->handle); }")],
+    # L1's class: a build's end kicks the chore by spawning on it from the builder's thread (TSan).
+    "kick-spawns": [(GROUP, "\t\tif (!chore_.post_call(&start_drain, this)) { task::spawn(chore_, drain()); }", "\t\ttask::spawn(chore_, drain());")],
+    # L1's class: an open's delivery, on a pool thread, posts to the waiter's scheduler (TSan).
+    "deliver-posts": [(CATALOG_PIN, "\t\t\t\twake(sched, h);  // from the thread that ended the transition", "\t\t\t\tsched.post(h);")],
+    # L2/DU11: the install leaves the pending seals, so one whose item 2 a damaged replica refused
+    # stays pending and holds every later merge's publication (rule 6).
+    "install-leaves-seal": [(CHECKPOINT, "\t\tseals_.clear();\n", "")],
+    "install-leaves-seal-group": [(CHECKPOINT, "\t\tseals_.clear();\n", "")],
+    # L3: drop_builds fails the queued builds without firing the notifier: the checkpoint waiting for
+    # the seal's builds is never woken by the install that dropped them.
+    "drop-no-notify": [(FLUSH, "\t\t\tbuilt_->ended();  // a checkpoint waiting for it looks again\n", "")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
@@ -155,7 +171,10 @@ TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush
          "open-scan-off": "parallel_ingest_crash_test enospc", "item2-claims": "group_build_wait_test checkpoint",
          "wait-any-build": "group_build_wait_test later-first", "wait-cancels": "group_build_wait_test cancel",
          "notifier-in-task": "group_build_wait_test seal-on-jc",
-         "item2-commits-void": "group_install_bundle_test seal"}
+         "item2-commits-void": "group_install_bundle_test seal", "wake-posts": "group_build_wait_test inline checkpoint",
+         "kick-spawns": "group_build_wait_test inline after-park", "deliver-posts": "catalog_post_lifetime_test",
+         "install-leaves-seal": "parallel_ingest_crash_test install-orphan", "install-leaves-seal-group": "group_install_bundle_test seal-damage",
+         "drop-no-notify": "group_install_bundle_test seal"}
 
 
 def main():

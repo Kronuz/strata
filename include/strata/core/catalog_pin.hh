@@ -152,7 +152,7 @@ void catalog<Index, H>::deliver(waiter* list, std::uint64_t gen, const std::exce
 			const std::coroutine_handle<> h = w->h;
 			const task::scheduler_ref sched = w->sched;
 			if (sched) {
-				sched.post(h);
+				wake(sched, h);  // from the thread that ended the transition
 			} else {
 				h.resume();
 			}

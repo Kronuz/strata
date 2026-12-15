@@ -701,9 +701,13 @@ struct group_access {
 		return ix.settle_builds(false, e);
 	}
 	static void commit_sealed(index& ix, std::uint64_t e) { ix.commit_sealed(e); }
-	// An image install superseded the seal (D209): item 2 drops it (commit_sealed writes nothing)
-	// and publishes no bundle.
-	static bool seal_void(index& ix, std::uint64_t e) { return ix.sealed(e).voided; }
+	// An image install ended the seal (D209): no seal pending at e, so item 2 commits and
+	// publishes nothing.
+	static bool seal_void(const index& ix, std::uint64_t e) {
+		return std::none_of(ix.seals_.begin(), ix.seals_.end(), [&](const auto& s) { return s->freeze_number == e; });
+	}
+	// The seals pending: one at most outside a checkpoint's two items.
+	static std::size_t seals_pending(const index& ix) noexcept { return ix.seals_.size(); }
 	// The seal's builds, taken on the writer after seal(): a checkpoint waits off the writer until
 	// every one ended (built or failed), reading only their states (parallel-ingest "Waits").
 	using build_handle = std::shared_ptr<const typename index::build_job>;

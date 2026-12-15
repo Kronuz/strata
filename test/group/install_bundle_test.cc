@@ -12,14 +12,29 @@
 // waits for the flight's release and retries, and the next flight installs: within two flights.
 // seal (D209; parallel-ingest "Item 2's lifecycle", the image-install column): a replica's
 // checkpoint waits off the chore for its seal's builds, held queued on its executor, while the
-// others checkpoint past it. Healed, it installs the leader's image, which voids the pending seal
+// others checkpoint past it. Healed, it installs the leader's image, which ends the pending seal
 // and drops its builds: the waiting item 2 wakes, commits nothing and publishes no bundle, and the
 // serializer goes (the replica's next checkpoint publishes). Its digest equals the others'.
-// `group_install_bundle_test [restart|busy|seal]`.
+// seal-damage (D209, the damage column): as seal, but an apply meets damage while the checkpoint
+// waits; the builds then end and the damaged replica refuses item 2 (replica_damaged), its seal
+// pending. The repair's install ends the seal: none is pending after it, and merges that finish
+// after the repair publish at the replica's next checkpoint (rule 6's gate opens).
+// `group_install_bundle_test [restart|busy|seal|seal-damage]`.
 #include "world.hh"
 
 #include <cstdio>
 #include <string>
+
+namespace strata {
+// A merge of every segment into one, posted and not awaited (seal-damage).
+struct index_test_access {
+	template <class Ix>
+	static void start_merge(Ix& ix) {
+		const typename Ix::writer_scope leased{ix};
+		ix.run_merges([&](std::vector<merge_policy::candidate> c) { return ix.opts_.policy.find_forced_merges(std::move(c), 1); }, false, true);
+	}
+};
+}  // namespace strata
 
 namespace {
 
@@ -238,7 +253,7 @@ void seal(std::uint64_t seed) {
 	w.isolated.clear();
 	for (int i = 0; i < 400000 && !k->done; ++i) { w.step(); }
 	check(x.p->g->installs() >= 1, "the replica installs the leader's image while its checkpoint waits");
-	check(k->done && !k->error && k->value, "the waiting checkpoint answers once the install voided its seal: " + what(k->error));
+	check(k->done && !k->error && k->value, "the waiting checkpoint answers once the install ended its seal: " + what(k->error));
 	check(!x.fenced(), "the replica is not fenced: " + (x.fenced() ? x.fence_reason() : std::string()));
 	const auto at = x.p->g->installed_at();
 	if (k->value) { check(k->value->through == at, "it publishes no bundle of its own: answers the image's " + std::to_string(at) + ", not " + std::to_string(k->value->through)); }
@@ -251,6 +266,80 @@ void seal(std::uint64_t seed) {
 	check(again->done && !again->error && again->value && again->value->through > at, "the serializer went: the replica's next checkpoint publishes past the image: " + what(again->error));
 	std::printf("%s: seal waited with %zu builds held; image at %llu (bundle before %llu); next checkpoint %llu\n", context.c_str(), held, ull(at), ull(before),
 		ull(again->value ? again->value->through : 0));
+	if (check(w.settle(), "the cluster settles")) { same_digests(w); }
+}
+
+template <class L>
+std::size_t seals_pending(strata::basic_index<L>& ix) {
+	return strata::group_access<L>::seals_pending(ix);
+}
+bool damaged_answer(const std::exception_ptr& e) {
+	try {
+		if (e) { std::rethrow_exception(e); }
+	} catch (const sg::replica_damaged&) {
+		return true;
+	} catch (...) {}
+	return false;
+}
+
+void seal_damage(std::uint64_t seed) {
+	context = "seal-damage, seed " + std::to_string(seed);
+	world w(3, seed);
+	std::mt19937_64 gen(seed);
+	if (!check(w.settle(), "the cluster settles") || !check(write_n(w, gen, 6) && w.settle(), "writes reach every replica")) { return; }
+	auto* l = w.leader();
+	if (!check(l, "a leader")) { return; }
+	auto& x = *w.nodes.at(l->id % 3 + 1);
+	auto& ex = x.p->g.builds();
+	ex.hold = true;
+	if (!check(write_n(w, gen, 2) && w.settle(), "writes the seal freezes")) { return; }
+	auto k = start(x.p->loop_ref(), x.p->g->checkpoint());
+	for (int i = 0; i < 4000 && !k->done; ++i) { w.step(); }
+	if (!check(!k->done && !ex.held.empty(), "the checkpoint waits for its seal's held builds (" + std::to_string(ex.held.size()) + " held)")) { return; }
+	bool fired = false;
+	x.app.before_write = [&](const sg::entry&) {
+		if (!fired) {
+			fired = true;
+			throw strata::corrupt_index("test: a segment read at apply fails its checksum");
+		}
+	};
+	if (!check(write_n(w, gen, 1), "a write commits")) { return; }
+	for (int i = 0; i < 40000 && !x.p->g->damaged(); ++i) { w.step(); }
+	if (!check(fired && x.p->g->damaged(), "the apply's damage marks the waiting replica damaged")) { return; }
+	ex.release();  // the seal's builds end: item 2 queues, and the damaged replica refuses it
+	for (int i = 0; i < 40000 && !k->done; ++i) { w.step(); }
+	check(k->done && damaged_answer(k->error), "the waiting checkpoint answers replica_damaged: " + what(k->error));
+	const auto refused = seals_pending(x.p->g.index());
+	x.app.before_write = {};
+	for (auto& [id, y] : w.nodes) {  // a bundle past the damaged replica's base, for its repair
+		if (y.get() == &x) { continue; }
+		auto c = start(y->p->loop_ref(), y->p->g->checkpoint());
+		for (int i = 0; i < 40000 && !c->done; ++i) { w.step(); }
+		if (!check(c->done && !c->error && c->value, "node " + std::to_string(id) + "'s checkpoint: " + what(c->error))) { return; }
+	}
+	for (int i = 0; i < 400000 && x.p->g->damaged(); ++i) { w.step(); }
+	if (!check(!x.p->g->damaged() && x.p->g->installs() >= 1 && w.settle(), "the repair installs the leader's image: damaged " + std::to_string(x.p->g->damaged()) + ", installs " +
+			std::to_string(x.p->g->installs()))) {
+		return;
+	}
+	const auto at = x.p->g->installed_at();
+	check(seals_pending(x.p->g.index()) == 0, "the repair's install ends the refused item 2's seal: " + std::to_string(seals_pending(x.p->g.index())) + " pending");
+	// Merges that finish after the repair publish at the replica's next checkpoint.
+	if (!check(write_n(w, gen, 24) && w.settle(), "writes after the repair")) { return; }
+	std::size_t started_merges = 0;
+	{
+		auto& ix = x.p->g.index();
+		strata::index_test_access::start_merge(ix);  // the sim runs one thread: the chore is idle between steps
+		started_merges = ix.merges_pending();
+	}
+	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
+	for (int i = 0; i < 40000 && !c->done; ++i) { w.step(); }
+	check(c->done && !c->error && c->value && c->value->through > at, "the replica's next checkpoint publishes past the image: " + what(c->error));
+	const auto left = x.p->g.index().merges_pending();
+	check(started_merges > 0, "merges finish after the repair: " + std::to_string(started_merges));
+	check(left == 0 && seals_pending(x.p->g.index()) == 0, "they publish at that checkpoint: " + std::to_string(left) + " of " + std::to_string(started_merges) + " pending");
+	std::printf("%s: item 2 refused with %zu seal pending; image at %llu; %zu merges after the repair, %zu pending after the next checkpoint (%llu)\n", context.c_str(), refused, ull(at),
+		started_merges, left, ull(c->value ? c->value->through : 0));
 	if (check(w.settle(), "the cluster settles")) { same_digests(w); }
 }
 
@@ -269,6 +358,11 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "seal") {
 		::setenv("STRATA_GROUP_BUILDS", "1", 1);  // the nodes' indexes on parallel ingest's path
 		for (std::uint64_t seed : {77, 3, 11}) { seal(seed); }
+		::unsetenv("STRATA_GROUP_BUILDS");
+	}
+	if (only.empty() || only == "seal-damage") {
+		::setenv("STRATA_GROUP_BUILDS", "1", 1);
+		for (std::uint64_t seed : {77, 3, 11}) { seal_damage(seed); }
 		::unsetenv("STRATA_GROUP_BUILDS");
 	}
 	std::printf("install-bundle%s%s: %s\n", only.empty() ? "" : " ", only.c_str(), failures ? "FAIL" : "ok");

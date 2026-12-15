@@ -10,6 +10,7 @@
 
 #include "task.hh"
 
+#include <coroutine>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -17,6 +18,14 @@
 #include <vector>
 
 namespace strata {
+
+// Resumes h on s from any thread (a builder, an executor's work, a chore waking a caller):
+// task's cross-thread entry, post_call, where s has it; inline_scheduler's post is its driving
+// thread's only. A heavy reference posts to s's heavy lane, and a scheduler with no post_call
+// takes post from any thread.
+inline void wake(task::scheduler_ref s, std::coroutine_handle<> h) {
+	if (s.heavy() || !s.post_call([](void* a) { std::coroutine_handle<>::from_address(a).resume(); }, h.address())) { s.post(h); }
+}
 
 // The class of a group's work, for an executor that schedules them apart: merges and the
 // engine's other background work, or segment builds, which foreground writes wait for.

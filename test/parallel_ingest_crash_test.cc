@@ -15,6 +15,9 @@
 //   (item 2 waiting) or built and not installed (item 2 queued): the seal goes void and commits
 //   nothing; cut at each mutation from the install through the next commit, the reopen reads the
 //   state before the seal, the image, or the image and the next commit's document.
+// - install_orphan_seal (D209, no cut): a seal whose item 2 never runs (a damaged replica refused
+//   it) ends at the repair's install, and merges that finish later publish (rule 6's gate opens);
+//   the control's item 2 committed its seal first.
 #define main parallel_ingest_main
 #include "parallel_ingest_test.cc"
 #undef main
@@ -343,8 +346,8 @@ static std::uint64_t image_source(fl::io& sio) {
 	return g;
 }
 
-// From the pending seal: its builds run (`built`) or stay queued; the install voids the seal and
-// drops the buffers; item 2 drops the void seal; then one document and the next commit.
+// From the pending seal: its builds run (`built`) or stay queued; the install ends the seal and
+// drops the buffers; item 2 finds no seal and commits nothing; then one document and the next commit.
 static void install_seal_rest(side& par, std::uint64_t e, bool built, fl::io& sio, std::uint64_t g, std::vector<std::string>* states, const std::vector<std::string>& keys) {
 	const auto builds = gaccess::seal_builds(par.ix, e);
 	if (states) { CHECK(!builds.empty() && !gaccess::ended(builds)); }
@@ -356,8 +359,8 @@ static void install_seal_rest(side& par, std::uint64_t e, bool built, fl::io& si
 		CHECK(gaccess::seal_void(par.ix, e));
 		states->push_back(state_of(par.ix, keys));
 	}
-	gaccess::commit_sealed(par.ix, e);  // item 2: drops the void seal, writes nothing
-	par.ex.run_all();                   // the dropped builds run nothing
+	CHECK(gaccess::seal_void(par.ix, e) && gaccess::seals_pending(par.ix) == 0);  // item 2: nothing to commit
+	par.ex.run_all();  // the dropped builds run nothing
 	CHECK(par.apply(tx({add("E1", "after")})).result == verdict::accepted);
 	(void)par.commit();
 	if (states) { states->push_back(state_of(par.ix, keys)); }
@@ -409,7 +412,65 @@ static void crash_install_seal() {
 	}
 }
 
-// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc|past-seal|install-seal]`: one case, or all.
+// A seal pending at the install, its item 2 run first (`item2_ran`) or never: no seal is pending
+// after the install, merges that finish meanwhile publish at the next checkpoints, and a merge
+// started after them is live after three commits. Counts merges still pending.
+static std::size_t orphan_seal_run(bool item2_ran) {
+	fl::filesystem sfs;
+	fl::io sio{sfs};
+	const std::uint64_t g = image_source(sio);
+	const auto keys = sealed_keys();
+	auto o = sealed_options(78);
+	o.policy.max_runs = 0;
+	o.policy.segments_per_tier = 2;
+	o.policy.max_merge_at_once = 2;
+	side par(true, o);
+	const std::uint64_t e = sealed_prefix(par, nullptr, nullptr, keys);
+	if (item2_ran) {
+		par.ex.run_all();
+		CHECK(gaccess::settle_seal(par.ix, e) == rotation::ready);
+		gaccess::commit_sealed(par.ix, e);
+	}
+	par.ix.install(sio, g);  // the repair's activation
+	const char* run = item2_ran ? "install_orphan_seal control" : "install_orphan_seal";
+	std::printf("%s: seals pending after the install %zu\n", run, gaccess::seals_pending(par.ix));
+	CHECK(gaccess::seals_pending(par.ix) == 0);
+	for (int round = 0; round < 6; ++round) {  // checkpoints, both items, with merges between
+		for (int i = 0; i < 6; ++i) { CHECK(par.apply(tx({add("K" + std::to_string(round * 10 + i), "v")})).result == verdict::accepted); }
+		const std::uint64_t e2 = gaccess::seal(par.ix);
+		par.ex.run_all();
+		CHECK(gaccess::settle_seal(par.ix, e2) == rotation::ready);
+		gaccess::commit_sealed(par.ix, e2);
+		par.ix.maybe_merge();
+		par.ex.run_all();
+	}
+	const std::uint64_t e3 = gaccess::seal(par.ix);  // its finish publishes what finished meanwhile
+	par.ex.run_all();
+	CHECK(gaccess::settle_seal(par.ix, e3) == rotation::ready);
+	gaccess::commit_sealed(par.ix, e3);
+	const std::size_t pending = par.ix.merges_pending();
+	peek::start_merge(par.ix);
+	const std::uint64_t id = peek::merge_id(par.ix);
+	par.ex.run_all();  // the merge finishes on the executor
+	for (int i = 0; i < 3; ++i) {
+		CHECK(par.apply(tx({add("Z" + std::to_string(i), "z")})).result == verdict::accepted);
+		(void)par.commit();
+	}
+	const bool live = id && peek::live_segment(par.ix, id);
+	std::printf("%s: seals pending %zu, merges pending after the last checkpoint %zu, a later merge (id %llu) live after 3 commits %d\n", run, gaccess::seals_pending(par.ix), pending,
+		(unsigned long long)id, int(live));
+	CHECK(gaccess::seals_pending(par.ix) == 0 && live);
+	par.ix.close();
+	return pending;
+}
+
+static void install_orphan_seal() {
+	const std::size_t control = orphan_seal_run(true);
+	const std::size_t orphan = orphan_seal_run(false);
+	CHECK(orphan <= control);
+}
+
+// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc|past-seal|install-seal|install-orphan]`: one case, or all.
 int main(int argc, char** argv) {
 	const std::string which = argc > 1 ? argv[1] : "";
 	if (which.empty() || which == "post-seal") { post_seal_unsynced(); }
@@ -417,6 +478,7 @@ int main(int argc, char** argv) {
 	if (which.empty() || which == "enospc") { build_enospc_crash(); }
 	if (which.empty() || which == "past-seal") { crash_past_seal(); }
 	if (which.empty() || which == "install-seal") { crash_install_seal(); }
+	if (which.empty() || which == "install-orphan") { install_orphan_seal(); }
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest_crash: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }

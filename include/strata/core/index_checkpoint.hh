@@ -77,13 +77,9 @@ void basic_index<Layout>::install(kronuz::journal::IO& source, std::uint64_t gen
 		segs_ = std::move(got);
 		index_ranges();
 		clear_buffer();
-		// Every pending seal describes the content replaced here: void, its share of it dropped (D209).
-		for (auto& s : seals_) {
-			auto v = std::make_unique<seal_state>();
-			v->freeze_number = s->freeze_number;
-			v->voided = true;
-			s = std::move(v);
-		}
+		// Every pending seal describes the content replaced here: it ends, its share of it dropped,
+		// whether or not its item 2 ever runs (D209).
+		seals_.clear();
 		if (permit_) { permit_.settle(); }
 		meta_ = theirs.metadata;
 		fields_ = theirs.fields;

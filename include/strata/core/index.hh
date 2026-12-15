@@ -3111,7 +3111,6 @@ private:
 		std::optional<std::vector<files::attribute>> attributes_owed;
 		std::optional<std::uint64_t> pending_pin, pending_unpin;
 		bool drop_pins = false;
-		bool voided = false;  // an install replaced the content it describes: it commits nothing (D209)
 	};
 	// The current log (manifest-log D1, D4): its descriptor while hot, its appender, the generation
 	// of its snapshot (0: none yet), its end and the edits it holds; a rollover is owed by the first

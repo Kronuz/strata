@@ -23,7 +23,9 @@
 // before the seal's build ends, and the reopened index holds every key.
 // fence: the seal's build blocks and the group fences: the checkpoint answers once it ends.
 // Loop and chore are blocking_schedulers on their own threads, so TSan sees every crossing.
-// `group_build_wait_test [after-park|before-park|checkpoint|close|later-first|seal-on-jc|cancel|fence]`.
+// `inline` first: loop and chore are inline_schedulers the test's thread drives while it waits, as
+// the A5 bench does; a build's end on the worker then reaches them only through post_call.
+// `group_build_wait_test [inline] [after-park|before-park|checkpoint|close|later-first|seal-on-jc|cancel|fence]`.
 #include "blob_app.hh"
 #include "host_io.hh"
 #include "oracle.hh"
@@ -117,11 +119,21 @@ std::shared_ptr<started<bool>> start(task::scheduler_ref on, task::task<void> wo
 	return start(on, wrap(std::move(work)));
 }
 
+// With `inline`, the test's thread drives loop and chore while it waits (never from inside them).
+std::function<void()> pump;
+thread_local bool pumping = false;
 bool until(const std::function<bool()>& done, double seconds = 20) {
 	const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
 	while (!done()) {
 		if (std::chrono::steady_clock::now() > end) { return false; }
-		std::this_thread::sleep_for(std::chrono::microseconds(200));
+		if (pump && !pumping) {
+			pumping = true;
+			pump();
+			pumping = false;
+			std::this_thread::sleep_for(std::chrono::microseconds(20));
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
 	}
 	return true;
 }
@@ -287,11 +299,13 @@ private:
 enum class mode { after_park, before_park, checkpoint, close, later_first, seal_on_jc, cancel, fence };
 const char* const mode_names[] = {"after-park", "before-park", "checkpoint", "close", "later-first", "seal-on-jc", "cancel", "fence"};
 
+bool inline_drive = false;
+
 void run(mode m) {
 	const bool before_park = m == mode::before_park;
 	const bool sealed = m == mode::checkpoint || m == mode::close;
 	const bool waiting = m >= mode::later_first;  // the seal's own build blocks or waits (item 2's states)
-	context = mode_names[int(m)];
+	context = std::string(inline_drive ? "inline " : "") + mode_names[int(m)];
 	fl::filesystem host_disk, dir;
 	fl::io dir_io{dir};
 	strata::byte_budget storage{std::uint64_t(1) << 30};
@@ -300,13 +314,23 @@ void run(mode m) {
 	gated_io io{dir_io, builds};
 
 	driven loop_t, chore_t;
+	task::inline_scheduler loop_i, chore_i;
+	const auto L = inline_drive ? task::scheduler_ref::of(loop_i) : loop_t.ref();
+	const auto C = inline_drive ? task::scheduler_ref::of(chore_i) : chore_t.ref();
+	if (inline_drive) {
+		pump = [&] {
+			loop_i.run();
+			chore_i.run();
+			loop_i.run();
+		};
+	}
 	j::InlineCompletion inline_io;
 	auto host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(host_disk), j::Identity{'B', 'W', 'H'}, j::HostOptions{1, turn_options});
-	auto lp = std::make_unique<sg::loop>(loop_t.ref(), j::completion_ref::of(inline_io), *host, 0, 3);
+	auto lp = std::make_unique<sg::loop>(L, j::completion_ref::of(inline_io), *host, 0, 3);
 	task::cancel_source stop;
 	std::atomic<bool> turns_done{false}, driver_done{false};
-	task::spawn(loop_t.ref(), host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done.store(true); });
-	task::spawn(loop_t.ref(), lp->run(stop.token()), [&](std::exception_ptr) { driver_done.store(true); });
+	task::spawn(L, host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done.store(true); });
+	task::spawn(L, lp->run(stop.token()), [&](std::exception_ptr) { driver_done.store(true); });
 	blob::index_type::options o;
 	o.keyed = true;
 	o.storage = &storage;
@@ -316,10 +340,11 @@ void run(mode m) {
 	o.buffer_share = m == mode::later_first ? 4096 : sealed || (waiting && m != mode::seal_on_jc) ? 16384 : 2048;
 	std::optional<blob::index_type> ix;
 	ix.emplace(group_type::open_index(io, o, {'b', 'w'}));
-	auto g = std::make_unique<group_type>(*lp, config(), io, *ix, app, chore_t.ref());
-	loop_t.begin();
-	chore_t.begin();
-	const auto L = loop_t.ref();
+	auto g = std::make_unique<group_type>(*lp, config(), io, *ix, app, C);
+	if (!inline_drive) {
+		loop_t.begin();
+		chore_t.begin();
+	}
 
 	// The first wait answer: before-park ends the blocked build there and returns once every
 	// posted build has run, its notifier too; after-park only counts it.
@@ -536,10 +561,13 @@ void run(mode m) {
 		check(until([&] { return c->done.load(); }) && c->error.empty(), "close: " + c->error);
 	}
 	stop.request(task::cancel_reason::shutdown);
-	loop_t.wake();
+	if (!inline_drive) { loop_t.wake(); }
 	check(until([&] { return turns_done && driver_done; }), "the loop stops");
-	loop_t.end();
-	chore_t.end();
+	if (!inline_drive) {
+		loop_t.end();
+		chore_t.end();
+	}
+	pump = nullptr;
 	sg::before_park = nullptr;
 	sg::seal_wait_hook = nullptr;
 	g.reset();
@@ -551,7 +579,12 @@ void run(mode m) {
 }  // namespace
 
 int main(int argc, char** argv) {
-	const std::string which = argc > 1 ? argv[1] : "";
+	int a = 1;
+	if (argc > a && std::string(argv[a]) == "inline") {
+		inline_drive = true;
+		++a;
+	}
+	const std::string which = argc > a ? argv[a] : "";
 	if (which.empty() || which == "after-park") { run(mode::after_park); }
 	if (which.empty() || which == "before-park") { run(mode::before_park); }
 	if (which.empty() || which == "checkpoint") { run(mode::checkpoint); }

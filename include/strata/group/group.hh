@@ -905,7 +905,13 @@ private:
 			if (running_ || stalled_ || build_parked_ || hold_.load() || installing_.load() || queue_.empty()) { return; }
 			running_ = true;
 		}
-		task::spawn(chore_, drain());
+		// Any thread (a build's end kicks from its builder): the drain starts on the chore, which
+		// running_ keeps from tearing down first.
+		if (!chore_.post_call(&start_drain, this)) { task::spawn(chore_, drain()); }
+	}
+	static void start_drain(void* self) {
+		auto* g = static_cast<group*>(self);
+		task::spawn(g->chore_, g->drain());
 	}
 	// A build ended, on the thread that ended it: a parked item and a waiting checkpoint look again.
 	void build_done() {
@@ -915,7 +921,7 @@ private:
 			build_parked_ = false;
 			sealing = std::exchange(seal_waiter_, nullptr);
 		}
-		if (sealing) { sealing->home.post(sealing->handle); }
+		if (sealing) { strata::wake(sealing->home, sealing->handle); }
 		kick();
 	}
 	// A checkpoint between its items, off the chore: resumes after a build's end once the seal's
@@ -1322,9 +1328,8 @@ private:
 	// waits for the one-item form.
 	std::function<step()> complete_work(bundle& b, made_checkpoint& out) {
 		return [this, &b, &out] {
-			// An image installed while the seal was pending: the newer image wins (D209).
+			// An image installed while the seal was pending ended it: the newer image wins (D209).
 			if (group_access<layout>::seal_void(*ix_, out.sealed)) {
-				group_access<layout>::commit_sealed(*ix_, out.sealed);  // drops it, writes nothing
 				out.voided = true;
 				return step::done;
 			}

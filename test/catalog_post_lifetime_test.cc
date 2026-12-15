@@ -3,6 +3,8 @@
 // thread closes the scheduler, destroys the frame and destroys the scheduler. `abandon` waits for the post,
 // so the scheduler outlives it. Handshakes only, no sleeps; run under ASan (a post into the freed scheduler)
 // and TSan. docs/mechanisms/catalog-delivery.md has the waiter states.
+// inline: the waiter suspends on an inline_scheduler the test's thread drives, and the open delivers on a
+// WorkPool thread: the resume crosses through post_call (its inbox), never the scheduler's own-thread post.
 #include "catalog_world.hh"
 #include "strata/core/work_pool_executor.hh"
 
@@ -15,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace {
 
@@ -146,11 +149,42 @@ void a_delivery_never_posts_to_a_torn_down_scheduler(bool fail) {
 	gate_sched::gate = nullptr;
 }
 
+void a_delivery_to_an_inline_scheduler_crosses_threads() {
+	std::atomic<bool> suspended{false};
+	hooked hk;
+	PW w(1, 1, false, true, hk.hook());
+	w.tweak = [&](cat_t::host& h) {
+		h.resolve = [&suspended, inner = std::move(h.resolve)](const cat_t::opening& op) {
+			while (!suspended.load()) { std::this_thread::yield(); }
+			return inner(op);
+		};
+	};
+	w.remake(0, 0, hk.hook());
+	task::inline_scheduler s;
+	int got = 0;
+	task::task<void> t = pinner(w.cat.get(), &got);
+	{
+		const task::running_on on(task::scheduler_ref::of(s));
+		t.handle().resume();
+	}
+	CHECK(got == 0 && w.cat->waiters_of(0) == 1);
+	suspended = true;
+	for (int i = 0; i < 20'000'000 && got == 0; ++i) {
+		s.run();  // the test's thread drives it while the pool thread delivers
+		std::this_thread::yield();
+	}
+	CHECK(got == 1);
+	t = task::task<void>{};
+	w.cat->wait_chores();
+	CHECK(cat_t::pins_of(w.cat->word_of(0)) == 0);
+}
+
 }  // namespace
 
 int main() {
 	a_delivery_never_posts_to_a_torn_down_scheduler(false);
 	a_delivery_never_posts_to_a_torn_down_scheduler(true);
+	a_delivery_to_an_inline_scheduler_crosses_threads();
 	if (failures) {
 		std::fprintf(stderr, "catalog_post_lifetime: %d failure(s)\n", failures);
 		return 1;
