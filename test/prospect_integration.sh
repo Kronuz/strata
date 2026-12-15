@@ -1,6 +1,8 @@
 #!/bin/bash
-# prospect against this strata checkout: prospect's ctest, then churn and dump output identical to
-# prospect on strata at MAIN, at flush threads 1 and 2 (the µs column dropped).
+# prospect against this strata checkout and against strata at MAIN, built alike: every target and
+# test that fails only against this checkout fails the run (one failing against both is listed as
+# prospect's, not this checkout's); then churn and dump output identical to MAIN's, at flush
+# threads 1 and 2 (the µs column dropped).
 # Usage: test/prospect_integration.sh PROSPECT MAIN [OUT]; run from this checkout's root.
 # As a job: --ref prospect=../prospect@BRANCH --ref main=main, then "$JOB_REF_PROSPECT" "$JOB_REF_MAIN".
 set -u
@@ -26,11 +28,30 @@ cfg() {
 	done
 	cmake -S "$P" -B "$OUT/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_STRATA="$2" ${pins[@]+"${pins[@]}"} > "$OUT/$1-config.log" 2>&1
 }
-# A failed build prints its first errors: the logs stay under OUT.
-failed() { echo "prospect build against $2 failed"; grep -h -m 20 -E "error:|Error" "$OUT/$1"-*.log | head -20; exit 1; }
-cfg branch "$S" && ninja -C "$OUT/branch" -j4 > "$OUT/branch-build.log" 2>&1 || failed branch "$S"
-cfg main "$M" && ninja -C "$OUT/main" -j4 prospect_engine > "$OUT/main-build.log" 2>&1 || failed main "$M"
-if ctest --test-dir "$OUT/branch" --output-on-failure -j4 --timeout 1800 > "$OUT/ctest.log" 2>&1; then echo "ctest: $(grep 'tests passed' "$OUT/ctest.log")"; else echo "ctest FAILED: $(grep 'tests passed\|tests failed' "$OUT/ctest.log")"; fail=1; fi
+# Each arm builds every target (-k 0) and runs prospect's ctest; FAILED lists the targets and tests
+# that did not pass. A configure failure ends the run with its first errors.
+arm() {
+	cfg "$1" "$2" || { echo "prospect configure against $2 failed"; grep -h -m 20 -E "error|Error" "$OUT/$1"-*config.log | head -20; exit 1; }
+	ninja -C "$OUT/$1" -j4 -k 0 > "$OUT/$1-build.log" 2>&1
+	ctest --test-dir "$OUT/$1" -j4 --timeout 1800 > "$OUT/$1-ctest.log" 2>&1
+	{ sed -n 's/^FAILED: \(\[code=[0-9]*\] \)\{0,1\}/build /p' "$OUT/$1-build.log"; sed -n 's/^[[:space:]]*[0-9]* - \(.*\) (.*)$/test \1/p' "$OUT/$1-ctest.log"; } | sort -u > "$OUT/$1.failed"
+	echo "$1: $(grep -c . "$OUT/$1.failed") failed, ctest $(grep -h 'tests passed' "$OUT/$1-ctest.log")"
+}
+arm branch "$S"
+arm main "$M"
+if [ -s "$OUT/main.failed" ]; then echo "failing against main too (prospect's):"; sed 's/^/  /' "$OUT/main.failed"; fi
+if comm -13 "$OUT/main.failed" "$OUT/branch.failed" | grep -q .; then
+	echo "FAIL: only against this checkout:"; comm -13 "$OUT/main.failed" "$OUT/branch.failed" | sed 's/^/  /'
+	grep -h -m 20 "error:" "$OUT/branch-build.log"; fail=1
+fi
+# No prospect_engine against MAIN: prospect does not build against strata's main, which no change
+# here causes or can show; the churn and dump comparison cannot run.
+if [ ! -x "$OUT/main/prospect_engine" ] || [ ! -x "$OUT/branch/prospect_engine" ]; then
+	echo "FAIL: no prospect_engine (main: $([ -x "$OUT/main/prospect_engine" ] && echo built || echo none), this checkout: $([ -x "$OUT/branch/prospect_engine" ] && echo built || echo none)); churn and dump not compared"
+	grep -h -m 5 "prospect_engine.*error:" "$OUT/main-build.log"
+	rm -rf "$OUT/branch" "$OUT/main" "$OUT/branch-deps" "$OUT/main-deps"
+	exit 1
+fi
 
 python3 "$S/test/prospect_churn_gen.py" plain > "$OUT/churn-plain.ops"
 python3 "$S/test/prospect_churn_gen.py" longkey > "$OUT/churn-longkey.ops"
