@@ -168,26 +168,29 @@ void basic_index<Layout>::flush() {
 
 template <class Layout>
 void basic_index<Layout>::run_build(const buffer& b, build_job& j, const build_env& env) noexcept {
-	const build_mark mark{env.owner};
-	try {
-		if (env.inverting) {
-			flush_active(b, j, env);
-		} else {
-			flush_documents(b, j, env);
-		}
-		j.state.store(build_job::built, std::memory_order_release);
-	} catch (...) {
-		j.error = std::current_exception();
-		j.out.clear();
-		j.files.clear();
-		j.charges.clear();
+	{
+		const build_mark mark{env.owner};
 		try {
-			discard_outputs(*env.io, j);  // the space returns now; the rerun removes them again
+			if (env.inverting) {
+				flush_active(b, j, env);
+			} else {
+				flush_documents(b, j, env);
+			}
+			j.state.store(build_job::built, std::memory_order_release);
 		} catch (...) {
+			j.error = std::current_exception();
+			j.out.clear();
+			j.files.clear();
+			j.charges.clear();
+			try {
+				discard_outputs(*env.io, j);  // the space returns now; the rerun removes them again
+			} catch (...) {
+			}
+			j.state.store(build_job::failed, std::memory_order_release);
 		}
-		j.state.store(build_job::failed, std::memory_order_release);
+		j.state.notify_all();
 	}
-	j.state.notify_all();
+	env.owner->ended();  // wherever it ran: a worker, or the writer (parallel-ingest "Waits")
 }
 
 template <class Layout>
@@ -244,11 +247,9 @@ template <class Layout>
 void basic_index<Layout>::start_build() {
 	const std::shared_ptr<buffer>& b = frozen_.back();
 	if (!build_group_) { return; }  // the flush point runs it
+	// `sig` keeps env.owner alive for a build that outlives the index.
 	build_group_->post([b, j = b->job, env = build_env_now(), sig = built_](const task::cancel_token&) {
 		if (j->claim()) { run_build(*b, *j, env); }
-		sig->finished.fetch_add(1, std::memory_order_acq_rel);
-		const std::lock_guard l(sig->mu);
-		if (sig->notify) { sig->notify(); }
 	});
 }
 
@@ -287,7 +288,7 @@ auto basic_index<Layout>::drain_builds() -> rotation {
 }
 
 template <class Layout>
-auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through, bool claim) -> rotation {
+auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through) -> rotation {
 	require_outside_builds();
 	const writer_scope leased{*this};
 	live();
@@ -326,19 +327,18 @@ auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through, bool cl
 		freeze();
 		if (frozen_.size() != before) { start_build(); }
 	}
-	// Rule 4 (or every build, for a checkpoint's one-item form): the writer runs queued builds
-	// itself, oldest first, and waits only for ones a worker runs. A seal's (through): its
-	// buffers, frozen at or before it; without `claim` it waits for the workers to run them.
+	// Rule 4 (or every build, for a checkpoint): the writer runs queued builds itself, oldest
+	// first, and waits only for ones a worker runs.
+	// A seal's (through): its buffers, frozen at or before it.
 	const auto owed = [&] {
 		if (through) { return !frozen_.empty() && frozen_.front()->job->freeze_number <= through; }
 		return all ? !frozen_.empty() : over_stall();
 	};
-	claim = claim || !build_group_;  // no executor: nothing else runs a queued build
 	while (owed()) {
-		const auto queued = !claim ? frozen_.end() : std::find_if(frozen_.begin(), frozen_.end(), [&](const auto& f) { return (!through || f->job->freeze_number <= through) && f->job->claim(); });
+		const auto queued = std::find_if(frozen_.begin(), frozen_.end(), [&](const auto& f) { return (!through || f->job->freeze_number <= through) && f->job->claim(); });
 		if (queued != frozen_.end()) {
 			run_build(**queued, *(*queued)->job, build_env_now());
-		} else if (const auto s = frozen_.front()->job->state.load(std::memory_order_acquire); s == build_job::running || s == build_job::queued) {
+		} else if (frozen_.front()->job->state.load(std::memory_order_acquire) == build_job::running) {
 			return rotation::wait;
 		}
 		if (install_ready()) { return failed(); }
@@ -366,6 +366,7 @@ void basic_index<Layout>::drop_builds() noexcept {
 			}
 			j.state.store(build_job::failed, std::memory_order_release);
 			j.state.notify_all();
+			built_->ended();  // a checkpoint waiting for it looks again
 		} else {
 			while (j.state.load(std::memory_order_acquire) == build_job::running) { j.state.wait(build_job::running, std::memory_order_acquire); }
 		}
@@ -692,16 +693,31 @@ struct group_access {
 	static rotation rotate(index& ix) { return ix.rotate(); }
 	static rotation drain_builds(index& ix) { return ix.drain_builds(); }
 	// A checkpoint's two items (parallel-ingest "The group's driver"): item 1 seals at the applied
-	// position; item 2 settles the seal's builds (wait: builds_finished() as for a rotate; with
-	// `claim`, the writer runs the queued ones first), then writes its edit and finishes. Entries
-	// apply between them. The group's item 2 never claims (parallel-ingest "Item 2's lifecycle").
+	// position; item 2, queued once the seal's builds ended, installs them, then writes its edit and
+	// finishes. Entries apply between them. Its claim is a guard: the builds it finds have ended.
 	static std::uint64_t seal(index& ix) { return ix.seal(); }
-	static rotation settle_seal(index& ix, std::uint64_t e, bool claim) {
+	static rotation settle_seal(index& ix, std::uint64_t e) {
 		if (ix.frozen_.empty() || ix.frozen_.front()->job->freeze_number > e) { return rotation::ready; }
-		return ix.settle_builds(false, e, claim);
+		return ix.settle_builds(false, e);
 	}
 	static void commit_sealed(index& ix, std::uint64_t e) { ix.commit_sealed(e); }
-	// Read before rotate() or drain_builds(): a wait parks until it moves.
+	// The seal's builds, taken on the writer after seal(): a checkpoint waits off the writer until
+	// every one ended (built or failed), reading only their states (parallel-ingest "Waits").
+	using build_handle = std::shared_ptr<const typename index::build_job>;
+	static std::vector<build_handle> seal_builds(const index& ix, std::uint64_t e) {
+		std::vector<build_handle> out;
+		for (const auto& b : ix.frozen_) {
+			if (b->job->freeze_number <= e) { out.push_back(b->job); }
+		}
+		return out;
+	}
+	static bool ended(const std::vector<build_handle>& builds) noexcept {
+		return std::all_of(builds.begin(), builds.end(), [](const auto& j) {
+			const auto s = j->state.load(std::memory_order_acquire);
+			return s == index::build_job::built || s == index::build_job::failed;
+		});
+	}
+	// Builds ended. Read before rotate() or drain_builds(): a wait parks until it moves.
 	static std::uint64_t builds_finished(const index& ix) noexcept { return ix.built_->finished.load(std::memory_order_acquire); }
 	// Called on a builder's thread after each build ends, set before the first apply. The handle
 	// outlives the index, so the notifier's target clears it whenever it goes (clear()).

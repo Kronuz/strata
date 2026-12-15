@@ -266,7 +266,7 @@ void threaded(std::uint64_t seed) {
 		applying = false;
 		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
 		if (seal && left-- == 0) {
-			while (gaccess::settle_seal(ix, *seal, false) == rotation::wait) { yield(); }
+			while (gaccess::settle_seal(ix, *seal) == rotation::wait) { yield(); }
 			gaccess::commit_sealed(ix, *seal);
 			ix.wait_deletes();
 			if (!same_at_seal(at_seal, fs) && !bad++) { std::fprintf(stderr, "FAIL: threaded seed %llu: the sealed commit completed at entry %d differs\n", (unsigned long long)seed, i); }
@@ -287,7 +287,7 @@ void threaded(std::uint64_t seed) {
 		}
 	}
 	if (seal) {
-		while (gaccess::settle_seal(ix, *seal, false) == rotation::wait) { yield(); }
+		while (gaccess::settle_seal(ix, *seal) == rotation::wait) { yield(); }
 		gaccess::commit_sealed(ix, *seal);
 	}
 	drain(ix, yield);
@@ -330,7 +330,7 @@ void supersede_frozen() {
 	const std::size_t b1 = peek::frozen(ix);  // B1 and what the seal froze
 	freeze(b1 + 1, "two", 0);  // B2: K0-K3 again, their B1 copies deleted at B2's freeze (rule 1)
 	CHECK(peek::hold(ix, b1));  // a worker holds B2's build
-	while (gaccess::settle_seal(ix, e, true) == rotation::wait) { CHECK(false); }
+	while (gaccess::settle_seal(ix, e) == rotation::wait) { CHECK(false); }
 	gaccess::commit_sealed(ix, e);
 	CHECK(peek::frozen(ix) == 1);  // B2, unbuilt
 	{

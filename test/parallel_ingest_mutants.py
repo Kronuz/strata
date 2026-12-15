@@ -131,11 +131,19 @@ MUTANTS = {
     # The open takes next_segment from the manifest alone, not above every file on disk: a cut
     # leaves a failed build's file at a later id, and the next build's create finds it (RC2).
     "open-scan-off": [(OPEN, "std::max(m_.next_segment, max_segment + 1)", "((void)max_segment, m_.next_segment)")],
-    # D206: the checkpoint's item 2 runs the seal's queued build on the writer again, so the
-    # workers sit idle at every checkpoint (group_build_wait checkpoint counts it).
-    "seal-claims": [(GROUP, "settle_seal(*ix_, out.sealed, false)", "settle_seal(*ix_, out.sealed, true)")],
-    # D206: item 2 keeps the chore at its seal's builds: no range applies past it.
-    "seal-blocks": [(GROUP, "w = w->next && w->next->range ? w->next : nullptr;", "w = nullptr;")],
+    # D206: no off-chore wait: item 2 queues at once and runs the seal's queued build on the
+    # writer, so the workers sit idle at every checkpoint (group_build_wait checkpoint counts it).
+    "item2-claims": [(GROUP, "\t\t\tco_await seal_built(made.builds);\n", "")],
+    # The wait ends at any build's end (builds_finished moving), not the seal's: item 2 then meets
+    # the seal's running build and parks the chore (group_build_wait later-first).
+    "wait-any-build": [(GROUP, "\t\t\tif (group_access<layout>::ended(builds)) { break; }\n", "\t\t\tbreak;\n")],
+    # The wait honors the caller's cancel: the serializer goes with a seal pending.
+    "wait-cancels": [(GROUP, "\t\t\tco_await seal_built(made.builds);\n",
+                      "\t\t\tif (token.requested()) { throw std::runtime_error(\"strata::group: cancelled\"); }\n\t\t\tco_await seal_built(made.builds);\n")],
+    # The notifier fires from the worker's task, not run_build's end: a seal build the writer ran
+    # wakes no waiting checkpoint (group_build_wait seal-on-jc).
+    "notifier-in-task": [(FLUSH, "\tenv.owner->ended();  // wherever it ran: a worker, or the writer (parallel-ingest \"Waits\")\n", ""),
+                         (FLUSH, "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t});", "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t\tsig->ended();\n\t});")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
@@ -143,8 +151,9 @@ TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush
          "kick-lost": "group_build_wait_test", "park-no-reread": "group_build_wait_test", "rule7-live-view": "prospect_parallel_ingest",
          "unsynced-reset-all": "parallel_ingest_crash_test", "sealed-files-unordered": "parallel_ingest_crash_test",
          "freeze-unreserved": "apply_atomic_test", "seals-off-lease": "group_lone_voter_test", "build-owned-off": "apply_atomic_test",
-         "open-scan-off": "parallel_ingest_crash_test enospc", "seal-claims": "group_build_wait_test checkpoint",
-         "seal-blocks": "group_build_wait_test checkpoint"}
+         "open-scan-off": "parallel_ingest_crash_test enospc", "item2-claims": "group_build_wait_test checkpoint",
+         "wait-any-build": "group_build_wait_test later-first", "wait-cancels": "group_build_wait_test cancel",
+         "notifier-in-task": "group_build_wait_test seal-on-jc"}
 
 
 def main():

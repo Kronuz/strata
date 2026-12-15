@@ -219,7 +219,7 @@ static std::uint64_t enospc_prefix(side& par, side* serial, std::vector<std::str
 static void enospc_rest(side& par, std::uint64_t e) {
 	const auto ids = peek::ids(par.ix, 0);
 	par.fs.add_fault({fl::op::write, 1, ENOSPC});
-	if (gaccess::settle_seal(par.ix, e, true) != rotation::stall) { return; }
+	if (gaccess::settle_seal(par.ix, e) != rotation::stall) { return; }
 	try {
 		par.io.create_exclusive(index_detail::segment_name(ids.front())).reset();  // a name the failed attempt left
 	} catch (const std::exception&) {
@@ -268,20 +268,21 @@ static void build_enospc_crash() {
 	CHECK(seen[1] > 0 && seen[2] > 0);
 }
 
-// Item 2's lifecycle (D206): the seal's builds wait queued for the workers (settle_seal without
-// a claim answers wait) while entries apply past the seal; the workers build, the installs and
-// more applies follow, then the sealed commit and the next commit. Cut at each mutation from the
+// Item 2's lifecycle (D206): the seal's builds wait queued for the workers while entries apply past
+// the seal (item 2 is not queued yet); the workers build, the installs and more applies follow,
+// then item 2 (settle_seal, which finds them installed) and the sealed commit, then the next commit. Cut at each mutation from the
 // first build write on: the reopen reads the state before the seal, at it, or after the next commit.
 static void past_seal_rest(side& par, side* serial, std::uint64_t e) {
-	const rotation first = gaccess::settle_seal(par.ix, e, false);
-	if (serial) { CHECK(first == rotation::wait); }  // queued: the workers' to run
-	par.ex.run_all();  // the workers build the seal's buffer and the later one
+	const auto builds = gaccess::seal_builds(par.ix, e);
+	if (serial) { CHECK(!builds.empty() && !gaccess::ended(builds)); }  // queued: the workers' to run
+	par.ex.run_all();
+	if (serial) { CHECK(gaccess::ended(builds)); }  // the workers build the seal's buffer and the later one
 	for (int i = 0; i < 2; ++i) {
 		const transaction t = tx({add("D" + std::to_string(i), "g")});
 		const auto v = par.apply(t);  // installs both in freeze order, then applies
 		if (serial) { CHECK(serial->apply(t).result == v.result); }
 	}
-	const rotation settled = gaccess::settle_seal(par.ix, e, false);
+	const rotation settled = gaccess::settle_seal(par.ix, e);
 	if (serial) { CHECK(settled == rotation::ready); }
 	gaccess::commit_sealed(par.ix, e);
 	par.ex.run_all();

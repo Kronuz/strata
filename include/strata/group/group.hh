@@ -41,8 +41,11 @@ namespace cs = kronuz::consensus;
 namespace jn = kronuz::journal;
 
 #ifdef STRATA_GROUP_TEST_HOOKS
-// Tests only (group_build_wait): runs on the chore between an item's build_wait or seal_wait answer and its park.
+// Tests only (group_build_wait): runs on the chore between an item's build_wait answer and its park.
 inline std::function<void()> before_park;
+// Tests only: a checkpoint's off-chore wait for its seal's builds, on the caller's scheduler:
+// 0 as it suspends, 1 when a build's end woke it with the seal's not all ended, 2 once they ended.
+inline std::function<void(int)> seal_wait_hook;
 #endif
 
 // A committed entry as the application sees it. `membership` is the one in force at `index`
@@ -648,10 +651,8 @@ private:
 	// --- the chore ------------------------------------------------------------------------
 
 	// build_wait: the item waits for a segment build a worker runs; it stays at the front, and the
-	// build's notifier resumes the chore (parallel-ingest "Waits"). seal_wait: the checkpoint's
-	// item 2 waits for its seal's builds on the workers; it stays at the front, the ranges behind
-	// it apply past it, and a build's end runs it again (parallel-ingest "Item 2's lifecycle").
-	enum class step : std::uint8_t { done, more, stall, build_wait, seal_wait };
+	// build's notifier resumes the chore (parallel-ingest "Waits").
+	enum class step : std::uint8_t { done, more, stall, build_wait };
 	// A chore item. A range is the queue's, freed once applied; a call is its awaiter's, and
 	// finish() or abort() resumes the awaiter after the queue let go of it.
 	struct work {
@@ -664,7 +665,6 @@ private:
 		work* next = nullptr;
 		bool queued_owns = true;
 		bool install = false;  // an install's own call: it runs while the replica is damaged
-		bool range = false;  // a delivered range: it applies past a seal_wait item
 	};
 	// The chore's queue, linked through its items: an idle group holds no block for it.
 	struct work_queue {
@@ -688,32 +688,23 @@ private:
 			w->next = nullptr;
 			return w;
 		}
-		// `w`, which the queue holds, leaves it.
-		void remove(work* w) noexcept {
-			work* prev = nullptr;
-			work** at = &head;
-			while (*at != w) {
-				prev = *at;
-				at = &prev->next;
-			}
-			*at = w->next;
-			if (tail == w) { tail = prev; }
-			w->next = nullptr;
-		}
-		// Everything but `keep` (the running item, or none) leaves for the queue returned.
-		work_queue take(work* keep) noexcept {
+		// Everything, or everything after the front, leaves for the queue returned.
+		work_queue take(bool keep_front) noexcept {
 			work_queue out;
-			std::swap(out, *this);
-			if (keep) {
-				out.remove(keep);
-				push_back(keep);
+			if (keep_front && head) {
+				out.head = head->next;
+				out.tail = out.head ? tail : nullptr;
+				head->next = nullptr;
+				tail = head;
+			} else {
+				std::swap(out, *this);
 			}
 			return out;
 		}
 	};
 
 	struct range_work final : work {
-		range_work(group& g, cs::Committed c) : self(&g), range(std::move(c)) { work::range = true; }
+		range_work(group& g, cs::Committed c) : self(&g), range(std::move(c)) {}
 		step run() override {
 			const auto r = self->apply_entry(range.entries[next]);
 			if (r != step::done) { return r; }
@@ -810,10 +801,7 @@ private:
 		{
 			std::lock_guard lock(mu_);
 			closed_ = true;
-			if (!running_) {
-				left = queue_.take(nullptr);  // stalled, held or a seal waiting: no drain will drop them
-				sealing_ = nullptr;
-			}
+			if (!running_) { left = queue_.take(false); }  // stalled or held: no drain will drop them
 		}
 		while (!left.empty()) { drop(left.pop_front(), true); }
 		fail_waiters(std::make_exception_ptr(cs::closed{}));
@@ -919,13 +907,51 @@ private:
 		}
 		task::spawn(chore_, drain());
 	}
-	// A build ended, on its builder's thread: a parked item looks again.
+	// A build ended, on the thread that ended it: a parked item and a waiting checkpoint look again.
 	void build_done() {
+		seal_awaiter* sealing = nullptr;
 		{
 			std::lock_guard lock(mu_);
 			build_parked_ = false;
+			sealing = std::exchange(seal_waiter_, nullptr);
 		}
+		if (sealing) { sealing->home.post(sealing->handle); }
 		kick();
+	}
+	// A checkpoint between its items, off the chore: resumes after a build's end once the seal's
+	// builds' states were read under mu_ (no lost wakeup: build_done takes mu_ after the store).
+	struct seal_awaiter {
+		group* self;
+		const std::vector<typename group_access<layout>::build_handle>* builds;
+		std::coroutine_handle<> handle;
+		task::scheduler_ref home;
+		bool await_ready() const noexcept { return group_access<layout>::ended(*builds); }
+		bool await_suspend(std::coroutine_handle<> h) {
+			handle = h;
+			home = task::current();
+			std::lock_guard lock(self->mu_);
+			if (group_access<layout>::ended(*builds)) { return false; }
+			self->seal_waiter_ = this;
+			return true;
+		}
+		void await_resume() const noexcept {}
+	};
+	// Every one of the seal's builds ended, built or failed, wherever it ran; a later build's end
+	// wakes it early, and it waits again (parallel-ingest "Item 2's lifecycle").
+	task::task<void> seal_built(const std::vector<typename group_access<layout>::build_handle>& builds) {
+		for (;;) {
+#ifdef STRATA_GROUP_TEST_HOOKS
+			if (seal_wait_hook && !group_access<layout>::ended(builds)) { seal_wait_hook(0); }
+#endif
+			co_await seal_awaiter{this, &builds, {}, {}};
+			if (group_access<layout>::ended(builds)) { break; }
+#ifdef STRATA_GROUP_TEST_HOOKS
+			if (seal_wait_hook) { seal_wait_hook(1); }
+#endif
+		}
+#ifdef STRATA_GROUP_TEST_HOOKS
+		if (seal_wait_hook) { seal_wait_hook(2); }
+#endif
 	}
 	// The builds' count before a rotate or a drain, so a build that ends after it unparks.
 	void note_builds() noexcept { build_seen_ = group_access<layout>::builds_finished(*ix_); }
@@ -943,24 +969,14 @@ private:
 			{
 				std::lock_guard lock(mu_);
 				closed = closed_ && !fenced_.load();
-				if (fenced_.load() || closed_) {
-					left = queue_.take(nullptr);
-					sealing_ = nullptr;
-				}
-				if (!queue_.empty() && !stalled_ && !build_parked_ && !hold_.load() && !installing_.load()) {
-					w = queue_.front();
-					if (damaged_.load() && !w->install) {
-						refused = queue_.pop_front();
-						if (refused == sealing_) { sealing_ = nullptr; }
-					} else if (w == sealing_ && group_access<layout>::builds_finished(*ix_) == sealing_seen_) {
-						w = w->next && w->next->range ? w->next : nullptr;  // the range behind it applies past it
-					}
-				}
-				if (!w && !refused) {
+				if (fenced_.load() || closed_) { left = queue_.take(false); }
+				if (queue_.empty() || stalled_ || build_parked_ || hold_.load() || installing_.load()) {
 					running_ = false;
 					if (!tasks_) { idle = std::exchange(idle_, nullptr); }
+				} else {
+					w = queue_.front();
+					if (damaged_.load() && !w->install) { refused = queue_.pop_front(); }
 				}
-				running_item_ = refused ? nullptr : w;
 			}
 			if (refused) {
 				refuse_damaged(refused);
@@ -990,22 +1006,14 @@ private:
 				}
 			}
 #ifdef STRATA_GROUP_TEST_HOOKS
-			if ((r == step::build_wait || r == step::seal_wait) && before_park) { before_park(); }
+			if (r == step::build_wait && before_park) { before_park(); }
 #endif
 			{
 				std::lock_guard lock(mu_);
 				if (r == step::stall) { stalled_ = true; }
 				// Parked unless a build ended since the item read the count (no lost wakeup).
 				if (r == step::build_wait && group_access<layout>::builds_finished(*ix_) == build_seen_) { build_parked_ = true; }
-				// Item 2 waits until a build ends after the count it read (no lost wakeup).
-				if (r == step::seal_wait) {
-					sealing_ = w;
-					sealing_seen_ = build_seen_;
-				} else if (w == sealing_) {
-					sealing_ = nullptr;
-				}
-				if (r == step::done) { queue_.remove(w); }  // fence_local keeps the running item
-				running_item_ = nullptr;
+				if (r == step::done) { queue_.pop_front(); }  // fence_local keeps the running item
 			}
 			if (r == step::stall && loop_->applied_past) { task::spawn(loop_->scheduler(), stall_on_loop(loop_, id_)); }
 			if (r == step::done) {
@@ -1255,13 +1263,15 @@ private:
 		};
 	}
 	// The checkpoint's chore items (D5; parallel-ingest "The group's driver"). Item 1 captures
-	// P_b and seals strata there; item 2 waits for the seal's builds, syncs the named files and
-	// writes the sealed commit, with entries above P_b applied between the two. While a peer
+	// P_b, seals strata there and takes the seal's builds; off the chore the checkpoint waits for
+	// them to end (seal_built), then queues item 2, which installs them, syncs the named files and
+	// writes the sealed commit, with entries above P_b applied meanwhile. While a peer
 	// awaits an install, or a release waits for a commit, item 1 does it all, as one item: the
 	// commit and the pin or the releases with no apply between (D199).
 	struct made_checkpoint {
 		bool fresh = false, fits = true, captured = false;
 		std::uint64_t sealed = 0;  // the seal's freeze number, for item 2; 0 in the one-item form
+		std::vector<typename group_access<layout>::build_handle> builds;  // the seal's, item 1 took them
 		std::string bytes;
 		std::exception_ptr failed;
 	};
@@ -1284,6 +1294,7 @@ private:
 				if (!pin_wanted(b) && !release_owed()) {
 					try {
 						out.sealed = group_access<layout>::seal(*ix_);
+						out.builds = group_access<layout>::seal_builds(*ix_, out.sealed);
 					} catch (...) {
 						out.failed = std::current_exception();
 					}
@@ -1303,16 +1314,15 @@ private:
 			return step::done;
 		};
 	}
-	// Item 2: the seal's builds settled, the named files synced, the sealed commit at P_b (P_H >=
-	// P_b) and its finish, then the index's device settled, as sync_and_commit does. It never
-	// pins or releases: a flight or a release that starts meanwhile waits for the one-item form.
-	// It never runs a build: the ranges behind it apply while the workers build (seal_wait).
+	// Item 2, queued once the seal's builds ended: they install (a range's rotate or a synchronous
+	// caller may have installed them first), the named files synced, the sealed commit at P_b (P_H
+	// >= P_b) and its finish, then the index's device settled, as sync_and_commit does. Its claim
+	// finds none queued. It never pins or releases: a flight or a release that starts meanwhile
+	// waits for the one-item form.
 	std::function<step()> complete_work(bundle& b, made_checkpoint& out) {
 		return [this, &b, &out] {
 			note_builds();
-			const auto settled = group_access<layout>::settle_seal(*ix_, out.sealed, false);
-			if (settled == group_access<layout>::rotation::wait) { return step::seal_wait; }
-			if (const auto r = rotation_step(settled); r != step::more) { return r; }
+			if (const auto r = rotation_step(group_access<layout>::settle_seal(*ix_, out.sealed)); r != step::more) { return r; }
 			try {
 				sync_and_commit(b, out.sealed);
 			} catch (...) {
@@ -1353,7 +1363,12 @@ private:
 		bundle b;
 		made_checkpoint made;
 		co_await on_chore_step(checkpoint_work(b, made));
-		if (made.sealed && !made.failed) { co_await on_chore_step(complete_work(b, made)); }
+		if (made.sealed && !made.failed) {
+			// Not cancellable: the serializer stays held until the seal commits, so one seal is
+			// pending at most; `token` reaches only the publication.
+			co_await seal_built(made.builds);
+			co_await on_chore_step(complete_work(b, made));
+		}
 		if (!made.fresh) { co_return cs::CheckpointPublished{0, published_.load()}; }
 		if (!made.fits) { throw std::length_error("strata::group: a checkpoint cannot fit the admission's replacement pool (size it to the group's limits)"); }
 		if (made.failed) {
@@ -2000,8 +2015,7 @@ private:
 			if (fenced_.exchange(true)) { return; }
 			fence_reason_ = reason;
 			// The running item, if any, stays: drain() ends at its next look.
-			dropped = queue_.take(running_item_);
-			sealing_ = nullptr;
+			dropped = queue_.take(running_);
 		}
 		fail_waiters(std::make_exception_ptr(cs::fenced(reason)));
 		wake_publication();
@@ -2189,9 +2203,7 @@ private:
 	mutable std::mutex mu_;
 	work_queue queue_;
 	idle_awaiter* idle_ = nullptr;  // close's, waiting for the chore to go idle
-	work* running_item_ = nullptr;  // drain()'s item while it runs: a fence keeps it
-	work* sealing_ = nullptr;  // item 2 in seal_wait, at the front, until a build ends after sealing_seen_
-	std::uint64_t sealing_seen_ = 0;
+	seal_awaiter* seal_waiter_ = nullptr;  // a checkpoint waiting for its seal's builds (one: the serializer)
 	bool running_ = false, stalled_ = false, build_parked_ = false, closed_ = false;  // closed_: torn down, chore items refused
 	std::uint64_t build_seen_ = 0;  // on the chore
 	typename group_access<layout>::notifier built_;  // the index's build notifier, cleared at the end

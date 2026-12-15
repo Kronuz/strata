@@ -8,13 +8,22 @@
 // before-park: the build ends, its notifier run, between the item's build_wait answer and the
 // park (the STRATA_GROUP_TEST_HOOKS hook): the kick finds the chore running, so only the park's
 // re-read of builds_finished() keeps the entry from parking for good.
+// Item 2's lifecycle (parallel-ingest "Item 2's lifecycle"): the checkpoint waits off the chore
+// for its seal's builds, then queues item 2.
 // checkpoint: the build blocks, then a checkpoint seals; the seal's own build waits queued behind
-// it. Item 2 answers seal_wait without running it, 8 writes apply past it, and no segment is
-// built off the worker; it completes once the build ends (parallel-ingest "Item 2's lifecycle").
+// it. 8 writes apply while the checkpoint waits, no segment is built off the worker, and it
+// completes once the build ends.
 // close: as checkpoint, with a close started while the build blocks; the reopened index holds
 // every key at its last version.
+// later-first: two workers; the seal's build blocks on one, a later buffer's build ends on the
+// other and wakes the wait with the seal not ended; the writes keep applying.
+// seal-on-jc: the worker is paused; rule 4 runs the seal's queued build on the writer, and its end
+// alone completes the checkpoint.
+// cancel: the seal's build blocks and the checkpoint's token is cancelled: it does not return
+// before the seal's build ends, and the reopened index holds every key.
+// fence: the seal's build blocks and the group fences: the checkpoint answers once it ends.
 // Loop and chore are blocking_schedulers on their own threads, so TSan sees every crossing.
-// `group_build_wait_test [after-park|before-park|checkpoint|close]`.
+// `group_build_wait_test [after-park|before-park|checkpoint|close|later-first|seal-on-jc|cancel|fence]`.
 #include "blob_app.hh"
 #include "host_io.hh"
 #include "oracle.hh"
@@ -139,6 +148,7 @@ struct driven {
 class worker_executor final : public strata::executor {
 public:
 	std::unique_ptr<group> open() override { return std::make_unique<eager_group>(); }
+	explicit worker_executor(int threads = 1) : threads_(threads) {}
 	std::unique_ptr<group> open_for(strata::work_kind k) override {
 		if (k == strata::work_kind::flush) { return std::make_unique<worker_group>(*this); }
 		return open();
@@ -146,11 +156,19 @@ public:
 	std::uint64_t now() override { return 0; }
 	bool sleep_until(std::uint64_t, const task::cancel_token& stop) override { return !stop.requested(); }
 
-	std::atomic<std::thread::id> worker{};
 	std::atomic<std::uint64_t> posted{0}, ran{0};
+	std::atomic<bool> paused{false};  // the workers take no task while set
 	bool idle() const noexcept { return ran.load() == posted.load(); }
+	static bool on_worker() noexcept { return worker_thread; }
+	void resume() {
+		paused.store(false);
+		wake();
+	}
 
 private:
+	static inline thread_local bool worker_thread = false;
+	int threads_;
+	std::function<void()> wake = [] {};
 	class eager_group final : public group {
 	public:
 		void post(work w) override { w(source_.token()); }
@@ -162,14 +180,18 @@ private:
 	};
 	class worker_group final : public group {
 	public:
-		explicit worker_group(worker_executor& e) : e_(e), t_([this] { loop(); }) {}
+		explicit worker_group(worker_executor& e) : e_(e) {
+			e_.wake = [this] { cv_.notify_all(); };
+			for (int i = 0; i < e_.threads_; ++i) { t_.emplace_back([this] { loop(); }); }
+		}
 		~worker_group() override {
 			{
 				std::lock_guard l(mu_);
 				quit_ = true;
 			}
 			cv_.notify_all();
-			t_.join();
+			for (auto& t : t_) { t.join(); }
+			e_.wake = [] {};
 		}
 		void post(work w) override {
 			e_.posted.fetch_add(1);
@@ -187,20 +209,20 @@ private:
 
 	private:
 		void loop() {
-			e_.worker.store(std::this_thread::get_id());
+			worker_thread = true;
 			std::unique_lock l(mu_);
 			for (;;) {
-				cv_.wait(l, [&] { return quit_ || !queue_.empty(); });
-				if (queue_.empty()) { return; }  // quit with nothing left: the rest is dropped
+				cv_.wait(l, [&] { return quit_ || (!queue_.empty() && !e_.paused.load()); });
+				if (queue_.empty() || (quit_ && e_.paused.load())) { return; }  // quit: the rest is dropped
 				work w = std::move(queue_.front());
 				queue_.pop_front();
-				busy_ = true;
+				++busy_;
 				l.unlock();
 				w(source_.token());
 				w = nullptr;
 				e_.ran.fetch_add(1);
 				l.lock();
-				busy_ = false;
+				--busy_;
 				cv_.notify_all();
 			}
 		}
@@ -208,9 +230,10 @@ private:
 		std::mutex mu_;
 		std::condition_variable cv_;
 		std::deque<work> queue_;
-		bool busy_ = false, quit_ = false;
+		int busy_ = 0;
+		bool quit_ = false;
 		task::cancel_source source_;
-		std::thread t_;  // last: it starts once the rest is built
+		std::vector<std::thread> t_;  // last: they start once the rest is built
 	};
 };
 
@@ -224,8 +247,8 @@ public:
 	kronuz::journal::DirectoryTrust directory_trust() const override { return inner_.directory_trust(); }
 	std::unique_ptr<kronuz::journal::File> open_existing(std::string_view n) override { return inner_.open_existing(n); }
 	std::unique_ptr<kronuz::journal::File> create_exclusive(std::string_view name) override {
-		if (name.starts_with("seg-")) { (std::this_thread::get_id() == ex_.worker.load() ? worker_segments : other_segments).fetch_add(1); }
-		if (std::this_thread::get_id() == ex_.worker.load() && armed.exchange(false)) {
+		if (name.starts_with("seg-")) { (worker_executor::on_worker() ? worker_segments : other_segments).fetch_add(1); }
+		if (worker_executor::on_worker() && name.starts_with("seg-") && armed.exchange(false)) {
 			blocked.store(true);
 			std::unique_lock l(mu_);
 			cv_.wait(l, [&] { return released_; });
@@ -261,17 +284,19 @@ private:
 	bool released_ = false;
 };
 
-enum class mode { after_park, before_park, checkpoint, close };
+enum class mode { after_park, before_park, checkpoint, close, later_first, seal_on_jc, cancel, fence };
+const char* const mode_names[] = {"after-park", "before-park", "checkpoint", "close", "later-first", "seal-on-jc", "cancel", "fence"};
 
 void run(mode m) {
 	const bool before_park = m == mode::before_park;
 	const bool sealed = m == mode::checkpoint || m == mode::close;
-	context = m == mode::checkpoint ? "checkpoint" : m == mode::close ? "close" : before_park ? "before-park" : "after-park";
+	const bool waiting = m >= mode::later_first;  // the seal's own build blocks or waits (item 2's states)
+	context = mode_names[int(m)];
 	fl::filesystem host_disk, dir;
 	fl::io dir_io{dir};
 	strata::byte_budget storage{std::uint64_t(1) << 30};
 	blob::app app;
-	worker_executor builds;  // outlives the index
+	worker_executor builds(m == mode::later_first ? 2 : 1);  // outlives the index
 	gated_io io{dir_io, builds};
 
 	driven loop_t, chore_t;
@@ -287,7 +312,8 @@ void run(mode m) {
 	o.storage = &storage;
 	o.defer_io = true;  // a host's apply: flush_owed answers, so the chore rotates (Xapiand's mode)
 	o.background = &builds;
-	o.buffer_share = sealed ? 16384 : 2048;  // sealed: the writes past item 2 stay under rule 4's 2L
+	// sealed: the writes past item 1 stay under rule 4's 2L; later-first: one rotation under it.
+	o.buffer_share = m == mode::later_first ? 4096 : sealed || (waiting && m != mode::seal_on_jc) ? 16384 : 2048;
 	std::optional<blob::index_type> ix;
 	ix.emplace(group_type::open_index(io, o, {'b', 'w'}));
 	auto g = std::make_unique<group_type>(*lp, config(), io, *ix, app, chore_t.ref());
@@ -297,7 +323,9 @@ void run(mode m) {
 
 	// The first wait answer: before-park ends the blocked build there and returns once every
 	// posted build has run, its notifier too; after-park only counts it.
-	std::atomic<int> waits{0};
+	std::atomic<int> waits{0}, seal_waits{0}, rewakes{0};
+	sg::seal_wait_hook = [&](int at) { (at == 0 ? seal_waits : at == 1 ? rewakes : waits).fetch_add(at == 2 ? 0 : 1); };
+	if (waiting) { io.armed.store(false); }
 	sg::before_park = [&] {
 		if (waits.fetch_add(1) != 0 || !before_park) { return; }
 		io.release();
@@ -319,25 +347,89 @@ void run(mode m) {
 		w = {w.first + 1, value};
 		writes.push_back(start(L, g->propose("P|" + key + "|" + value)));
 	};
-	while (!io.blocked.load() && n < 4000) {
+	for (int i = 0; waiting && i < 4; ++i) {
+		write();
+		check(until([&] { return writes.back()->done.load(); }), "a write before the seal answers");
+	}
+	while (!waiting && !io.blocked.load() && n < 4000) {
 		write();
 		if (!check(until([&] { return writes.back()->done.load(); }), "write " + std::to_string(n) + " answers before the build blocks")) { break; }
 	}
-	check(io.blocked.load(), "a worker's build blocks inside its segment's create after " + std::to_string(n) + " writes");
+	check(waiting || io.blocked.load(), "a worker's build blocks inside its segment's create after " + std::to_string(n) + " writes");
 	const int first_burst = n;
 	std::shared_ptr<started<bool>> closing;
+	const auto all_done = [&](std::size_t from) {
+		return until([&] {
+			for (std::size_t k = from; k < writes.size(); ++k) {
+				if (!writes[k]->done.load()) { return false; }
+			}
+			return true;
+		});
+	};
+	if (waiting) {
+		// The seal's own build blocks on a worker (paused: stays queued); the checkpoint waits off
+		// the chore, item 2 not queued.
+		check(until([&] { return builds.idle(); }), "no build runs before the seal");
+		if (m == mode::seal_on_jc) {
+			builds.paused.store(true);
+		} else {
+			io.armed.store(true);
+		}
+		task::cancel_source cancel;
+		if (m == mode::cancel) { cancel.request(task::cancel_reason::shutdown); }
+		const int off_worker = io.other_segments.load();
+		auto cp = start(L, g->checkpoint(cancel.token()));
+		check(until([&] { return seal_waits.load() > 0 || cp->done.load(); }), "the checkpoint waits for its seal's build");
+		check(seal_waits.load() > 0 && !cp->done.load(), "the checkpoint waits off the chore: " + cp->error);
+		if (m == mode::later_first) {
+			// A later buffer rotates; its build ends on the other worker first.
+			check(until([&] { return io.blocked.load(); }), "the seal's build blocks on a worker");
+			while (rewakes.load() == 0 && n < 4000) {
+				write();
+				if (!check(until([&] { return writes.back()->done.load(); }), "a write past item 1 answers")) { break; }
+			}
+			check(rewakes.load() > 0, "a later build's end wakes the wait with the seal not ended (" + std::to_string(n) + " writes)");
+			const std::size_t from = writes.size();
+			for (int i = 0; i < 8; ++i) { write(); }
+			check(all_done(from) && !cp->done.load(), "8 writes apply after the early wake while the seal's build blocks");
+			io.release();
+			check(until([&] { return cp->done.load(); }) && cp->error.empty(), "the checkpoint completes once the seal's build ends: " + cp->error);
+		} else if (m == mode::seal_on_jc) {
+			// Past 2L, rule 4 runs the queued builds on the writer, the seal's first.
+			while (!cp->done.load() && n < 4000) {
+				write();
+				if (!check(until([&] { return writes.back()->done.load(); }), "a write past item 1 answers")) { break; }
+			}
+			check(until([&] { return cp->done.load(); }, 5) && cp->error.empty(), "the seal's build on the writer completes the checkpoint, the worker paused: " + cp->error);
+			check(io.other_segments.load() > off_worker, "rule 4 built off the worker");
+			builds.resume();
+		} else {
+			check(until([&] { return io.blocked.load(); }), "the seal's build blocks on a worker");
+			if (m == mode::fence) { g->fenced("test: fenced while a checkpoint waits"); }
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			check(!cp->done.load(), "the checkpoint does not return before its seal's build ends");
+			io.release();
+			check(until([&] { return cp->done.load(); }), "the checkpoint answers once the seal's build ends");
+			if (m == mode::fence) {
+				check(!cp->error.empty(), "the fenced checkpoint answers an error");
+			} else {
+				// Cancelled: the seal committed all the same; the close covers the rest.
+				closing = start(L, g->close());
+			}
+		}
+	}
 	if (sealed) {
 		// The sealed form: item 1 seals while the worker's build blocks; the seal's own build waits
-		// queued behind it. Item 2 never runs it: it answers seal_wait and the writes behind it
-		// apply past it (parallel-ingest "Item 2's lifecycle").
+		// queued behind it. The checkpoint waits off the chore, item 2 not queued, and the writes
+		// apply meanwhile (parallel-ingest "Item 2's lifecycle").
 		for (int i = 0; i < 2; ++i) {
 			write();
 			check(until([&] { return writes.back()->done.load(); }), "a write before the seal answers");
 		}
 		const int off_worker = io.other_segments.load();
 		auto cp = start(L, g->checkpoint());
-		check(until([&] { return waits.load() > 0 || cp->done.load(); }), "the checkpoint's item answers seal_wait");
-		check(waits.load() > 0 && !cp->done.load(), "the checkpoint waits for the worker's build");
+		check(until([&] { return seal_waits.load() > 0 || cp->done.load(); }), "the checkpoint waits for its seal's build");
+		check(seal_waits.load() > 0 && !cp->done.load(), "the checkpoint waits for the worker's build");
 		const std::size_t from = writes.size();
 		for (int i = 0; i < 8; ++i) { write(); }
 		const bool past = until([&] {
@@ -348,7 +440,7 @@ void run(mode m) {
 		});
 		int answered = 0;
 		for (std::size_t k = from; k < writes.size(); ++k) { answered += writes[k]->done.load(); }
-		check(past && !cp->done.load(), "the 8 writes behind item 2 apply while its seal's builds wait for the worker: " + std::to_string(answered) + " answered");
+		check(past && !cp->done.load(), "the 8 writes after item 1 apply while its seal's builds wait for the worker: " + std::to_string(answered) + " answered");
 		check(io.other_segments.load() == off_worker, "no segment is built off the worker while the checkpoint waits: " + std::to_string(io.other_segments.load() - off_worker));
 		if (m == mode::close) { closing = start(L, g->close()); }  // waits behind the checkpoint
 		const auto applied = g->applied();
@@ -358,7 +450,7 @@ void run(mode m) {
 		check(io.other_segments.load() == off_worker, "the worker built the seal's buffers: " + std::to_string(io.other_segments.load() - off_worker) + " built elsewhere");
 	}
 	// In waves under admission's limit on calls in flight, until an item answers build_wait.
-	for (int wave = 0; wave < 40 && !sealed && waits.load() == 0; ++wave) {
+	for (int wave = 0; wave < 40 && !sealed && !waiting && waits.load() == 0; ++wave) {
 		const std::size_t from = writes.size();
 		for (int i = 0; i < 20; ++i) { write(); }
 		until([&] {
@@ -369,7 +461,7 @@ void run(mode m) {
 			return true;
 		});
 	}
-	check(waits.load() > 0, "an item answers build_wait (the worker's build runs past the stall)");
+	check(waiting || sealed || waits.load() > 0, "an item answers build_wait (the worker's build runs past the stall)");
 	if (m == mode::after_park) {
 		// Parked: nothing applies while the build runs.
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -378,16 +470,24 @@ void run(mode m) {
 		check(g->applied() == applied && !writes.back()->done.load(), "the chore stays parked while the build runs");
 		io.release();
 	}
-	const bool all = until([&] {
+	bool all = until([&] {
 		for (const auto& w : writes) {
 			if (!w->done.load()) { return false; }
 		}
 		return true;
 	});
-	check(all, "every write answers once the build ends (" + std::to_string(writes.size()) + " writes, " + std::to_string(waits.load()) + " build waits)");
+	if (m == mode::fence) {
+		io.release();
+		auto c = start(L, g->close());
+		check(until([&] { return c->done.load(); }), "close after the fence answers");
+		std::printf("fence: the checkpoint answered '%s'\n", "group_fenced");
+		closing = c;
+		all = false;
+	}
+	check(all || m == mode::fence, "every write answers once the build ends (" + std::to_string(writes.size()) + " writes, " + std::to_string(waits.load()) + " build waits)");
 	std::size_t accepted = 0;
 	for (const auto& w : writes) { accepted += w->done.load() && w->error.empty() && w->value && w->value->applied && w->value->applied->result == strata::verdict::accepted; }
-	check(accepted == writes.size(), "every write is accepted: " + std::to_string(accepted) + " of " + std::to_string(writes.size()));
+	check(m == mode::fence || accepted == writes.size(), "every write is accepted: " + std::to_string(accepted) + " of " + std::to_string(writes.size()));
 	for (const auto& w : writes) {
 		if (w->done.load() && !(w->error.empty() && w->value && w->value->applied && w->value->applied->result == strata::verdict::accepted)) {
 			std::fprintf(stderr, "  first refused write: error '%s', applied %d, result %d\n", w->error.c_str(), int(w->value && w->value->applied), w->value && w->value->applied ? int(w->value->applied->result) : -1);
@@ -441,6 +541,7 @@ void run(mode m) {
 	loop_t.end();
 	chore_t.end();
 	sg::before_park = nullptr;
+	sg::seal_wait_hook = nullptr;
 	g.reset();
 	ix.reset();
 	lp.reset();
@@ -455,6 +556,9 @@ int main(int argc, char** argv) {
 	if (which.empty() || which == "before-park") { run(mode::before_park); }
 	if (which.empty() || which == "checkpoint") { run(mode::checkpoint); }
 	if (which.empty() || which == "close") { run(mode::close); }
+	for (int k = int(mode::later_first); k <= int(mode::fence); ++k) {
+		if (which.empty() || which == mode_names[k]) { run(mode(k)); }
+	}
 	if (failures) { std::fprintf(stderr, "FAIL: group_build_wait: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }

@@ -1572,13 +1572,12 @@ private:
 	enum class rotation : std::uint8_t { ready, wait, stall };
 	rotation rotate();
 	rotation drain_builds();
-	// Every frozen buffer installed (all), or those frozen at or before freeze number `through`;
-	// without `claim`, a seal's queued builds wait for a worker (wait).
-	rotation settle_builds(bool all, std::uint64_t through = 0, bool claim = true);
+	// Every frozen buffer installed (all), or those frozen at or before freeze number `through`.
+	rotation settle_builds(bool all, std::uint64_t through = 0);
 
 	// The sealed commit (parallel-ingest "The seal table", rules 5 to 7). seal() freezes the
 	// active buffer at the applied position P and takes the commit's inputs as of P; it returns
-	// the seal's freeze number e_P. settle_builds(false, e_P, ...) installs its buffers; commit_sealed()
+	// the seal's freeze number e_P. settle_builds(false, e_P) installs its buffers; commit_sealed()
 	// then writes its edit (none when a later edit covers it, rule 5) and finishes: the cut at P
 	// published (rule 7), merges finished meanwhile published (rule 6), retain and reclaim.
 	struct sealed_segment;
@@ -2163,12 +2162,18 @@ private:
 			return state.compare_exchange_strong(q, running, std::memory_order_acq_rel);
 		}
 	};
-	// Builds finished, counted where a waiter reads it before it parks; the host's notifier, called
-	// on the builder's thread after each (set before the first build posts).
+	// Builds ended (built, failed or dropped), counted where a waiter reads it before it parks; the
+	// host's notifier, called on the thread that ended the build after each (set before the first
+	// build posts). A build's state is stored before ended() runs.
 	struct build_signal {
 		std::atomic<std::uint64_t> finished{0};
 		std::mutex mu;
 		std::function<void()> notify;  // under mu
+		void ended() {
+			finished.fetch_add(1, std::memory_order_acq_rel);
+			const std::lock_guard l(mu);
+			if (notify) { notify(); }
+		}
 	};
 	// What a build reads besides its buffer and plan: never the index, which may move or change.
 	struct build_env {
@@ -2177,7 +2182,7 @@ private:
 		format::structure_bits structures;
 		std::shared_ptr<load_context> load;
 		bool inverting;
-		const build_signal* owner;  // the index's identity, which moves with it: only compared
+		build_signal* owner;  // the index's identity, which moves with it, and its build notifier
 	};
 	// The index whose segment build runs on this thread, the build's own or one of its runs'.
 	static inline thread_local const build_signal* building_ = nullptr;
