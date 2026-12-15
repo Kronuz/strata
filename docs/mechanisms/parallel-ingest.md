@@ -68,8 +68,8 @@ freeze number of its own (e_P, bumped even when the active buffer is empty) and 
 taken from the live state (`seal_state_at()`): the scalars, `applied_since_commit_`, each installed
 segment with a share of its deleted bits, its dead count and `deletes_dirty`, the metadata map
 when a key changed, the field table's length (its prefix never changes), attributes and pins.
-Entries apply above P_b. Item 2 settles the seal's builds (`settle_builds(false, e_P)`, claim
-then wait) and calls `commit_sealed(e_P)` through `sync_and_commit`, which writes the edit from
+Entries apply above P_b. Item 2 settles the seal's builds (`settle_builds(false, e_P, false)`:
+the workers run them, "Item 2's lifecycle") and calls `commit_sealed(e_P)` through `sync_and_commit`, which writes the edit from
 the seal and finishes: the cut at P_b published (`build_cut_view`), merges finished meanwhile
 published, views freed, files retained and reclaimed. A pin or a release waiting for a commit
 keeps the one-item form: builds drained, `commit()`, the pin or releases, no apply between.
@@ -92,6 +92,41 @@ the count of durable edits, and `commit_sealed()` of a seal with an older count 
 |---|---|---|---|---|---|---|
 | pending | its segments join with their bits at the seal's tag | changes tag above e_P; no merge publishes (rule 6) | the seal goes stale | its edit, then the finish; the seal ends | the seal stays pending, first in line | stays with the index, which is gone |
 | stale | as pending | as pending | - | nothing written; merges may publish; the seal ends | - | as pending |
+
+## Item 2's lifecycle
+
+Item 2 never runs a build while an executor exists (`settle_seal(ix, e_P, false)`): a seal's
+queued or running build answers `wait`, the item answers `seal_wait` and keeps the chore's
+front, and `drain()` runs the range behind it instead (`work::range`), until a build ends after
+the count the item read (`sealing_seen_`); then the item runs again. Calls and notices behind it
+(pins, releases, installs, reads) wait for it, as they did. Without an executor the item runs
+the seal's builds itself, the serial path.
+
+| Item 2 \ event | a build ends | a range behind applies | a call or notice behind | the next checkpoint | close | the seal's build fails | fence or damage | power cut |
+|---|---|---|---|---|---|---|---|---|
+| queued (behind the ranges ahead of it) | the count moves; nothing else | applies first, as any range ahead | waits its turn | cannot start: `checkpoints_` is held until publication | waits for `checkpoints_` | a range's `rotate()` stalls on it once it is the front | dropped with the queue: the checkpoint throws | durable: the last commit; the seal is memory only |
+| running (front): installs the seal's built buffers in freeze order | read after the count (`note_builds`): no lost wakeup | - | - | - | - | `stall` (reported); `resume()` retries on the writer | the running item stays (`running_item_`) | as queued |
+| seal_wait (front, `sealing_`) | the notifier bumps the count and kicks; `drain()` sees it moved and runs the item at the front | runs past it: changes tagged above e_P; `rotate()` installs in freeze order (the seal's first), freezes, posts; rule 4 at 2L claims queued builds oldest first, the seal's included | waits behind it | as queued | as queued; its checkpoints follow once this one publishes | as running, at the build's end | fence: `sealing_` cleared, the queue but the running item dropped; damage: the item is refused at the front, no range passes | as queued: recovery replays the journal above the last commit |
+| committing (ready): `sync_and_commit(b, e_P)` | - | - | - | - | - | - | as running | the edit is durable or not (D1): before the seal, or at it |
+
+What holds durability in each cell: the seal's state is cut at P_b (`seal_state`, deletes and
+keys tagged at or below e_P); a frozen buffer's segments stay `build_owned` until their install;
+freeze is all or nothing; the writer's lease covers every install and the commit; entries applied
+past P_b are in the journal before they apply (rule-table row 1), so a cut before the sealed edit
+replays them. The bounds: memory, rule 4 (frozen plus active under 2L, L under the budget's
+pressure); the log, consensus's `LogFull` refusal until the checkpoint publishes; JC's wait,
+none (it applies ranges or idles with nothing queued); the calls behind it, the seal's builds.
+
+The other places the writer runs a build a worker was meant to take, each kept:
+
+1. `rotate()` under rule 4: the memory bound.
+2. `drain_builds()` in the one-item form (a pin or a release, D199): nothing may apply between
+   its commit and the pin, so the chore waits anyway; running a queued build shortens the wait.
+3. `flush()` (`commit()`, `refresh()`, a catalog's bare commit, the close's flush): a synchronous
+   caller waits for every build; running a queued one shortens it.
+4. `settle_builds`' retry after `resume()`: the failed build reruns with the freeze's ids, once.
+5. `drop_builds()` at close claims queued builds to fail them; it runs none.
+6. `freeze()` and `seal()` post builds and claim none.
 
 ## Calls from inside a build
 

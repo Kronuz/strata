@@ -9,6 +9,8 @@
 // - build_enospc_crash (D6): seal_enospc's sequence cut at each mutation of the failed build's
 //   removal, its retry, the sealed commit and the next commit; a commit after the reopen meets no
 //   file left under a reused id.
+// - crash_past_seal (D206): the seal's builds left to the workers while entries apply past the
+//   seal, cut at each mutation from the builds through the sealed commit and the next commit.
 #define main parallel_ingest_main
 #include "parallel_ingest_test.cc"
 #undef main
@@ -217,7 +219,7 @@ static std::uint64_t enospc_prefix(side& par, side* serial, std::vector<std::str
 static void enospc_rest(side& par, std::uint64_t e) {
 	const auto ids = peek::ids(par.ix, 0);
 	par.fs.add_fault({fl::op::write, 1, ENOSPC});
-	if (gaccess::settle_seal(par.ix, e) != rotation::stall) { return; }
+	if (gaccess::settle_seal(par.ix, e, true) != rotation::stall) { return; }
 	try {
 		par.io.create_exclusive(index_detail::segment_name(ids.front())).reset();  // a name the failed attempt left
 	} catch (const std::exception&) {
@@ -266,12 +268,73 @@ static void build_enospc_crash() {
 	CHECK(seen[1] > 0 && seen[2] > 0);
 }
 
-// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc]`: one case, or all.
+// Item 2's lifecycle (D206): the seal's builds wait queued for the workers (settle_seal without
+// a claim answers wait) while entries apply past the seal; the workers build, the installs and
+// more applies follow, then the sealed commit and the next commit. Cut at each mutation from the
+// first build write on: the reopen reads the state before the seal, at it, or after the next commit.
+static void past_seal_rest(side& par, side* serial, std::uint64_t e) {
+	const rotation first = gaccess::settle_seal(par.ix, e, false);
+	if (serial) { CHECK(first == rotation::wait); }  // queued: the workers' to run
+	par.ex.run_all();  // the workers build the seal's buffer and the later one
+	for (int i = 0; i < 2; ++i) {
+		const transaction t = tx({add("D" + std::to_string(i), "g")});
+		const auto v = par.apply(t);  // installs both in freeze order, then applies
+		if (serial) { CHECK(serial->apply(t).result == v.result); }
+	}
+	const rotation settled = gaccess::settle_seal(par.ix, e, false);
+	if (serial) { CHECK(settled == rotation::ready); }
+	gaccess::commit_sealed(par.ix, e);
+	par.ex.run_all();
+	(void)par.commit();
+}
+
+static void crash_past_seal() {
+	auto keys = sealed_keys();
+	keys.push_back("D0");
+	keys.push_back("D1");
+	std::vector<std::string> states;
+	std::uint64_t total = 0;
+	{
+		side serial(false, sealed_options(78)), par(true, sealed_options(78));
+		const std::uint64_t e = sealed_prefix(par, &serial, &states, keys);
+		const std::uint64_t base = par.fs.mutations();
+		past_seal_rest(par, &serial, e);
+		par.ix.close();
+		total = par.fs.mutations() - base;
+		(void)serial.commit();
+		states.push_back(state_of(serial.ix, keys));
+		auto ix = kv_index::open(par.io, reopen_options());
+		CHECK(state_of(ix, keys) == states.back());
+	}
+	std::size_t seen[3] = {0, 0, 0};
+	for (std::uint64_t at = 0; at <= total; ++at) {
+		for (std::uint64_t k = 0; k < 2; ++k) {
+			side par(true, sealed_options(78));
+			const std::uint64_t e = sealed_prefix(par, nullptr, nullptr, keys);
+			par.fs.power_off_after(at);
+			try {
+				past_seal_rest(par, nullptr, e);
+			} catch (const std::exception&) {
+			}
+			try {
+				par.ix.close();
+			} catch (const std::exception&) {
+			}
+			const int w = reopen_check(par, at * 2 + k, k ? lose_unsynced : fl::crash_policy{}, keys, states, "crash_past_seal", at);
+			if (w >= 0) { ++seen[w]; }
+		}
+	}
+	std::printf("crash_past_seal: %llu cut points, reopened before the seal %zu, at it %zu, after the next commit %zu\n", (unsigned long long)total + 1, seen[0], seen[1], seen[2]);
+	CHECK(seen[1] > 0 && seen[2] > 0);
+}
+
+// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc|past-seal]`: one case, or all.
 int main(int argc, char** argv) {
 	const std::string which = argc > 1 ? argv[1] : "";
 	if (which.empty() || which == "post-seal") { post_seal_unsynced(); }
 	if (which.empty() || which == "sealed-edit") { crash_after_sealed_edit(); }
 	if (which.empty() || which == "enospc") { build_enospc_crash(); }
+	if (which.empty() || which == "past-seal") { crash_past_seal(); }
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest_crash: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }

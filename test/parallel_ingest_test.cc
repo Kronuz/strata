@@ -184,7 +184,7 @@ struct side {
 	// Item 2 of a group's checkpoint: the seal's builds, then its commit.
 	void complete(std::uint64_t e) {
 		for (int n = 0; n < 1000; ++n) {
-			const rotation r = gaccess::settle_seal(ix, e);
+			const rotation r = gaccess::settle_seal(ix, e, true);
 			if (r == rotation::ready) { break; }
 			CHECK(r == rotation::wait);
 			on_wait();
@@ -583,7 +583,7 @@ static void seal_enospc() {
 	for (int i = 0; i < 8 && peek::frozen(par.ix) < 2; ++i) { both(tx({add("C" + std::to_string(i), "c")})); }
 	CHECK(peek::frozen(par.ix) == 2);
 	par.fs.add_fault({fl::op::write, 1, ENOSPC});
-	CHECK(gaccess::settle_seal(par.ix, e) == rotation::stall);
+	CHECK(gaccess::settle_seal(par.ix, e, true) == rotation::stall);
 	CHECK(peek::frozen(par.ix) == 2 && peek::ids(par.ix, 0) == ids && !par.ix.fenced());
 	par.io.create_exclusive(index_detail::segment_name(ids.front())).reset();  // a name the failed attempt left
 	try {
@@ -949,7 +949,7 @@ static void merge_between_seal_and_complete() {
 		run out;
 		out.segs_in_window = ix.segments().size();
 		out.in_window = peek::live_segment(ix, id);
-		while (gaccess::settle_seal(ix, e) == rotation::wait) { x.run(builds); }
+		while (gaccess::settle_seal(ix, e, false) == rotation::wait) { x.run(builds); }
 		gaccess::commit_sealed(ix, e);
 		out.at_seal = peek::live_segment(ix, id);
 		x.run(deletes);
@@ -1094,7 +1094,7 @@ static void threaded_sealed(std::uint64_t seed) {
 		applying = false;
 		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
 		if (seal && left-- == 0) {
-			while (gaccess::settle_seal(ix, *seal) == rotation::wait) { std::this_thread::yield(); }
+			while (gaccess::settle_seal(ix, *seal, false) == rotation::wait) { std::this_thread::yield(); }
 			gaccess::commit_sealed(ix, *seal);
 			ix.wait_deletes();
 			if (!same_at_seal(at_seal, fs)) {
@@ -1126,7 +1126,7 @@ static void threaded_sealed(std::uint64_t seed) {
 		}
 	}
 	if (seal) {
-		while (gaccess::settle_seal(ix, *seal) == rotation::wait) { std::this_thread::yield(); }
+		while (gaccess::settle_seal(ix, *seal, false) == rotation::wait) { std::this_thread::yield(); }
 		gaccess::commit_sealed(ix, *seal);
 	}
 	while (gaccess::drain_builds(ix) == rotation::wait) { std::this_thread::yield(); }

@@ -406,7 +406,8 @@ documents and their deletes are still the serial ones; only segment boundaries m
   keeps no frozen buffer once its build ends.
 - **A checkpoint** splits into two chore items around the build. Item 1 is `checkpoint_work`'s
   capture of P_b, then the seal at P_b. The coroutine (`checkpoint_held`) queues item 2, which
-  waits for the seal's builds (claim, then `step::build_wait`), installs them and runs
+  waits for the workers to run the seal's builds (`step::seal_wait`: it keeps the front and the
+  ranges behind it apply past it; mechanisms "Item 2's lifecycle"), installs them and runs
   `sync_and_commit` (group.hh:1291) unchanged, with `ix_->commit()` replaced by the sealed
   complete: `files_.sync(b.files)`, `commit_at(P_b, ...)` (settles J when the head moves), the
   complete, `settle(I)`, and the finish. Publication and the unlink follow as today. Between the

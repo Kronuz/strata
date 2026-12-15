@@ -16,15 +16,17 @@ namespace group_test {
 
 // STRATA_GROUP_BUILDS=1 puts the groups' indexes on parallel ingest's path, deterministically
 // (docs/design/parallel-ingest.md): a small buffer share, so flush_owed rotates often, and an
-// executor that holds every segment build, so the writer claims each (at the stall or a
-// checkpoint's drain); other work runs at once on the poster's thread.
+// executor that runs each segment build as its own task on the group's chore scheduler, the
+// test's worker: one step, a crash point, between chore items; the writer claims a build still
+// queued at the stall or a pin's drain. Other work runs at once on the poster's thread.
 class held_builds_executor final : public strata::executor {
 public:
 	std::unique_ptr<group> open() override { return std::make_unique<eager_group>(); }
 	std::unique_ptr<group> open_for(strata::work_kind k) override {
-		if (k == strata::work_kind::flush) { return std::make_unique<held_group>(); }
+		if (k == strata::work_kind::flush) { return std::make_unique<held_group>(on); }
 		return open();
 	}
+	task::scheduler_ref on;  // the chore's, set before the index opens
 	std::uint64_t now() override { return 0; }
 	bool sleep_until(std::uint64_t, const task::cancel_token& stop) override { return !stop.requested(); }
 
@@ -38,15 +40,23 @@ private:
 	private:
 		task::cancel_source source_;
 	};
-	// Never run: the writer claims each build. The work is dropped with the group.
+	// Each build a task on `on`; one the writer claimed first finds nothing to run.
 	class held_group final : public group {
 	public:
-		void post(work w) override { held_.push_back(std::move(w)); }
-		void cancel() noexcept override { held_.clear(); }
+		explicit held_group(task::scheduler_ref s) : on_(s) {}
+		void post(work w) override {
+			task::spawn(on_, run(std::move(w), source_.token()), [](std::exception_ptr) {});
+		}
+		void cancel() noexcept override { source_.request(); }
 		void wait() override {}
 
 	private:
-		std::vector<work> held_;
+		static task::task<void> run(work w, task::cancel_token stop) {
+			w(stop);
+			co_return;
+		}
+		task::scheduler_ref on_;
+		task::cancel_source source_;
 	};
 };
 
@@ -73,6 +83,7 @@ public:
 		o.keyed = true;
 		o.storage = &storage;
 		if (group_builds()) {
+			builds_.on = chore;
 			o.background = &builds_;
 			o.buffer_share = 2048;
 		}

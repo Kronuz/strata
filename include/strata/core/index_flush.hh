@@ -287,7 +287,7 @@ auto basic_index<Layout>::drain_builds() -> rotation {
 }
 
 template <class Layout>
-auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through) -> rotation {
+auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through, bool claim) -> rotation {
 	require_outside_builds();
 	const writer_scope leased{*this};
 	live();
@@ -326,18 +326,19 @@ auto basic_index<Layout>::settle_builds(bool all, std::uint64_t through) -> rota
 		freeze();
 		if (frozen_.size() != before) { start_build(); }
 	}
-	// Rule 4 (or every build, for a checkpoint): the writer runs queued builds itself, oldest
-	// first, and waits only for ones a worker runs.
-	// A seal's (through): its buffers, frozen at or before it.
+	// Rule 4 (or every build, for a checkpoint's one-item form): the writer runs queued builds
+	// itself, oldest first, and waits only for ones a worker runs. A seal's (through): its
+	// buffers, frozen at or before it; without `claim` it waits for the workers to run them.
 	const auto owed = [&] {
 		if (through) { return !frozen_.empty() && frozen_.front()->job->freeze_number <= through; }
 		return all ? !frozen_.empty() : over_stall();
 	};
+	claim = claim || !build_group_;  // no executor: nothing else runs a queued build
 	while (owed()) {
-		const auto queued = std::find_if(frozen_.begin(), frozen_.end(), [&](const auto& f) { return (!through || f->job->freeze_number <= through) && f->job->claim(); });
+		const auto queued = !claim ? frozen_.end() : std::find_if(frozen_.begin(), frozen_.end(), [&](const auto& f) { return (!through || f->job->freeze_number <= through) && f->job->claim(); });
 		if (queued != frozen_.end()) {
 			run_build(**queued, *(*queued)->job, build_env_now());
-		} else if (frozen_.front()->job->state.load(std::memory_order_acquire) == build_job::running) {
+		} else if (const auto s = frozen_.front()->job->state.load(std::memory_order_acquire); s == build_job::running || s == build_job::queued) {
 			return rotation::wait;
 		}
 		if (install_ready()) { return failed(); }
@@ -691,12 +692,13 @@ struct group_access {
 	static rotation rotate(index& ix) { return ix.rotate(); }
 	static rotation drain_builds(index& ix) { return ix.drain_builds(); }
 	// A checkpoint's two items (parallel-ingest "The group's driver"): item 1 seals at the applied
-	// position; item 2 settles the seal's builds (claim, then wait: builds_finished() as for a
-	// rotate), then writes its edit and finishes. Entries apply between them.
+	// position; item 2 settles the seal's builds (wait: builds_finished() as for a rotate; with
+	// `claim`, the writer runs the queued ones first), then writes its edit and finishes. Entries
+	// apply between them. The group's item 2 never claims (parallel-ingest "Item 2's lifecycle").
 	static std::uint64_t seal(index& ix) { return ix.seal(); }
-	static rotation settle_seal(index& ix, std::uint64_t e) {
+	static rotation settle_seal(index& ix, std::uint64_t e, bool claim) {
 		if (ix.frozen_.empty() || ix.frozen_.front()->job->freeze_number > e) { return rotation::ready; }
-		return ix.settle_builds(false, e);
+		return ix.settle_builds(false, e, claim);
 	}
 	static void commit_sealed(index& ix, std::uint64_t e) { ix.commit_sealed(e); }
 	// Read before rotate() or drain_builds(): a wait parks until it moves.

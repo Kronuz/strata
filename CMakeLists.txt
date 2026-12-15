@@ -184,7 +184,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case})
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()
-  # The same cases on parallel ingest's path: small buffers whose builds the writer claims
+  # The same cases on parallel ingest's path: small buffers whose builds run as chore-scheduler tasks
   # (STRATA_GROUP_BUILDS, test/group/group_catalog_borrow.hh; docs/design/parallel-ingest.md).
   foreach(case rule-table held-cut checkpoint-cut close-cut running-cut release-cut roll-cut)
     add_test(NAME group_refound_builds_${case} COMMAND group_refound_test ${case})

@@ -1572,12 +1572,13 @@ private:
 	enum class rotation : std::uint8_t { ready, wait, stall };
 	rotation rotate();
 	rotation drain_builds();
-	// Every frozen buffer installed (all), or those frozen at or before freeze number `through`.
-	rotation settle_builds(bool all, std::uint64_t through = 0);
+	// Every frozen buffer installed (all), or those frozen at or before freeze number `through`;
+	// without `claim`, a seal's queued builds wait for a worker (wait).
+	rotation settle_builds(bool all, std::uint64_t through = 0, bool claim = true);
 
 	// The sealed commit (parallel-ingest "The seal table", rules 5 to 7). seal() freezes the
 	// active buffer at the applied position P and takes the commit's inputs as of P; it returns
-	// the seal's freeze number e_P. settle_builds(false, e_P) installs its buffers; commit_sealed()
+	// the seal's freeze number e_P. settle_builds(false, e_P, ...) installs its buffers; commit_sealed()
 	// then writes its edit (none when a later edit covers it, rule 5) and finishes: the cut at P
 	// published (rule 7), merges finished meanwhile published (rule 6), retain and reclaim.
 	struct sealed_segment;
