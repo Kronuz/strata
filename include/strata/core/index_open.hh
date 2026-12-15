@@ -75,7 +75,8 @@ basic_index<Layout>::~basic_index() {
 		}
 		pub_.reset();
 	}
-	segs_.clear();  // the segments drop here, under the lease
+	seals_.clear();  // the sealed segments' bits are shares of the live ones: dropped under the lease
+	segs_.clear();   // the segments drop here, under the lease
 	index_ranges();
 }
 
@@ -91,6 +92,7 @@ void basic_index<Layout>::close() {
 	leave();  // a failure throws before anything is torn down; the log keeps the group stored
 	detach_log();
 	end_merges();
+	seals_.clear();
 	segs_.clear();
 	index_ranges();
 	clear_buffer();

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mutants for parallel ingest (docs/design/parallel-ingest.md, quest strata-parallel-ingest).
 
-Each mutant breaks one rule; its test (parallel_ingest_test unless TESTS names another) must fail
+Each mutant breaks one rule; its test (parallel_ingest_test unless TESTS names another, with its arguments) must fail
 with it, or hang past HANG seconds, which counts as a failure. Usage:
   test/parallel_ingest_mutants.py BUILD_DIR NAME   one mutant: its test's status
   test/parallel_ingest_mutants.py BUILD_DIR --list
@@ -119,12 +119,26 @@ MUTANTS = {
     # D1 (DU2): the commit's edit goes out without its segments' files ordered ahead of it, so a cut
     # keeps the edit and loses the bytes it names (crash_after_sealed_edit).
     "sealed-files-unordered": [(COMMIT, "\t\tif (x.seg->unsynced) { files.push_back(x.seg->unsynced.get()); }\n", "")],
+    # The freeze is not all or nothing: its last allocation comes after the reservation moved to
+    # the job, so a retry after that throw leaves the reservation held forever (apply_atomic).
+    "freeze-unreserved": [(FLUSH, "\tfrozen_.reserve(frozen_.size() + 1);\n", "")],
+    # The pending seals drop after the destructor's lease: their sealed segments' bits are shares
+    # (owner-only). Fails in assert-on builds only (owner_only), so BUILD_DIR is a Debug build.
+    "seals-off-lease": [(OPEN, "\tseals_.clear();  // the sealed segments' bits are shares of the live ones: dropped under the lease\n", "")],
+    # A build's own records are owner state from the start: a build failing on a worker drops
+    # them off the lease (apply_atomic's worker sweep counts it in every build).
+    "build-owned-off": [(FLUSH, "\tseg->build_owned = true;  // the build's until its install, on whatever thread it fails\n", "")],
+    # The open takes next_segment from the manifest alone, not above every file on disk: a cut
+    # leaves a failed build's file at a later id, and the next build's create finds it (RC2).
+    "open-scan-off": [(OPEN, "std::max(m_.next_segment, max_segment + 1)", "((void)max_segment, m_.next_segment)")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
          "install-unreserved": "apply_atomic_test", "landings-partial": "apply_atomic_test",
          "kick-lost": "group_build_wait_test", "park-no-reread": "group_build_wait_test", "rule7-live-view": "prospect_parallel_ingest",
-         "unsynced-reset-all": "parallel_ingest_crash_test", "sealed-files-unordered": "parallel_ingest_crash_test"}
+         "unsynced-reset-all": "parallel_ingest_crash_test", "sealed-files-unordered": "parallel_ingest_crash_test",
+         "freeze-unreserved": "apply_atomic_test", "seals-off-lease": "group_lone_voter_test", "build-owned-off": "apply_atomic_test",
+         "open-scan-off": "parallel_ingest_crash_test enospc"}
 
 
 def main():
@@ -138,7 +152,7 @@ def main():
     if name not in MUTANTS:
         print(f"no mutant {name!r}", file=sys.stderr)
         return 127
-    test = TESTS.get(name, TEST)
+    test, *args = TESTS.get(name, TEST).split()  # the target, then its arguments
     saved, mutated = {}, {}
     try:
         for path, old, new in MUTANTS[name]:
@@ -149,12 +163,12 @@ def main():
                 return 127
             mutated[f] = text.replace(old, new)
             f.write_text(mutated[f])
-        built = subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True, text=True)
+        built = subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True, text=True, check=False)
         if built.returncode != 0:
             print(built.stdout[-4000:] + built.stderr[-4000:], file=sys.stderr)
             return 127
         try:
-            rc = subprocess.run([str(build / test)], timeout=HANG).returncode
+            rc = subprocess.run([str(build / test), *args], timeout=HANG, check=False).returncode
         except subprocess.TimeoutExpired:
             print(f"FAIL: mutant {name}: {test} hung past {HANG} s")
             rc = 3  # not 124, which a job reads as its own timeout
@@ -163,7 +177,7 @@ def main():
     finally:
         for f, text in saved.items():
             f.write_text(text)
-        subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True)
+        subprocess.run(["cmake", "--build", str(build), "--target", test, "-j", "4"], capture_output=True, check=False)
 
 
 if __name__ == "__main__":

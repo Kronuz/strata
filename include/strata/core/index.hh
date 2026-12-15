@@ -1814,15 +1814,17 @@ private:
 		bool facts_known = false;
 		bool deletes_dirty = false;          // deletes since the head (manifest-log D3)
 		bool damaged = false;                // a background merge found it corrupt; heal() clears it
+		bool build_owned = false;            // a build's record until its install: no other holder
 		std::shared_ptr<load_context> ctx;
 		vouch claim;
 		open_segment(files::segment_ref r, std::shared_ptr<load_context> c, vouch v = {})
 			: ref(r), deleted((r.doc_count + 63) / 64), ctx(std::move(c)), claim(v) {}
 		open_segment(const open_segment&) = delete;
 		open_segment& operator=(const open_segment&) = delete;
-		// Dropped under the write lease, and unmapped there (D4, D6; SR-D5). The marker is static.
+		// Dropped under the write lease, and unmapped there (D4, D6; SR-D5); a build's own record
+		// may drop on its worker. The marker is static.
 		~open_segment() {
-			detail::owner_only();
+			if (!build_owned) { detail::owner_only(); }
 			if (const void* b = body_.load(std::memory_order_relaxed); b && b != failed_marker()) { delete static_cast<const segment_body*>(b); }
 		}
 		// Installs the body this path just made or mapped, before the record is shared, and records

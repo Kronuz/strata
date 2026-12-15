@@ -39,8 +39,9 @@ MUTANTS = {
     "close-index-unflushed": ("crash seed=1 plain two power split index", [(GROUP,
         "\t\t});\n\t\tsettle(files_.io());\n", "\t\t});\n")]),
     # C1: the journal flushed once at the close's start, not before each checkpoint's commit: a
-    # write placed during the close's checkpoints is past it.
-    "close-flush-early": ("crash plain", [(GROUP,
+    # write placed during the close's checkpoints is past it. checkpoint-cut checks each
+    # checkpoint's settle (journal 0, index 1 here); `crash plain` places no write there.
+    "close-flush-early": ("checkpoint-cut 16", [(GROUP,
         "\t\tcommit_at(b.position, [&] {\n", "\t\tcommit_at(0, [&] {\n"), (GROUP,
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n",
         "\ttask::task<void> close(cs::Close mode = cs::Close::now) {\n\t\tclosing_.store(true);\n\t\tloop_->host().flush_device();\n")]),

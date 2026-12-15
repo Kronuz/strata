@@ -18,6 +18,7 @@ void basic_index<Layout>::refresh() {
 template <class Layout>
 auto basic_index<Layout>::streamed_segment(std::unique_ptr<kronuz::journal::File> file, files::segment_ref ref, const std::shared_ptr<load_context>& load, flush_charge* held) -> std::unique_ptr<open_segment> {
 	auto seg = std::make_unique<open_segment>(ref, load);
+	seg->build_owned = true;  // the build's until its install, on whatever thread it fails
 	std::shared_ptr<const kronuz::journal::Mapping> m = map_output(*file);
 	if (m && m->bytes().size() == ref.size) {
 		seg->ref.footer_crc = format::decode_footer(m->bytes()).toc_crc;
@@ -90,9 +91,11 @@ void basic_index<Layout>::freeze() {
 	}
 	assert(pending_docs_.empty());
 	buffer& b = *wb_;
+	// All or nothing: every allocation first, so a throw leaves the buffer active and every count
+	// as it was; the retry applies the pending deletes again under the same freeze number.
 	auto j = std::make_shared<build_job>();
-	j->freeze_number = ++freezes_;
-	apply_pending(j->freeze_number);
+	frozen_.reserve(frozen_.size() + 1);
+	apply_pending(freezes_ + 1);
 	for (std::size_t i = 0; i < b.order.size(); ++i) {
 		if (newest(b, b.order[i].ref)) { j->newest.push_back(b.order[i].ref); }
 	}
@@ -101,13 +104,17 @@ void basic_index<Layout>::freeze() {
 	if (!j->newest.empty()) {
 		runs = inverting() ? 1 : std::max<std::size_t>(1, std::min(opts_.flush_threads, j->newest.size() / std::max<std::size_t>(1, opts_.flush_min_docs)));
 	}
-	for (std::size_t k = 0; k < runs; ++k) {
-		j->ids.push_back(cur_.next_segment++);  // never reused while a file of its name may exist
-		j->identities.push_back(new_identity());
-	}
+	j->ids.reserve(runs);
+	j->identities.reserve(runs);
 	j->bytes = buffered_bytes_of(b) + map_bytes_of(b);
 	if constexpr (requires(inverter& x) { x.drain_for_flush(); }) {
 		if (b.inv) { b.inv->buf.drain_for_flush(); }  // the build reads only what the freeze drained
+	}
+	// From here on nothing throws.
+	j->freeze_number = ++freezes_;
+	for (std::size_t k = 0; k < runs; ++k) {
+		j->ids.push_back(cur_.next_segment++);  // never reused while a file of its name may exist
+		j->identities.push_back(new_identity());
 	}
 	frozen_bytes_ += j->bytes;
 	j->reserved = reserved_ - frozen_reserved_;  // the active buffer's, since the last freeze
@@ -121,6 +128,7 @@ void basic_index<Layout>::apply_pending(std::uint64_t freeze_number) {
 	if (!wb_) { return; }
 	if (!wb_->pending.empty()) { await_log(); }
 	buffer& b = *wb_;
+	deleted_since_.reserve(deleted_since_.size() + b.pending.size());  // a throw leaves no entry without its bit
 	for (const auto& [id, ord] : b.pending) {
 		if (id & frozen_copy) {
 			// A frozen buffer's copy: it waits on that buffer's list for its install (rule 1).
@@ -133,9 +141,9 @@ void basic_index<Layout>::apply_pending(std::uint64_t freeze_number) {
 		if (it == segs_.end() || (*it)->ref.id != id) { fence("strata: freeze: a pending delete names no segment"); }
 		auto& s = **it;
 		if (!s.deleted.test(ord)) {
-			deleted_since_.push_back({id, ord, freeze_number});  // the change list's site at a freeze (manifest-log D3)
 			s.deleted.set(ord);  // a clone when a view shares them (shared-reader D3)
 			++s.dead;
+			deleted_since_.push_back({id, ord, freeze_number});  // the change list's site at a freeze (manifest-log D3)
 		}
 		s.deletes_dirty = true;
 	}
@@ -458,6 +466,7 @@ void basic_index<Layout>::install_built() {
 	frozen_reserved_ -= j.reserved;
 	for (std::size_t k = 0; k < n; ++k) {
 		open_segment& g = *j.out[k];
+		g.build_owned = false;  // owner state from here on
 		g.deleted = std::move(st[k].bits);
 		g.dead = st[k].dead;
 		g.deletes_dirty = st[k].dirty;

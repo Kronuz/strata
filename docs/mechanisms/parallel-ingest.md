@@ -14,13 +14,20 @@ chore in `include/strata/group/group.hh`.
   lists its newest records, takes the next freeze number, its segment ids and identities (in
   freeze order, as the serial flush took them), its bytes (`frozen_bytes_`, rule 4) and its
   storage reservation (`frozen_reserved_`). The buffer stays in `frozen_` and lookups read it.
+  All or nothing: every allocation comes first, so a throw leaves the buffer active and every
+  count as it was, and the retry applies the pending deletes again under the same freeze number.
 - **Build** (`run_build()`, static, any thread once claimed): a function of the frozen buffer and
   its job. It writes the segment files unsynced and leaves the job `built`, or removes every name
-  of its ids, best effort, and leaves it `failed` with the error.
+  of its ids, best effort, and leaves it `failed` with the error. Its segment records are
+  `build_owned`: only the build holds them, so a failing build drops them on its worker without the
+  lease that every other segment record's drop requires.
 - **Install** (`install_built()`, on the writer, oldest first): the segments join `segs_` in id
-  order, the ledger takes their files and the reservation ends, the deletes deferred to the buffer
-  apply, and the active buffer's pending deletes naming it are renamed to its segments. An install
-  publishes nothing.
+  order and become owner state (`build_owned` cleared), the ledger takes their files and the
+  reservation ends, the deletes deferred to the buffer apply, and the active buffer's pending
+  deletes naming it are renamed to its segments. An install publishes nothing.
+
+Pending seals hold shares of live segments' deleted bits (owner state): `close()` and the
+destructor drop them under the lease, before the segments.
 
 ## The build job's state word
 

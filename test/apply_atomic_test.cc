@@ -6,7 +6,8 @@
 // merge's sources, one installing held builds (with and without a pending seal), and an install,
 // with an allocation failing at each point, alone and with the next one: unfenced it changed
 // nothing, fenced it reopens to the old or new state (SR4); a reader's view held across it reads
-// as before.
+// as before. A held build run on a worker thread, an allocation failing at each point, changes no
+// owner-only state off the lease.
 #include "kv_test.hh"
 
 #include "strata/core/executor.hh"
@@ -18,6 +19,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 #if defined(__SANITIZE_THREAD__)
@@ -112,6 +114,13 @@ struct held_executor final : executor {
 	bool sleep_until(std::uint64_t, const task::cancel_token&) override { return true; }
 };
 using gaccess = strata::group_access<document_layout>;
+namespace strata {
+struct index_test_access {
+	// The storage reservations still held: none once a commit or an install has every buffer on disk.
+	template <class Ix>
+	static std::pair<std::uint64_t, std::uint64_t> reservations(const Ix& ix) { return {ix.reserved_, ix.frozen_reserved_}; }
+};
+}  // namespace strata
 
 // S1 holds Q1 and S2 holds Q2; with `damage`, S1's keys section is damaged at its size, so the
 // open passes and the first read of that region throws corrupt_segment. With `builds`, the index
@@ -423,6 +432,10 @@ static durable_outcome durable_attempt(const durable_case& c, std::size_t n, con
 	try {
 		c.step(w);
 		live = digest(*w.ix);
+		if (const auto [r, f] = strata::index_test_access::reservations(*w.ix); r || f) {
+			std::fprintf(stderr, "%s alloc N=%zu: the retry leaves reservations held (%llu, %llu frozen)\n", c.name, n, (unsigned long long)r, (unsigned long long)f);
+			return durable_outcome::wrong;
+		}
 		w.ix->close();
 		w.ix.reset();
 		reopened = digest(w.ix.emplace(kv_index::open(w.io, w.o)));
@@ -460,6 +473,44 @@ static void durable_sweep(const durable_case& c, std::size_t burst) {
 	std::printf("  %s, %zu more failing after each: %zu allocation points, %zu retried, %zu fenced (%zu after the edit was durable), %zu absorbed\n", c.name, burst,
 		retried + fenced + absorbed, retried, fenced, durable, absorbed);
 	CHECK(retried > 20 && durable > 0);
+}
+
+// A held build run on a pool worker (off the lease, as work_pool_executor runs it), with an
+// allocation failing at each point: what the build made and drops there is its own, never owner
+// state changed off the lease. The owner's commit then installs or retries it.
+static void worker_build_sweep() {
+	const bool aborts = strata::detail::abort_on_owner_break().exchange(false);  // counted, not aborted
+	std::size_t points = 0, breaks = 0;
+	for (std::size_t n = 1; n < 5000; ++n) {
+		world w(false, false, true, true);
+		prepare_held_builds(w, false);
+		const std::uint64_t before = strata::detail::off_owner_changes().load();
+		fired = false;
+		std::thread([&, work = std::move(w.ex.queue.front())]() mutable {
+			const strata::off_owner_scope worker;
+			fail_countdown = n;
+			try {
+				work(task::cancel_token{});
+			} catch (...) {
+			}
+			fail_countdown = fail_more = 0;
+			work = nullptr;  // what it holds ends inside the mark, as on the pool
+		}).join();
+		w.ex.queue.erase(w.ex.queue.begin());
+		if (const std::uint64_t d = strata::detail::off_owner_changes().load() - before) {
+			std::fprintf(stderr, "worker build alloc N=%zu: %llu owner-only changes off the lease\n", n, (unsigned long long)d);
+			++breaks;
+		}
+		try {
+			w.ix->commit();
+		} catch (const std::exception&) {
+		}
+		if (!fired) { break; }
+		++points;
+	}
+	strata::detail::abort_on_owner_break().store(aborts);
+	std::printf("  a build on a worker: %zu allocation points, %zu off the lease\n", points, breaks);
+	CHECK(points > 10 && breaks == 0);
 }
 
 int main() {
@@ -532,6 +583,7 @@ int main() {
 		{"commit installing held builds", false, [](world& w) { prepare_held_builds(w, false); }, commit, true},
 		{"commit installing held builds under a pending seal", false, [](world& w) { prepare_held_builds(w, true); }, commit, true},
 	};
+	worker_build_sweep();
 	for (const auto& c : cases) {
 		durable_sweep(c, 0);
 		durable_sweep(c, 1);  // a fence whose own message cannot be allocated still fences
