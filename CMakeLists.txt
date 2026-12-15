@@ -197,7 +197,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
   add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
   target_link_libraries(group_install_bundle_test PRIVATE strata::group)
-  foreach(case restart busy seal)
+  foreach(case restart busy seal seal-damage)
     add_test(NAME group_install_bundle_${case} COMMAND group_install_bundle_test ${case})
     set_tests_properties(group_install_bundle_${case} PROPERTIES TIMEOUT 600)
   endforeach()
@@ -248,6 +248,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_compile_definitions(group_build_wait_test PRIVATE STRATA_GROUP_TEST_HOOKS=1)
   add_test(NAME group_build_wait COMMAND group_build_wait_test)
   set_tests_properties(group_build_wait PROPERTIES TIMEOUT 300)
+  # The same with loop and chore on inline_schedulers the test's thread drives (a build's end wakes
+  # them through post_call).
+  add_test(NAME group_build_wait_inline COMMAND group_build_wait_test inline)
+  set_tests_properties(group_build_wait_inline PROPERTIES TIMEOUT 300)
   # A group's close in the mode its caller names (docs/mechanisms/group-close.md).
   add_executable(group_close_mode_test test/group/group_close_mode_test.cc)
   target_link_libraries(group_close_mode_test PRIVATE strata::group)
