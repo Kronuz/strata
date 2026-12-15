@@ -19,6 +19,15 @@
 #include <string>
 #include <vector>
 
+namespace strata {
+struct index_test_access {
+	// The index's next commit rolls its manifest log over: a new log by rename, synced by the
+	// directory's sync, which orders nothing on a plain macOS disk.
+	template <class Ix>
+	static void owe_rollover(Ix& ix) { ix.rollover_owed_ = true; }
+};
+}  // namespace strata
+
 namespace {
 
 using namespace group_test;
@@ -1393,7 +1402,9 @@ std::optional<cs::Index> retiring(world& w, node& x, std::mt19937_64& gen) {
 	return floor;
 }
 // The checkpoint under test, the index's drive cut `n` mutations in (~0: uncut). Its mutations.
-std::uint64_t retiring_checkpoint(world& w, node& x, std::uint64_t n) {
+// `roll`: its commit rolls strata's log over, so the head that drops the key's segment is a rename.
+std::uint64_t retiring_checkpoint(world& w, node& x, std::uint64_t n, bool roll = false) {
+	if (roll) { strata::index_test_access::owe_rollover(x.p->g->strata()); }
 	const auto before = x.dir_disk.mutations();
 	if (n != ~std::uint64_t(0)) { x.dir_disk.power_off_after(n); }
 	auto c = start(x.p->loop_ref(), x.p->g->checkpoint());
@@ -1408,15 +1419,17 @@ std::uint64_t retiring_checkpoint(world& w, node& x, std::uint64_t n) {
 }
 
 // Rows 1 and 15-16 (F1, F4): a power cut at each index mutation `n` of the retiring checkpoint and
-// after its end, each end. The reopen is sound and replays.
-void mid_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end) {
-	context = "mid cut, " + disks(one_disk) + ", at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
+// after its end, each end. The reopen is sound and replays. `roll` (`roll-cut`): the checkpoint's
+// commit rolls strata's log over, whose rename only the reclaim's ordering point orders ahead of
+// the dropped segment's removal (the edit's sync_data orders itself).
+void mid_cut(std::uint64_t seed, bool one_disk, std::uint64_t n, int end, bool roll = false) {
+	context = std::string(roll ? "roll cut, " : "mid cut, ") + disks(one_disk) + ", at index mutation " + std::to_string(n) + ", " + cut_ends[end] + ", seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
 	const auto floor = retiring(w, x, gen);
 	if (!floor) { return; }
-	retiring_checkpoint(w, x, n);
+	retiring_checkpoint(w, x, n, roll);
 	const auto before = cut_past(w, x, end, *floor);
 	++cases;
 	if (!check(opened(w, x), "the group opens after the cut: " + error_of(x.p->opening))) { return; }
@@ -1449,13 +1462,13 @@ void kill_cut(std::uint64_t seed, bool one_disk, std::optional<std::uint64_t> n,
 	replayed(w, x, *floor, before);
 }
 // The retiring checkpoint's index mutations, uncut.
-std::uint64_t retiring_mutations(std::uint64_t seed, bool one_disk) {
+std::uint64_t retiring_mutations(std::uint64_t seed, bool one_disk, bool roll = false) {
 	context = "retiring checkpoint, " + disks(one_disk) + ", uncut, seed " + std::to_string(seed);
 	world w(1, seed, false, {}, one_disk);
 	std::mt19937_64 gen(seed);
 	auto& x = *w.nodes.at(1);
 	if (!retiring(w, x, gen)) { return 0; }
-	return retiring_checkpoint(w, x, ~std::uint64_t(0));
+	return retiring_checkpoint(w, x, ~std::uint64_t(0), roll);
 }
 
 // Rows 5-6 (F3): a damaged index at open (every manifest log's header flipped): `open_index` marks
@@ -2082,14 +2095,16 @@ int main(int argc, char** argv) {
 	}
 	// The removals' cut cases (group-close.md, "Every removal and rename"), seeds 1 to N, one disk
 	// and two, each end: `retire-cut [N]` (default 8) after the second and the third checkpoint;
-	// `mid-cut [N]` and `kill-cut [N]` (default 4) at each index mutation of the retiring
-	// checkpoint and after its end, `kill-cut` also before it; `quarantine-cut [N]` (default 8).
-	if (only == "retire-cut" || only == "mid-cut" || only == "kill-cut" || only == "quarantine-cut") {
-		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : only == "retire-cut" || only == "quarantine-cut" ? 8 : 4;
+	// `mid-cut [N]`, `roll-cut [N]` (its commit a rollover; default 32) and `kill-cut [N]` (default 4) at each
+	// index mutation of the retiring checkpoint and after its end, `kill-cut` also before it;
+	// `quarantine-cut [N]` (default 8).
+	if (only == "retire-cut" || only == "mid-cut" || only == "roll-cut" || only == "kill-cut" || only == "quarantine-cut") {
+		const std::uint64_t n = argc > 2 ? std::stoull(argv[2]) : only == "retire-cut" || only == "quarantine-cut" ? 8 : only == "roll-cut" ? 32 : 4;
+		const bool roll = only == "roll-cut";
 		failures_shown = failures_fatal = 1000000;
 		for (std::uint64_t seed = 1; seed <= n; ++seed) {
 			for (const bool one_disk : {false, true}) {
-				const std::uint64_t total = only == "mid-cut" || only == "kill-cut" ? retiring_mutations(seed, one_disk) : 0;
+				const std::uint64_t total = only == "mid-cut" || roll || only == "kill-cut" ? retiring_mutations(seed, one_disk, roll) : 0;
 				if (seed == 1 && total) { std::printf("refound: %s, %s: the retiring checkpoint makes %llu index mutations\n", only.c_str(), disks(one_disk).c_str(), ull(total)); }
 				for (int end = 0; end < 4; ++end) {
 					if (only == "retire-cut") {
@@ -2099,8 +2114,8 @@ int main(int argc, char** argv) {
 					} else {
 						if (only == "kill-cut") { kill_cut(seed, one_disk, std::nullopt, end); }
 						for (std::uint64_t k = 0; k <= total; ++k) {
-							if (only == "mid-cut") {
-								mid_cut(seed, one_disk, k, end);
+							if (only == "mid-cut" || roll) {
+								mid_cut(seed, one_disk, k, end, roll);
 							} else {
 								kill_cut(seed, one_disk, k, end);
 							}

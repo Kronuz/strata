@@ -172,6 +172,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME group_refound_${case} COMMAND group_refound_test ${case} 4)
     set_tests_properties(group_refound_${case} PROPERTIES TIMEOUT 1200)
   endforeach()
+  # A rolled-over head is a rename only reclaim's point orders: losing it beside a kept removal is a
+  # coin's draw (two disks, end 2), which 32 seeds reach (refound_mutants.py, reclaim-unordered).
+  add_test(NAME group_refound_roll-cut COMMAND group_refound_test roll-cut)
+  set_tests_properties(group_refound_roll-cut PROPERTIES TIMEOUT 1200)
   # The restart twins: a kill inside the damaged open's marking, and a killed re-found's
   # refound_finish, then a cut; row 7, a close that keeps a pin rather than move strata's head (each
   # case's own seeds; group-close.md, "Every removal and rename"); and the rule table's cells by
@@ -182,7 +186,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endforeach()
   # The same cases on parallel ingest's path: small buffers whose builds the writer claims
   # (STRATA_GROUP_BUILDS, test/group/group_catalog_borrow.hh; docs/design/parallel-ingest.md).
-  foreach(case rule-table held-cut checkpoint-cut close-cut running-cut release-cut)
+  foreach(case rule-table held-cut checkpoint-cut close-cut running-cut release-cut roll-cut)
     add_test(NAME group_refound_builds_${case} COMMAND group_refound_test ${case})
     set_tests_properties(group_refound_builds_${case} PROPERTIES TIMEOUT 1200 ENVIRONMENT STRATA_GROUP_BUILDS=1)
   endforeach()

@@ -101,14 +101,17 @@ MUTANTS = {
     "damage-marked-unordered": ("quarantine-kill-cut", [(REPAIR,
         "\tif (!marked_damaged(dir)) {\n",
         "\tif (marked_damaged(dir)) { return; }\n\t{\n")]),
-    # Removals rows 16-18 (F4): strata's reclaim removes what an edit dropped with the edit only
-    # synced, not ordered ahead: a cut keeps the removal and loses the edit (damaged). Also kills
-    # `release-cut 64` (the superseded release's reclaim, which the damage check sees: F5).
-    "reclaim-unordered": ("mid-cut 4", [(STORAGE,
+    # Removals rows 16-18 (F4): strata's reclaim removes what a new head dropped with the head not
+    # ordered ahead. An edit's sync_data orders itself (a barrier on plain macOS, durable elsewhere),
+    # so mid-cut cannot see it; a rollover's head is a rename that a plain macOS directory fsync
+    # leaves unordered: a cut keeps the removal and loses the rename (damaged). faultfs reaches that
+    # state only by the name coin, which `roll-cut 32` draws (seeds 9, 10 and 16 on the serial path).
+    "reclaim-unordered": ("roll-cut 32", [(STORAGE,
         "\tif (!reclaim_.empty() && bytes && !order_reclaim()) { return 0; }\n", "")]),
     # Removals row 16 (F4): retain queues the files a new head dropped and keeps the queue ordered,
-    # so reclaim places no point after the edit: a cut keeps the removal and loses the edit.
-    "queue-unordered": ("mid-cut 4", [(CHECKPOINT,
+    # so reclaim places no point after a rollover's rename: a cut keeps the removal and loses the
+    # rename (as reclaim-unordered).
+    "queue-unordered": ("roll-cut 32", [(CHECKPOINT,
         "\tif (!out.empty() && !head_ordered_) { reclaim_ordered_ = false; }  // their removal waits for a point\n", "")]),
     # Removals row 19 (F4): retention's gate syncs the open's inherited head, not ordering it ahead
     # of the removals it allows (and reclaim takes it as ordered): a cut keeps a removal and loses
