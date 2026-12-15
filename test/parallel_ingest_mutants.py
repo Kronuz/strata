@@ -143,7 +143,8 @@ MUTANTS = {
     # The notifier fires from the worker's task, not run_build's end: a seal build the writer ran
     # wakes no waiting checkpoint (group_build_wait seal-on-jc).
     "notifier-in-task": [(FLUSH, "\tenv.owner->ended();  // wherever it ran: a worker, or the writer (parallel-ingest \"Waits\")\n", ""),
-                         (FLUSH, "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t});", "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t\tsig->ended();\n\t});")],
+                         (FLUSH, "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t});", "\t\tif (j->claim()) { run_build(*b, *j, env); }\n\t\tsig->ended();\n\t});")],    # D209: item 2 commits a seal an image install voided, publishing its bundle older than the image.
+    "item2-commits-void": [(GROUP, "\t\t\tif (group_access<layout>::seal_void(*ix_, out.sealed)) {", "\t\t\tif (false) {")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
@@ -153,7 +154,8 @@ TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush
          "freeze-unreserved": "apply_atomic_test", "seals-off-lease": "group_lone_voter_test", "build-owned-off": "apply_atomic_test",
          "open-scan-off": "parallel_ingest_crash_test enospc", "item2-claims": "group_build_wait_test checkpoint",
          "wait-any-build": "group_build_wait_test later-first", "wait-cancels": "group_build_wait_test cancel",
-         "notifier-in-task": "group_build_wait_test seal-on-jc"}
+         "notifier-in-task": "group_build_wait_test seal-on-jc",
+         "item2-commits-void": "group_install_bundle_test seal"}
 
 
 def main():

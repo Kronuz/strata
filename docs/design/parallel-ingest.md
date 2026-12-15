@@ -418,6 +418,12 @@ documents and their deletes are still the serial ones; only segment boundaries m
   complete: `files_.sync(b.files)`, `commit_at(P_b, ...)` (settles J when the head moves), the
   complete, `settle(I)`, and the finish. Publication and the unlink follow as today. Between the
   two items JC applies entries above P_b.
+- **An image install supersedes a pending seal** (D209). The activation's `install()` replaces
+  the content every pending seal describes: it marks each void (dropping its share of the old
+  segments) and its `clear_buffer()` drops the seal's builds, which fires the notifier. A waiting
+  item 2 wakes, sees the void seal and drops it: no edit, no publication, and the serializer goes.
+  The install never takes the serializer item 2 holds, so neither waits on the other. Item 2 at
+  the chore before the install commits first, and the install then finds no seal.
 - **Pins and releases keep one item.** `pin_wanted` (group.hh:1571) is read in item 1. When the
   checkpoint pins (`make_pin`'s two commits) or a release waits for it (`release_pins`, D199),
   item 1 seals, waits for the builds in place and runs item 2's steps and `release_pins` inside

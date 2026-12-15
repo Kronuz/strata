@@ -197,7 +197,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
   add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
   target_link_libraries(group_install_bundle_test PRIVATE strata::group)
-  foreach(case restart busy)
+  foreach(case restart busy seal)
     add_test(NAME group_install_bundle_${case} COMMAND group_install_bundle_test ${case})
     set_tests_properties(group_install_bundle_${case} PROPERTIES TIMEOUT 600)
   endforeach()

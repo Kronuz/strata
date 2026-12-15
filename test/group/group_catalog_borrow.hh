@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace group_test {
 
@@ -23,10 +25,17 @@ class held_builds_executor final : public strata::executor {
 public:
 	std::unique_ptr<group> open() override { return std::make_unique<eager_group>(); }
 	std::unique_ptr<group> open_for(strata::work_kind k) override {
-		if (k == strata::work_kind::flush) { return std::make_unique<held_group>(on); }
+		if (k == strata::work_kind::flush) { return std::make_unique<held_group>(*this); }
 		return open();
 	}
 	task::scheduler_ref on;  // the chore's, set before the index opens
+	// While set, posted builds wait in `held` (still queued: the writer may claim them) until release().
+	bool hold = false;
+	std::vector<work> held;
+	void release() {
+		hold = false;
+		for (auto& w : std::exchange(held, {})) { task::spawn(on, run(std::move(w), {}), [](std::exception_ptr) {}); }
+	}
 	std::uint64_t now() override { return 0; }
 	bool sleep_until(std::uint64_t, const task::cancel_token& stop) override { return !stop.requested(); }
 
@@ -40,22 +49,26 @@ private:
 	private:
 		task::cancel_source source_;
 	};
+	static task::task<void> run(work w, task::cancel_token stop) {
+		w(stop);
+		co_return;
+	}
 	// Each build a task on `on`; one the writer claimed first finds nothing to run.
 	class held_group final : public group {
 	public:
-		explicit held_group(task::scheduler_ref s) : on_(s) {}
+		explicit held_group(held_builds_executor& e) : e_(e) {}
 		void post(work w) override {
-			task::spawn(on_, run(std::move(w), source_.token()), [](std::exception_ptr) {});
+			if (e_.hold) {
+				e_.held.push_back(std::move(w));
+				return;
+			}
+			task::spawn(e_.on, run(std::move(w), source_.token()), [](std::exception_ptr) {});
 		}
 		void cancel() noexcept override { source_.request(); }
 		void wait() override {}
 
 	private:
-		static task::task<void> run(work w, task::cancel_token stop) {
-			w(stop);
-			co_return;
-		}
-		task::scheduler_ref on_;
+		held_builds_executor& e_;
 		task::cancel_source source_;
 	};
 };
@@ -110,6 +123,7 @@ public:
 	G& operator*() const noexcept { return *g_; }
 	explicit operator bool() const noexcept { return g_ != nullptr; }
 	index_type& index() noexcept { return *ix_; }
+	held_builds_executor& builds() noexcept { return builds_; }
 
 private:
 	held_builds_executor builds_;  // outlives the index

@@ -10,7 +10,12 @@
 // runs only while the learner holds the image and fetches its pin (the flight Sending), so the
 // pinning checkpoint reaches consensus inside that window and is refused Busy; its publication
 // waits for the flight's release and retries, and the next flight installs: within two flights.
-// `group_install_bundle_test [restart|busy]`.
+// seal (D209; parallel-ingest "Item 2's lifecycle", the image-install column): a replica's
+// checkpoint waits off the chore for its seal's builds, held queued on its executor, while the
+// others checkpoint past it. Healed, it installs the leader's image, which voids the pending seal
+// and drops its builds: the waiting item 2 wakes, commits nothing and publishes no bundle, and the
+// serializer goes (the replica's next checkpoint publishes). Its digest equals the others'.
+// `group_install_bundle_test [restart|busy|seal]`.
 #include "world.hh"
 
 #include <cstdio>
@@ -204,6 +209,51 @@ void busy(std::uint64_t seed) {
 	if (check(w.settle(), "the cluster settles with the learner")) { same_digests(w); }
 }
 
+void seal(std::uint64_t seed) {
+	context = "seal, seed " + std::to_string(seed);
+	world w(3, seed);
+	std::mt19937_64 gen(seed);
+	if (!check(w.settle(), "the cluster settles") || !check(write_n(w, gen, 6) && w.settle(), "writes reach every replica")) { return; }
+	auto* l = w.leader();
+	if (!check(l, "a leader")) { return; }
+	auto& x = *w.nodes.at(l->id % 3 + 1);
+	auto& ex = x.p->g.builds();
+	ex.hold = true;
+	if (!check(write_n(w, gen, 2) && w.settle(), "writes the seal freezes")) { return; }
+	auto k = start(x.p->loop_ref(), x.p->g->checkpoint());
+	for (int i = 0; i < 4000 && !k->done; ++i) { w.step(); }
+	if (!check(!k->done && !ex.held.empty(), "the checkpoint waits for its seal's held builds (" + std::to_string(ex.held.size()) + " held)")) { return; }
+	const auto before = x.p->g->recovered().position;
+	w.isolated.insert(x.id);
+	if (!check(write_n(w, gen, 2), "the others commit without it")) { return; }
+	cs::Index base = ~cs::Index(0);
+	for (auto& [id, y] : w.nodes) {
+		if (y.get() == &x) { continue; }
+		auto c = start(y->p->loop_ref(), y->p->g->checkpoint());
+		for (int i = 0; i < 40000 && !c->done; ++i) { w.step(); }
+		if (!check(c->done && !c->error && c->value, "node " + std::to_string(id) + "'s checkpoint: " + what(c->error))) { return; }
+		base = std::min(base, c->value->through);
+	}
+	if (!check(x.applied() < base, "the checkpoints pass the isolated replica")) { return; }
+	w.isolated.clear();
+	for (int i = 0; i < 400000 && !k->done; ++i) { w.step(); }
+	check(x.p->g->installs() >= 1, "the replica installs the leader's image while its checkpoint waits");
+	check(k->done && !k->error && k->value, "the waiting checkpoint answers once the install voided its seal: " + what(k->error));
+	check(!x.fenced(), "the replica is not fenced: " + (x.fenced() ? x.fence_reason() : std::string()));
+	const auto at = x.p->g->installed_at();
+	if (k->value) { check(k->value->through == at, "it publishes no bundle of its own: answers the image's " + std::to_string(at) + ", not " + std::to_string(k->value->through)); }
+	check(x.p->g->recovered().position == at && at > before, "the replica's bundle is the image's: " + std::to_string(x.p->g->recovered().position) + ", image " + std::to_string(at));
+	const auto held = ex.held.size();
+	ex.release();  // the dropped builds: each finds its claim failed and runs nothing
+	if (!check(w.settle() && write_n(w, gen, 2) && w.settle(), "the cluster settles and writes after the install")) { return; }
+	auto again = start(x.p->loop_ref(), x.p->g->checkpoint());
+	for (int i = 0; i < 40000 && !again->done; ++i) { w.step(); }
+	check(again->done && !again->error && again->value && again->value->through > at, "the serializer went: the replica's next checkpoint publishes past the image: " + what(again->error));
+	std::printf("%s: seal waited with %zu builds held; image at %llu (bundle before %llu); next checkpoint %llu\n", context.c_str(), held, ull(at), ull(before),
+		ull(again->value ? again->value->through : 0));
+	if (check(w.settle(), "the cluster settles")) { same_digests(w); }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -215,6 +265,11 @@ int main(int argc, char** argv) {
 	}
 	if (only.empty() || only == "busy") {
 		for (std::uint64_t seed : {77, 3, 11}) { busy(seed); }
+	}
+	if (only.empty() || only == "seal") {
+		::setenv("STRATA_GROUP_BUILDS", "1", 1);  // the nodes' indexes on parallel ingest's path
+		for (std::uint64_t seed : {77, 3, 11}) { seal(seed); }
+		::unsetenv("STRATA_GROUP_BUILDS");
 	}
 	std::printf("install-bundle%s%s: %s\n", only.empty() ? "" : " ", only.c_str(), failures ? "FAIL" : "ok");
 	return failures ? 1 : 0;

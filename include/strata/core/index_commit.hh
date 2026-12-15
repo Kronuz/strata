@@ -98,13 +98,14 @@ void basic_index<Layout>::commit_sealed(std::uint64_t e) {
 	const writer_scope leased{*this};
 	live();
 	await_log();
-	if (!frozen_.empty() && frozen_.front()->job->freeze_number <= e) { throw std::logic_error("strata: a seal completes before its buffers install"); }
 	const auto at = std::find_if(seals_.begin(), seals_.end(), [&](const auto& s) { return s->freeze_number == e; });
 	if (at == seals_.end()) { throw std::logic_error("strata: no pending seal at that freeze number"); }
+	if (!(*at)->voided && !frozen_.empty() && frozen_.front()->job->freeze_number <= e) { throw std::logic_error("strata: a seal completes before its buffers install"); }
 	std::unique_ptr<seal_state> s = std::move(*at);
 	seals_.erase(at);
-	if (s->edits != edits_) {
-		// A later edit covers it (rule 5): nothing to write, and its cut is older than that edit's.
+	if (s->voided || s->edits != edits_) {
+		// A later edit covers it (rule 5), or an install voided it (D209): nothing to write, and
+		// its cut is older than that edit's.
 		guarded([&] { publish_merges(false, false); });
 		return;
 	}

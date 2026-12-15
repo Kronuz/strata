@@ -107,22 +107,33 @@ it queues item 2 at the chore's back, behind the ranges queued meanwhile. Item 2
 `rotate()` or a synchronous `flush()` installed first), and its claim loop finds nothing queued.
 The wait takes no cancel token: the serializer (`checkpoints_`) stays held until the seal
 commits, so one seal is pending at most; a cancel reaches only the publication.
+An image install (`activate_image` -> `adopt` -> `install()`) supersedes every pending seal (D209):
+`install()` marks it void, its share of the replaced segments dropped, and its `clear_buffer()`
+drops the seal's builds, which fires the notifier. Item 2 checks first: a void seal is dropped
+(`commit_sealed` writes nothing), and the checkpoint answers the image's position, publishing no
+bundle. The install runs on the chore and never takes `checkpoints_`; item 2 already at the chore
+ahead of it commits, and the install then finds no seal. Every seal the group holds is at or below
+the image (consensus installs only past the replica's applied index), so `install()` voids all.
 Without an executor item 1 takes no handles: nothing else runs a queued build, so item 2 queues
 at once and runs the seal's builds itself, the serial path.
 
-| Item 2 \ event | a later buffer's build ends first | the seal's build ends on a worker | the seal's build ends on JC | the seal's build fails | entry applied, freeze above e_P | cancel | fence | damage | close | `drop_builds` | power cut |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| waiting (handles queued or running; item 2 not queued) | woken, seal not ended: reads, waits again (later-first) | ended: item 2 queued (checkpoint) | rule 4 or a synchronous caller ran it; `run_build`'s end wakes the wait (seal-on-jc) | ended: item 2 queued | applies; changes tag above e_P; rotate freezes, posts, installs the seal's built buffers first; rule 4 at 2L claims queued builds oldest first | ignored: waits on (cancel) | the workers keep building; the wait ends within one build (fence) | as fence | waits for `checkpoints_` behind this checkpoint (close) | under close or an install's `clear_buffer`: fails queued builds and fires the notifier: the wait ends | durable: the last commit; the seal is memory only (crash past-seal) |
-| woken, seal not ended | - | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting |
-| queued (at the back) | the count moves; nothing else | - | - | - | runs ahead of it | the publication answers it | dropped by `push` or the queue: `group_fenced` (fence) | `refuse_damaged`: `replica_damaged` | as waiting | as waiting | as waiting |
-| running: `settle_seal` installs, `sync_and_commit(b, e_P)` | - | - | - | `stall` (reported); `resume()` retries on the writer, the item repeats | - | - | the running item stays and finishes | a throw on damaged bytes marks it | as waiting | - | the edit is durable or not (D1): before the seal, or at it (crash past-seal) |
-| done (committed, or covered by a bare commit: rule 5) | - | - | - | - | - | publication honors the token | - | - | - | - | at the seal |
+| Item 2 \ event | a later buffer's build ends first | the seal's build ends on a worker | the seal's build ends on JC | the seal's build fails | entry applied, freeze above e_P | cancel | fence | damage | close | `drop_builds` | image install (D209) | power cut |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| waiting (handles queued or running; item 2 not queued) | woken, seal not ended: reads, waits again (later-first) | ended: item 2 queued (checkpoint) | rule 4 or a synchronous caller ran it; `run_build`'s end wakes the wait (seal-on-jc) | ended: item 2 queued | applies; changes tag above e_P; rotate freezes, posts, installs the seal's built buffers first; rule 4 at 2L claims queued builds oldest first | ignored: waits on (cancel) | the workers keep building; the wait ends within one build (fence) | as fence | waits for `checkpoints_` behind this checkpoint (close) | under close or an install's `clear_buffer`: fails queued builds and fires the notifier: the wait ends | voids the seal; its `drop_builds` fails the queued builds, awaits a running one and fires the notifier: item 2 queued, drops the void seal, no edit, no publication (install-seal waiting) | durable: the last commit; the seal is memory only (crash past-seal) |
+| woken, seal not ended | - | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting | as waiting |
+| queued (at the back) | the count moves; nothing else | - | - | - | runs ahead of it | the publication answers it | dropped by `push` or the queue: `group_fenced` (fence) | `refuse_damaged`: `replica_damaged` | as waiting | as waiting | ahead of item 2 (it queued while item 2 waited): voids the seal, drops the built buffers; item 2 as waiting (install-seal built); behind it: as running | as waiting |
+| running: `settle_seal` installs, `sync_and_commit(b, e_P)` | - | - | - | `stall` (reported); `resume()` retries on the writer, the item repeats | - | - | the running item stays and finishes | a throw on damaged bytes marks it | as waiting | - | queued behind it on the chore: item 2 commits, the install finds no seal | the edit is durable or not (D1): before the seal, or at it (crash past-seal) |
+| done (committed, or covered by a bare commit: rule 5) | - | - | - | - | - | publication honors the token | - | - | - | - | no seal pending: the install as before | at the seal |
 
 Each cell names its test: `group_build_wait_test MODE` (checkpoint, close, later-first,
-seal-on-jc, cancel, fence) or `parallel_ingest_crash_test past-seal`; installs in either order
+seal-on-jc, cancel, fence), `group_install_bundle_test seal` (the image-install column) or
+`parallel_ingest_crash_test past-seal` and `install-seal` (waiting, built: a cut at each mutation
+from the install through the next commit reads the state before the seal, the image, or the image
+and the next commit); installs in either order
 are `parallel_ingest_crash_test past-seal` (a range's rotate installs the seal's buffers before
 item 2) and checkpoint (item 2 installs them). Mutants: item2-claims (no wait: item 2 runs the
-seal's queued build on JC), wait-any-build (the wait ends at any build's end, as
+seal's queued build on JC), item2-commits-void (item 2 commits a void seal and publishes its
+bundle, older than the image), wait-any-build (the wait ends at any build's end, as
 `builds_finished` moving), wait-cancels, notifier-in-task (the notifier fires only from the
 worker's task). Damage reaches item 2 through the same queue as a fence; its own group test is
 not written.

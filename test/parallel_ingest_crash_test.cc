@@ -11,6 +11,10 @@
 //   file left under a reused id.
 // - crash_past_seal (D206): the seal's builds left to the workers while entries apply past the
 //   seal, cut at each mutation from the builds through the sealed commit and the next commit.
+// - crash_install_seal (D209): an image install lands while a seal is pending, its builds queued
+//   (item 2 waiting) or built and not installed (item 2 queued): the seal goes void and commits
+//   nothing; cut at each mutation from the install through the next commit, the reopen reads the
+//   state before the seal, the image, or the image and the next commit's document.
 #define main parallel_ingest_main
 #include "parallel_ingest_test.cc"
 #undef main
@@ -329,13 +333,90 @@ static void crash_past_seal() {
 	CHECK(seen[1] > 0 && seen[2] > 0);
 }
 
-// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc|past-seal]`: one case, or all.
+// The source of crash_install_seal's image: a committed, pinned generation.
+static std::uint64_t image_source(fl::io& sio) {
+	auto s = kv_index::create(sio, sealed_options(5), uuid_of("pi-image"));
+	s.apply(tx({add("S1", "image"), add("A2", "image"), set_meta("m1", "image")}), {});
+	s.commit();
+	const std::uint64_t g = s.checkpoint();
+	s.close();
+	return g;
+}
+
+// From the pending seal: its builds run (`built`) or stay queued; the install voids the seal and
+// drops the buffers; item 2 drops the void seal; then one document and the next commit.
+static void install_seal_rest(side& par, std::uint64_t e, bool built, fl::io& sio, std::uint64_t g, std::vector<std::string>* states, const std::vector<std::string>& keys) {
+	const auto builds = gaccess::seal_builds(par.ix, e);
+	if (states) { CHECK(!builds.empty() && !gaccess::ended(builds)); }
+	if (built) { par.ex.run_all(); }
+	if (states) { CHECK(gaccess::ended(builds) == built); }
+	par.ix.install(sio, g);
+	if (states) {
+		CHECK(gaccess::ended(builds));  // drop_builds failed the queued ones: a waiting item 2 wakes
+		CHECK(gaccess::seal_void(par.ix, e));
+		states->push_back(state_of(par.ix, keys));
+	}
+	gaccess::commit_sealed(par.ix, e);  // item 2: drops the void seal, writes nothing
+	par.ex.run_all();                   // the dropped builds run nothing
+	CHECK(par.apply(tx({add("E1", "after")})).result == verdict::accepted);
+	(void)par.commit();
+	if (states) { states->push_back(state_of(par.ix, keys)); }
+}
+
+static void crash_install_seal() {
+	auto keys = sealed_keys();
+	keys.push_back("S1");
+	keys.push_back("E1");
+	fl::filesystem sfs;
+	fl::io sio{sfs};
+	const std::uint64_t g = image_source(sio);
+	for (const bool built : {false, true}) {
+		const char* name = built ? "crash_install_seal built" : "crash_install_seal waiting";
+		std::vector<std::string> states;
+		std::uint64_t total = 0;
+		{
+			side serial(false, sealed_options(78)), par(true, sealed_options(78));
+			const std::uint64_t e = sealed_prefix(par, &serial, &states, keys);
+			states.resize(1);  // par's durable state before the seal: the prefix's first commit
+			const std::uint64_t base = par.fs.mutations();
+			install_seal_rest(par, e, built, sio, g, &states, keys);
+			par.ix.close();
+			total = par.fs.mutations() - base;
+			CHECK(states.size() == 3 && states[1].find("S1=image;") != std::string::npos && states[1].find("A1=-;") != std::string::npos);
+			auto ix = kv_index::open(par.io, reopen_options());
+			CHECK(state_of(ix, keys) == states.back());
+		}
+		std::size_t seen[3] = {0, 0, 0};
+		for (std::uint64_t at = 0; at <= total; ++at) {
+			for (std::uint64_t k = 0; k < 2; ++k) {
+				side par(true, sealed_options(78));
+				const std::uint64_t e = sealed_prefix(par, nullptr, nullptr, keys);
+				par.fs.power_off_after(at);
+				try {
+					install_seal_rest(par, e, built, sio, g, nullptr, keys);
+				} catch (const std::exception&) {
+				}
+				try {
+					par.ix.close();
+				} catch (const std::exception&) {
+				}
+				const int w = reopen_check(par, at * 2 + k, k ? lose_unsynced : fl::crash_policy{}, keys, states, name, at);
+				if (w >= 0) { ++seen[w]; }
+			}
+		}
+		std::printf("%s: %llu cut points, reopened before the seal %zu, at the image %zu, after the next commit %zu\n", name, (unsigned long long)total + 1, seen[0], seen[1], seen[2]);
+		CHECK(seen[0] > 0 && seen[1] > 0 && seen[2] > 0);
+	}
+}
+
+// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc|past-seal|install-seal]`: one case, or all.
 int main(int argc, char** argv) {
 	const std::string which = argc > 1 ? argv[1] : "";
 	if (which.empty() || which == "post-seal") { post_seal_unsynced(); }
 	if (which.empty() || which == "sealed-edit") { crash_after_sealed_edit(); }
 	if (which.empty() || which == "enospc") { build_enospc_crash(); }
 	if (which.empty() || which == "past-seal") { crash_past_seal(); }
+	if (which.empty() || which == "install-seal") { crash_install_seal(); }
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest_crash: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
 }

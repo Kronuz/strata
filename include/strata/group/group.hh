@@ -1270,6 +1270,7 @@ private:
 	// commit and the pin or the releases with no apply between (D199).
 	struct made_checkpoint {
 		bool fresh = false, fits = true, captured = false;
+		bool voided = false;  // an image install superseded the seal (D209): no commit, no publication
 		std::uint64_t sealed = 0;  // the seal's freeze number, for item 2; 0 in the one-item form
 		std::vector<typename group_access<layout>::build_handle> builds;  // the seal's, item 1 took them
 		std::string bytes;
@@ -1321,6 +1322,12 @@ private:
 	// waits for the one-item form.
 	std::function<step()> complete_work(bundle& b, made_checkpoint& out) {
 		return [this, &b, &out] {
+			// An image installed while the seal was pending: the newer image wins (D209).
+			if (group_access<layout>::seal_void(*ix_, out.sealed)) {
+				group_access<layout>::commit_sealed(*ix_, out.sealed);  // drops it, writes nothing
+				out.voided = true;
+				return step::done;
+			}
 			note_builds();
 			if (const auto r = rotation_step(group_access<layout>::settle_seal(*ix_, out.sealed)); r != step::more) { return r; }
 			try {
@@ -1369,7 +1376,7 @@ private:
 			co_await seal_built(made.builds);
 			co_await on_chore_step(complete_work(b, made));
 		}
-		if (!made.fresh) { co_return cs::CheckpointPublished{0, published_.load()}; }
+		if (!made.fresh || made.voided) { co_return cs::CheckpointPublished{0, published_.load()}; }
 		if (!made.fits) { throw std::length_error("strata::group: a checkpoint cannot fit the admission's replacement pool (size it to the group's limits)"); }
 		if (made.failed) {
 			if (!damaged_.load()) { fence(error_text(made.failed)); }
