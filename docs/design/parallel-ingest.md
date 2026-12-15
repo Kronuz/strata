@@ -292,29 +292,34 @@ to JC's own cap (40k, or 35k): A5 measures one row with it before anything chang
 
 **Waits.** JC never blocks on the executor. A `WorkGroup::wait` off a worker reaches the pool's
 `block_guard` (work_pool.hh:893-897), and Xapiand's guard aborts in Debug on a task scheduler's
-thread (sync.cc:48-66), which JC is (`task::blocking_scheduler`, shard_group.h:218-220). Every
-wait on a build has one shape: **claim, then wait on the build's word.**
+thread (sync.cc:48-66), which JC is (`task::blocking_scheduler`, shard_group.h:218-220).
 
-1. A waiter first claims every build it needs that is still queued (queued -> running, the same
-   compare-and-swap a worker does) and runs it on its own thread, as today's serial flush does. A
-   commit's latency therefore never includes executor queueing, and an idle JC claims queued
-   builds too, so the group is work-conserving across JC and its lane.
-2. For a build running on a worker, the waiter waits on that build's state word:
-   - **JC** returns `step::build_wait` from the chore item, with the count of finished builds it
-     read. `drain()` parks the chore (a flag apart from `stalled_`, so `stalled()` still means
-     space) unless the count moved meanwhile. A build that ends bumps the count under `mu_`,
-     clears the flag and calls `kick()` (group.hh:887), which posts `drain()` on the chore's
-     scheduler from any thread, as `resume()` does. The item stays at the queue's front, so no
-     entry applies while it waits.
-   - **A synchronous caller** (a bare `refresh()` or `commit()`, a standalone writer at rule 4)
-     waits on the word itself (`std::atomic::wait`), never through `WorkGroup::wait`: it reaches
-     no `block_guard`, and it waits at most one running build's remainder, less than the build it
-     would have run itself today.
-3. The index's close waits for its build group as it waits for merges (`wait_merges`), from the
-   host's close chore; a fence requests the builds' stop and returns, and the close waits.
-
-JC waits at rule 4, at a checkpoint's second item, in the one-item form and at the group's
-teardown, always in the shape of 2's first bullet; the group no longer calls `refresh()`.
+1. **The notifier.** Every build's end fires the index's build notifier (`build_signal::ended`):
+   `run_build`'s end wherever it runs, and `drop_builds` for each queued build it fails. It bumps
+   the count of ended builds, failed ones included, then calls the group's `build_done`, which
+   unparks the chore and wakes a waiting checkpoint under `mu_`.
+2. **A checkpoint never claims.** Item 1 takes the seal's `build_job` handles; off the chore the
+   checkpoint waits until every one ended, reading their states under `mu_` (no lost wakeup), and
+   only then queues item 2 at the chore's back. A later build that ends first wakes it, and it
+   waits again. Item 2 installs and commits; entries apply meanwhile. The wait takes no cancel
+   token: the serializer stays held until the seal commits, so one seal is pending at most.
+3. **JC claims** (queued -> running, the compare-and-swap a worker does) only at rule 4, in the
+   one-item form (D199), at `resume()`'s retry of a failed build, and for a synchronous caller.
+   For a build running on a worker, JC returns `step::build_wait` with the count it read;
+   `drain()` parks unless the count moved meanwhile, and the notifier's `kick()` resumes it. The
+   item keeps the front, so no entry applies while it waits.
+4. **A synchronous caller** (a bare `refresh()` or `commit()`, a standalone writer at rule 4)
+   claims queued builds and waits on a running build's word (`std::atomic::wait`), never through
+   `WorkGroup::wait`: no `block_guard`.
+5. **Liveness and bounds.** A queued build runs: the executor runs a group's work until the
+   group ends (executor.hh:31-37), and the build group ends only in `end_builds`, under the
+   close, which holds the checkpoint serializer. A checkpoint's commit latency now includes
+   executor queueing (D207): the flush class runs ahead of merges until `merge_age`, and item 2
+   then queues behind the ranges delivered meanwhile, which consensus's in-flight bound limits.
+   The consensus log lags by one seal build of applies more than before.
+6. **Close.** The index's close waits for its build group as it waits for merges
+   (`wait_merges`), from the host's close chore; a fence requests the builds' stop and returns,
+   and the close waits.
 
 ### A failed build (D6)
 
@@ -402,12 +407,13 @@ documents and their deletes are still the serial ones; only segment boundaries m
   installed between checkpoints starts at the next checkpoint: no searcher sees them before it
   (rule 7), so search cost is unchanged, and the merge starts at most one checkpoint interval
   later.
-- **Installs** run as chore items between entries, queued by the build notifier, so an idle group
-  keeps no frozen buffer once its build ends.
+- **Installs** run at the chore's next `rotate()` (a `flush_owed` answer), at item 2, or in a
+  synchronous caller's `flush()`, in freeze order; the notifier only unparks the chore and wakes a
+  waiting checkpoint. Each install site is idempotent: one that finds the buffer installed moves on.
 - **A checkpoint** splits into two chore items around the build. Item 1 is `checkpoint_work`'s
-  capture of P_b, then the seal at P_b. The coroutine (`checkpoint_held`) queues item 2, which
-  waits for the workers to run the seal's builds (`step::seal_wait`: it keeps the front and the
-  ranges behind it apply past it; mechanisms "Item 2's lifecycle"), installs them and runs
+  capture of P_b, then the seal at P_b. Item 1 also takes the seal's build handles. The coroutine
+  (`checkpoint_held`) waits off the chore until they ended ("Waits"), then queues item 2 at the
+  back (mechanisms "Item 2's lifecycle"), which installs them and runs
   `sync_and_commit` (group.hh:1291) unchanged, with `ix_->commit()` replaced by the sealed
   complete: `files_.sync(b.files)`, `commit_at(P_b, ...)` (settles J when the head moves), the
   complete, `settle(I)`, and the finish. Publication and the unlink follow as today. Between the
@@ -445,12 +451,16 @@ documents and their deletes are still the serial ones; only segment boundaries m
    `open(work_kind)` runs them as merge work. Without an executor, builds run inline, as today.
 2. **Memory.** An index holds up to 2L + T while builds are in flight (today L + T), L under the
    budget's pressure; the node's overshoot above the budget's capacity grows from
-   `G x 0.26 x (L + T)` to `(G + W) x 0.26 x (L + T)` (rule 4).
-3. **Commit and checkpoint latency.** `commit_group`, a checkpoint and the catalog's commit hook
-   (merge output, shutdown, bound close, replace; through the group in Xapiand, bare by default)
-   wait for the builds of everything applied before them. A build that has not started runs on
-   the waiter's thread, so the wait never includes executor queueing; one already running on a
-   worker is awaited, at most its remainder. The group waits without blocking JC (D4).
+   `G x 0.26 x (L + T)` to `(G + W) x 0.26 x (L + T)` (rule 4). Outside rule 4, for one
+   checkpoint's window: copy-on-write copies of the sealed segments' deleted bits, and finished
+   merges that rule 6 holds back.
+3. **Commit and checkpoint latency.** A group's checkpoint, and so `commit_group` in Xapiand,
+   waits for its seal's builds on the workers: its latency includes the executor's flush-class
+   queueing (ahead of merges until `merge_age`) and then item 2's place behind the entries
+   delivered meanwhile (D207). Entries keep applying during that wait, so the consensus log lags
+   by one seal build of applies more than before and `LogFull` comes sooner. A bare commit and
+   the catalog's commit hook (merge output, shutdown, bound close, replace) run a queued build on
+   the caller's thread and await a running one, at most its remainder.
 4. **Bare `refresh()` and `commit()`** from any host thread run the queued builds themselves and
    wait for running ones on the build's word, not on the executor group: no `block_guard` call.
 5. **ENOSPC.** A build's ENOSPC surfaces at its install: the group stalls on a chore item
