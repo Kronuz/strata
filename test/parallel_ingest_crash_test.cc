@@ -1,0 +1,277 @@
+// docs/design/parallel-ingest.md, A3: power cuts on parallel ingest's path, with parallel_ingest_test's
+// harness (held builds, the group's two checkpoint items). Each reopen reads, by value, one durable
+// state of the serial run, never a mix:
+// - post_seal_unsynced (the seal table's `unsynced`): a buffer frozen after a seal is built and
+//   installed before the seal completes; the next commit names it, then a cut loses every
+//   unsynced byte and name.
+// - crash_after_sealed_edit (D1): post_seal_writes' sequence cut at each mutation of the seal's
+//   complete and the next commit.
+// - build_enospc_crash (D6): seal_enospc's sequence cut at each mutation of the failed build's
+//   removal, its retry, the sealed commit and the next commit; a commit after the reopen meets no
+//   file left under a reused id.
+#define main parallel_ingest_main
+#include "parallel_ingest_test.cc"
+#undef main
+
+#include <set>
+#include <string>
+
+// Reads and metadata, by value.
+static std::string state_of(kv_index& ix, const std::vector<std::string>& keys) {
+	std::string s;
+	for (const auto& k : keys) {
+		const auto v = ix.get(k);
+		s += k + "=" + (v ? *v : "-") + ";";
+	}
+	for (const auto& [k, v] : ix.metadata()) { s += "@" + k + "=" + v + ";"; }
+	return s;
+}
+
+static kv_index::options reopen_options() {
+	kv_index::options r;
+	r.keyed = true;
+	return r;
+}
+
+// After the cut: the reopen reads one of `durable` (its index returned, -1 for none); a commit
+// on it then reopens to the same reads plus its own document.
+static int reopen_check(side& s, std::uint64_t seed, fl::crash_policy policy, const std::vector<std::string>& keys, const std::vector<std::string>& durable,
+	const char* name, std::uint64_t at) {
+	s.fs.crash(seed, policy);
+	s.fs.clear_faults();
+	int which = -1;
+	try {
+		auto ix = kv_index::open(s.io, reopen_options());
+		const std::string got = state_of(ix, keys);
+		for (std::size_t i = 0; i < durable.size(); ++i) {
+			if (got == durable[i]) { which = int(i); }
+		}
+		if (which < 0) {
+			std::fprintf(stderr, "FAIL: %s: cut at %llu, seed %llu: the reopen reads no durable state: %s\n", name, (unsigned long long)at, (unsigned long long)seed, got.c_str());
+			++failures;
+			return -1;
+		}
+		// A new segment takes an id no file left by the cut holds (create_exclusive).
+		CHECK(ix.apply(tx({add("Z9", "after")}), {}).result == verdict::accepted);
+		ix.commit();
+		ix.close();
+		auto again = kv_index::open(s.io, reopen_options());
+		std::vector<std::string> plus = keys;
+		plus.push_back("Z9");
+		const std::size_t meta = std::min(got.find('@'), got.size());  // the keys, then the metadata
+		const std::string now = state_of(again, plus);
+		if (now != got.substr(0, meta) + "Z9=after;" + got.substr(meta)) {
+			std::fprintf(stderr, "FAIL: %s: cut at %llu, seed %llu: the commit after the reopen reads %s\n", name, (unsigned long long)at, (unsigned long long)seed, now.c_str());
+			++failures;
+		}
+		again.close();
+	} catch (const std::exception& x) {
+		std::fprintf(stderr, "FAIL: %s: cut at %llu, seed %llu: %s\n", name, (unsigned long long)at, (unsigned long long)seed, x.what());
+		++failures;
+		return -1;
+	}
+	return which;
+}
+
+// Every unsynced byte and name lost.
+static constexpr fl::crash_policy lose_unsynced{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
+
+static void post_seal_unsynced() {
+	for (std::uint64_t seed = 1; seed <= 4; ++seed) {
+		kv_index::options o;
+		o.keyed = true;
+		o.identity_seed = 90 + seed;
+		o.buffered_docs_cap = 4;
+		side par(true, o);
+		std::vector<std::string> keys;
+		std::string want;
+		const auto put = [&](const std::string& k) {
+			(void)par.apply(tx({add(k, "body " + k)}));
+			keys.push_back(k);
+		};
+		put("A1");
+		put("A2");
+		(void)par.commit();
+		put("B1");
+		put("B2");
+		const std::uint64_t e = gaccess::seal(par.ix);  // B's buffer frozen at the seal
+		for (int i = 0; i < 16 && peek::frozen(par.ix) < 2; ++i) { put("C" + std::to_string(i)); }  // a post-seal freeze
+		CHECK(peek::frozen(par.ix) == 2);
+		par.ex.run_all();  // workers build both
+		for (int n = 0; n < 8 && peek::frozen(par.ix); ++n) { (void)gaccess::rotate(par.ix); }  // both install before item 2
+		CHECK(peek::frozen(par.ix) == 0);
+		par.complete(e);  // the sealed commit at B
+		(void)par.commit();  // the next commit names C's segment
+		for (const auto& k : keys) { want += k + "=body " + k + ";"; }
+		par.ix.close();
+		CHECK(reopen_check(par, seed, lose_unsynced, keys, {want}, "post_seal_unsynced", 0) == 0);
+	}
+}
+
+// post_seal_writes' sequence up to the seal's complete. `serial`, when given, records the
+// serial run's durable states: before the seal, at it, and after the next commit.
+static std::uint64_t sealed_prefix(side& par, side* serial, std::vector<std::string>* states, const std::vector<std::string>& keys) {
+	const auto both = [&](const transaction& t) {
+		const auto v = par.apply(t);
+		if (serial) { CHECK(serial->apply(t).result == v.result); }
+	};
+	both(tx({add("A1", "a"), add("A2", "b"), set_meta("m1", "x"), set_meta("m2", "y")}));
+	(void)par.commit();
+	if (serial) {
+		(void)serial->commit();
+		states->push_back(state_of(serial->ix, keys));
+	}
+	both(tx({add("B1", "c"), add("B2", "d")}));
+	if (serial) {
+		peek::owe_rollover(serial->ix);
+		(void)serial->commit();
+		states->push_back(state_of(serial->ix, keys));
+	}
+	peek::owe_rollover(par.ix);
+	const std::uint64_t e = gaccess::seal(par.ix);
+	operation drop;
+	drop.type = operation::delete_meta;
+	drop.meta_key = "m2";
+	transaction t = tx({erase("A1"), erase("B1"), set_meta("m1", "z"), drop});
+	t.fields.push_back({"f1"});
+	both(t);
+	for (int i = 0; i < 8 && peek::frozen(par.ix) < 2; ++i) { both(tx({add("C" + std::to_string(i), "e")})); }
+	CHECK(peek::frozen(par.ix) == 2);
+	return e;
+}
+
+static kv_index::options sealed_options(std::uint64_t seed) {
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = seed;
+	o.buffered_docs_cap = 4;
+	return o;
+}
+
+static std::vector<std::string> sealed_keys() {
+	std::vector<std::string> keys{"A1", "A2", "B1", "B2"};
+	for (int i = 0; i < 8; ++i) { keys.push_back("C" + std::to_string(i)); }
+	return keys;
+}
+
+static void crash_after_sealed_edit() {
+	const auto keys = sealed_keys();
+	std::vector<std::string> states;
+	std::uint64_t total = 0;
+	{
+		side serial(false, sealed_options(77)), par(true, sealed_options(77));
+		const std::uint64_t e = sealed_prefix(par, &serial, &states, keys);
+		const std::uint64_t base = par.fs.mutations();
+		par.complete(e);
+		(void)par.commit();
+		par.ix.close();
+		total = par.fs.mutations() - base;
+		(void)serial.commit();
+		states.push_back(state_of(serial.ix, keys));
+		auto ix = kv_index::open(par.io, reopen_options());
+		CHECK(state_of(ix, keys) == states.back());
+	}
+	std::size_t seen[3] = {0, 0, 0};
+	for (std::uint64_t at = 0; at <= total; ++at) {
+		for (std::uint64_t k = 0; k < 2; ++k) {
+			side par(true, sealed_options(77));
+			const std::uint64_t e = sealed_prefix(par, nullptr, nullptr, keys);
+			par.fs.power_off_after(at);
+			try {
+				par.complete(e);
+				(void)par.commit();
+			} catch (const std::exception&) {
+			}
+			try {
+				par.ix.close();
+			} catch (const std::exception&) {
+			}
+			const std::uint64_t seed = at * 2 + k;
+			const int w = reopen_check(par, seed, k ? lose_unsynced : fl::crash_policy{}, keys, states, "crash_after_sealed_edit", at);
+			if (w >= 0) { ++seen[w]; }
+		}
+	}
+	std::printf("crash_after_sealed_edit: %llu cut points, reopened before the seal %zu, at it %zu, after the next commit %zu\n", (unsigned long long)total + 1, seen[0], seen[1], seen[2]);
+	CHECK(seen[1] > 0 && seen[2] > 0);
+}
+
+// seal_enospc's sequence: B1 sealed and frozen, C frozen behind it, B1's first build write fails.
+static std::uint64_t enospc_prefix(side& par, side* serial, std::vector<std::string>* states, const std::vector<std::string>& keys) {
+	if (serial) { states->push_back(state_of(serial->ix, keys)); }
+	const auto both = [&](const transaction& t) {
+		const auto v = par.apply(t);
+		if (serial) { CHECK(serial->apply(t).result == v.result); }
+	};
+	both(tx({add("A1", "a"), add("A2", "b")}));
+	if (serial) {
+		(void)serial->commit();
+		states->push_back(state_of(serial->ix, keys));
+	}
+	const std::uint64_t e = gaccess::seal(par.ix);
+	for (int i = 0; i < 8 && peek::frozen(par.ix) < 2; ++i) { both(tx({add("C" + std::to_string(i), "c")})); }
+	CHECK(peek::frozen(par.ix) == 2);
+	return e;
+}
+
+// From the failing build through the retry, the sealed commit and the next commit.
+static void enospc_rest(side& par, std::uint64_t e) {
+	const auto ids = peek::ids(par.ix, 0);
+	par.fs.add_fault({fl::op::write, 1, ENOSPC});
+	if (gaccess::settle_seal(par.ix, e) != rotation::stall) { return; }
+	try {
+		par.io.create_exclusive(index_detail::segment_name(ids.front())).reset();  // a name the failed attempt left
+	} catch (const std::exception&) {
+	}
+	par.complete(e);
+	(void)par.commit();
+}
+
+static void build_enospc_crash() {
+	std::vector<std::string> keys{"A1", "A2"};
+	for (int i = 0; i < 8; ++i) { keys.push_back("C" + std::to_string(i)); }
+	std::vector<std::string> states;
+	std::uint64_t total = 0;
+	{
+		side serial(false, sealed_options(55)), par(true, sealed_options(55));
+		const std::uint64_t e = enospc_prefix(par, &serial, &states, keys);
+		const std::uint64_t base = par.fs.mutations();
+		enospc_rest(par, e);
+		par.ix.close();
+		total = par.fs.mutations() - base;
+		(void)serial.commit();
+		states.push_back(state_of(serial.ix, keys));
+		auto ix = kv_index::open(par.io, reopen_options());
+		CHECK(state_of(ix, keys) == states.back());
+	}
+	std::size_t seen[3] = {0, 0, 0};
+	for (std::uint64_t at = 0; at <= total; ++at) {
+		for (std::uint64_t k = 0; k < 2; ++k) {
+			side par(true, sealed_options(55));
+			const std::uint64_t e = enospc_prefix(par, nullptr, nullptr, keys);
+			par.fs.power_off_after(at);
+			try {
+				enospc_rest(par, e);
+			} catch (const std::exception&) {
+			}
+			try {
+				par.ix.close();
+			} catch (const std::exception&) {
+			}
+			const std::uint64_t seed = 1000 + at * 2 + k;
+			const int w = reopen_check(par, seed, k ? lose_unsynced : fl::crash_policy{}, keys, states, "build_enospc_crash", at);
+			if (w >= 0) { ++seen[w]; }
+		}
+	}
+	std::printf("build_enospc_crash: %llu cut points, reopened empty %zu, at the seal %zu, after the next commit %zu\n", (unsigned long long)total + 1, seen[0], seen[1], seen[2]);
+	CHECK(seen[1] > 0 && seen[2] > 0);
+}
+
+// `parallel_ingest_crash_test [post-seal|sealed-edit|enospc]`: one case, or all.
+int main(int argc, char** argv) {
+	const std::string which = argc > 1 ? argv[1] : "";
+	if (which.empty() || which == "post-seal") { post_seal_unsynced(); }
+	if (which.empty() || which == "sealed-edit") { crash_after_sealed_edit(); }
+	if (which.empty() || which == "enospc") { build_enospc_crash(); }
+	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest_crash: %d checks failed\n", failures); }
+	return failures ? 1 : 0;
+}

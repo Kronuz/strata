@@ -21,6 +21,7 @@ BUFFER = "include/strata/core/index_buffer.hh"
 OPEN = "include/strata/core/index_open.hh"
 COMMIT = "include/strata/core/index_commit.hh"
 CHECKPOINT = "include/strata/core/index_checkpoint.hh"
+MERGE = "include/strata/core/index_merge.hh"
 GROUP = "include/strata/group/group.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
@@ -99,10 +100,31 @@ MUTANTS = {
     # retry takes as whole and drops the deferred deletes it lacks.
     "landings-partial": [(FLUSH, "\t\tstd::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;\n", "\t\tauto& landings = j.landings;\n"),
                          (FLUSH, "\t\tj.landings = std::move(landings);\n", "")],
+    # C5: close's second drop of the builds waits on a build its first drop claimed and never ran.
+    "drop-keeps-claim": [(FLUSH, "\t\t\tj.state.store(build_job::failed, std::memory_order_release);\n\t\t\tj.state.notify_all();\n\t\t} else {", "\t\t} else {")],
+    # D4 (C1): a build's end leaves the parked item parked: its kick finds nothing to run (after-park).
+    "kick-lost": [(GROUP, "\t\t\tbuild_parked_ = false;\n", "")],
+    # D4 (C1): the park skips its re-read of builds_finished(), so a build that ends between the
+    # item's wait answer and the park (its kick finding the chore running) is lost (before-park).
+    "park-no-reread": [(GROUP, "if (r == step::build_wait && group_access<layout>::builds_finished(*ix_) == build_seen_) { build_parked_ = true; }",
+                        "if (r == step::build_wait) { build_parked_ = true; }")],
+    # Rule 6 off (C3): a merge finished between a seal and its complete publishes at the entries' chores.
+    "rule6-gate-off": [(MERGE, "\tif (!wait && !seals_.empty()) { return; }  // rule 6: the seal's finish publishes them\n", "")],
+    # Rule 7 off (C3): the seal's finish publishes the live segments, not the seal's cut, in an
+    # inverting layout. Its test is prospect's layout: BUILD_DIR is test/prospect_parallel_ingest.sh's OUT.
+    "rule7-live-view": [(COMMIT, "publish_view(live_reads() ? build_view() : build_cut_view(*cut));", "publish_view(build_view());")],
+    # The seal table's unsynced (DU1): the sealed commit resets every segment's handle, a post-seal
+    # one's too, so the next edit names that segment with its bytes unsynced (post_seal_unsynced).
+    "unsynced-reset-all": [(COMMIT, "\t\t\ts.unsynced.reset();\n", "\t\t\tfor (auto& g : segs_) { g->unsynced.reset(); }\n")],
+    # D1 (DU2): the commit's edit goes out without its segments' files ordered ahead of it, so a cut
+    # keeps the edit and loses the bytes it names (crash_after_sealed_edit).
+    "sealed-files-unordered": [(COMMIT, "\t\tif (x.seg->unsynced) { files.push_back(x.seg->unsynced.get()); }\n", "")],
 }
 # The test each mutant's failure shows in, when not TEST.
 TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
-         "install-unreserved": "apply_atomic_test", "landings-partial": "apply_atomic_test"}
+         "install-unreserved": "apply_atomic_test", "landings-partial": "apply_atomic_test",
+         "kick-lost": "group_build_wait_test", "park-no-reread": "group_build_wait_test", "rule7-live-view": "prospect_parallel_ingest",
+         "unsynced-reset-all": "parallel_ingest_crash_test", "sealed-files-unordered": "parallel_ingest_crash_test"}
 
 
 def main():

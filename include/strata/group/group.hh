@@ -40,6 +40,11 @@ namespace strata::group {
 namespace cs = kronuz::consensus;
 namespace jn = kronuz::journal;
 
+#ifdef STRATA_GROUP_TEST_HOOKS
+// Tests only (group_build_wait): runs on the chore between an item's build_wait answer and its park.
+inline std::function<void()> before_park;
+#endif
+
 // A committed entry as the application sees it. `membership` is the one in force at `index`
 // (a Configuration entry's own included), null while unknown, valid for the call only
 // (docs/design/leave-rows.md D7).
@@ -959,6 +964,9 @@ private:
 					r = step::done;
 				}
 			}
+#ifdef STRATA_GROUP_TEST_HOOKS
+			if (r == step::build_wait && before_park) { before_park(); }
+#endif
 			{
 				std::lock_guard lock(mu_);
 				if (r == step::stall) { stalled_ = true; }

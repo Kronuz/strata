@@ -348,7 +348,16 @@ template <class Layout>
 void basic_index<Layout>::drop_builds() noexcept {
 	for (const auto& b : frozen_) {
 		build_job& j = *b->job;
-		if (!j.claim()) {
+		if (j.claim()) {
+			// Never run: it ends failed, so a second drop (close's clear_buffer) does not wait on it.
+			try {
+				j.error = std::make_exception_ptr(index_closed("strata: a segment build dropped at close"));
+			} catch (...) {
+				j.error = std::current_exception();
+			}
+			j.state.store(build_job::failed, std::memory_order_release);
+			j.state.notify_all();
+		} else {
 			while (j.state.load(std::memory_order_acquire) == build_job::running) { j.state.wait(build_job::running, std::memory_order_acquire); }
 		}
 		// A built buffer's files go: no edit names them.

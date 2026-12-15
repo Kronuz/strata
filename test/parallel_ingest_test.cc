@@ -7,12 +7,15 @@
 #include "strata/core/executor.hh"
 #include "strata/core/work_pool_executor.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <thread>
 
 namespace strata {
@@ -46,6 +49,19 @@ struct index_test_access {
 	// The next commit rolls the manifest log over (a snapshot, not an edit).
 	template <class Ix>
 	static void owe_rollover(Ix& ix) { ix.rollover_owed_ = true; }
+	// The pending merge's output id (0: none), and whether a live segment has `id`.
+	template <class Ix>
+	static std::uint64_t merge_id(const Ix& ix) { return ix.pending_.empty() ? 0 : ix.pending_.front()->id; }
+	template <class Ix>
+	static bool live_segment(const Ix& ix, std::uint64_t id) {
+		return std::any_of(ix.segs_.begin(), ix.segs_.end(), [&](const auto& s) { return s->ref.id == id; });
+	}
+	// A merge of every segment into one, scheduled on the executor and not awaited.
+	template <class Ix>
+	static void start_merge(Ix& ix) {
+		const typename Ix::writer_scope leased{ix};
+		ix.run_merges([&](std::vector<merge_policy::candidate> c) { return ix.opts_.policy.find_forced_merges(std::move(c), 1); }, false, true);
+	}
 };
 }  // namespace strata
 
@@ -737,6 +753,38 @@ static void threaded(std::uint64_t seed) {
 static std::atomic<int> guard_calls{0};
 static void counting_guard(const char*) noexcept { ++guard_calls; }
 
+// close() over frozen buffers whose builds never ran: end_merges and clear_buffer each drop the
+// builds, and the second must not wait on a build the first claimed. It returns, and the index
+// reopens to its last commit, by value.
+static void close_with_queued_builds() {
+	kv_index::options o;
+	o.keyed = true;
+	o.buffered_docs_cap = 4;
+	side par(true, o);
+	(void)par.apply(tx({add("A1", "a")}));
+	(void)par.commit();
+	for (int i = 0; i < 16 && peek::frozen(par.ix) < 2; ++i) { (void)par.apply(tx({add("B" + std::to_string(i), "b")})); }
+	CHECK(peek::frozen(par.ix) == 2 && !peek::running(par.ix, 0) && !peek::running(par.ix, 1));
+	std::atomic<bool> done{false};
+	std::thread closer([&] {
+		par.ix.close();
+		done = true;
+	});
+	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	while (!done && std::chrono::steady_clock::now() < end) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+	if (!done) {
+		std::fprintf(stderr, "FAIL: close_with_queued_builds: close() waits forever on a build it dropped\n");
+		std::_Exit(3);
+	}
+	closer.join();
+	kv_index::options r;
+	r.keyed = true;
+	auto again = kv_index::open(par.io, r);
+	CHECK(again.get("A1") == std::optional<std::string>("a"));
+	CHECK(!again.get("B0"));
+	again.close();
+}
+
 static void xapiand_binding() {
 	WorkPool::Options po;
 	po.threads = 3;  // two background workers beside the reserve
@@ -794,6 +842,307 @@ static void xapiand_binding() {
 	ix.close();
 }
 
+// Groups queued apart, each run when the test says: merges, scan runs, deletes, then builds, in
+// the order start_merges opens them. `inline_builds`: no build group, so the flush point builds.
+struct staged_executor final : executor {
+	struct staged_group final : group {
+		std::deque<work> queue;
+		void post(work w) override { queue.push_back(std::move(w)); }
+		void cancel() noexcept override {}
+		void wait() override { run(); }
+		void run() {
+			while (!queue.empty()) {
+				work w = std::move(queue.front());
+				queue.pop_front();
+				task::cancel_source s;
+				w(s.token());
+			}
+		}
+	};
+	bool inline_builds = false;
+	std::vector<staged_group*> groups;  // merges, runs, deletes, builds
+	std::unique_ptr<group> open() override {
+		auto g = std::make_unique<staged_group>();
+		groups.push_back(g.get());
+		return g;
+	}
+	std::unique_ptr<group> open_for(work_kind k) override {
+		if (k == work_kind::flush && inline_builds) { return nullptr; }
+		return open();
+	}
+	std::uint64_t now() override { return 0; }
+	bool sleep_until(std::uint64_t, const task::cancel_token&) override { return true; }
+	std::size_t queued(std::size_t g) const { return groups.size() > g ? groups[g]->queue.size() : 0; }
+	void run(std::size_t g) {
+		if (groups.size() > g) { groups[g]->run(); }
+	}
+	void run_all() {
+		for (auto* g : groups) { g->run(); }
+	}
+};
+
+// Rule 6 by value: a merge of segments only the seal names, finished between the seal and its
+// complete, publishes at the finish, not at the chores of the entries applied meanwhile (which
+// would reclaim its sources before the sealed edit names them). Its twin finishes the same merge
+// after the complete: both sealed commits and the next commits are equal byte for byte.
+static void merge_between_seal_and_complete() {
+	struct run {
+		std::map<std::string, std::string> sealed, next;
+		std::size_t segs_in_window = 0;
+		bool in_window = false, at_seal = false, at_end = false;  // the merge's output live there
+	};
+	const auto drive = [](bool inside) {
+		kv_index::options o;
+		o.keyed = true;
+		o.identity_seed = 31;
+		o.buffered_docs_cap = 4;
+		o.flush_min_docs = 2;
+		o.defer_io = true;
+		fl::filesystem fs;
+		fl::io io(fs);
+		staged_executor x;
+		o.background = &x;
+		auto ix = kv_index::create(io, o, uuid_of("pi"));
+		constexpr std::size_t merges = 0, deletes = 2, builds = 3;
+		std::mt19937_64 r(8);
+		const auto entry = [&] {
+			const transaction t = random_entry(r, true);
+			for (int n = 0; n < 1000; ++n) {
+				if (ix.apply(t, {}).result != verdict::flush_owed) { return; }
+				while (gaccess::rotate(ix) == rotation::wait) { x.run(builds); }
+			}
+			CHECK(false);
+		};
+		const auto drain = [&] {
+			while (gaccess::drain_builds(ix) == rotation::wait) { x.run(builds); }
+		};
+		// New keys only: no segment dies whole, so the merge's sources all stand at its publication.
+		int fresh = 0;
+		const auto add_entry = [&] {
+			const transaction t = tx({add("N" + std::to_string(fresh), "new " + std::to_string(fresh))});
+			++fresh;
+			for (int n = 0; n < 1000; ++n) {
+				if (ix.apply(t, {}).result != verdict::flush_owed) { return; }
+				while (gaccess::rotate(ix) == rotation::wait) { x.run(builds); }
+			}
+			CHECK(false);
+		};
+		for (int round = 0; round < 4; ++round) {
+			for (int i = 0; i < 6; ++i) { entry(); }
+			drain();
+			ix.commit();
+			x.run_all();
+		}
+		// Segments no durable head names yet, the seal over them, then a merge of every segment.
+		for (int i = 0; i < 6; ++i) { add_entry(); }
+		ix.refresh();
+		const std::uint64_t e = gaccess::seal(ix);
+		peek::start_merge(ix);
+		CHECK(x.queued(merges) == 1);
+		const std::uint64_t id = peek::merge_id(ix);
+		if (inside) { x.run(merges); }  // finished between the seal and its complete
+		for (int i = 0; i < 5; ++i) {
+			add_entry();
+			ix.check_in();  // the host's chores after each entry find it finished
+		}
+		x.run(deletes);
+		run out;
+		out.segs_in_window = ix.segments().size();
+		out.in_window = peek::live_segment(ix, id);
+		while (gaccess::settle_seal(ix, e) == rotation::wait) { x.run(builds); }
+		gaccess::commit_sealed(ix, e);
+		out.at_seal = peek::live_segment(ix, id);
+		x.run(deletes);
+		out.sealed = files_of(fs);
+		// The merge's own files, which only the inside run has written by now: no edit names them.
+		for (const auto& n : {index_detail::segment_name(id), index_detail::spill_name(id), index_detail::forward_name(id), index_detail::records_name(id)}) { out.sealed.erase(n); }
+		x.run(merges);
+		drain();
+		ix.commit();
+		x.run_all();
+		out.next = files_of(fs);
+		out.at_end = peek::live_segment(ix, id);
+		ix.close();
+		return out;
+	};
+	const run in = drive(true), after = drive(false);
+	// Inside: held through the window, published at the seal's finish; the twin's at its commit.
+	if (in.in_window || !in.at_seal || !in.at_end || after.in_window || after.at_seal || !after.at_end) {
+		std::fprintf(stderr, "FAIL: merge_between_seal_and_complete: the merge's output live in the window %d/%d, at the seal %d/%d, at the end %d/%d (inside/twin)\n",
+			in.in_window, after.in_window, in.at_seal, after.at_seal, in.at_end, after.at_end);
+		++failures;
+	}
+	if (in.segs_in_window != after.segs_in_window) { std::fprintf(stderr, "FAIL: merge_between_seal_and_complete: the merge published before the seal's complete\n"); ++failures; }
+	if (in.sealed != after.sealed) {
+		std::fprintf(stderr, "FAIL: merge_between_seal_and_complete: the sealed commit differs from its twin's\n");
+		explain(after.sealed, in.sealed, false);
+		++failures;
+	}
+	if (in.next != after.next) {
+		std::fprintf(stderr, "FAIL: merge_between_seal_and_complete: the next commit differs from its twin's\n");
+		explain(after.next, in.next, false);
+		++failures;
+	}
+}
+
+// The writer's applies, counted for the builds a worker runs beside them (reported, never failing).
+static std::atomic<std::uint64_t> applies_started{0};
+static std::atomic<bool> applying{false};
+// work_pool_executor whose build work notes whether an apply ran while it ran.
+struct overlap_executor final : executor {
+	struct counted final : group {
+		std::unique_ptr<group> inner;
+		overlap_executor* e;
+		void post(work w) override {
+			inner->post([e = e, w = std::move(w)](const task::cancel_token& stop) {
+				const std::uint64_t before = applies_started.load();
+				const bool during = applying.load();
+				w(stop);
+				++e->builds;
+				if (during || applying.load() || applies_started.load() != before) { ++e->overlapped; }
+			});
+		}
+		void cancel() noexcept override { inner->cancel(); }
+		void wait() override { inner->wait(); }
+	};
+	executor& inner;
+	std::atomic<std::uint64_t> builds{0}, overlapped{0};
+	explicit overlap_executor(executor& x) : inner(x) {}
+	std::unique_ptr<group> open() override { return inner.open(); }
+	std::unique_ptr<group> open_for(work_kind k) override {
+		if (k != work_kind::flush) { return inner.open_for(k); }
+		auto g = std::make_unique<counted>();
+		g->inner = inner.open_for(k);
+		g->e = this;
+		return g;
+	}
+	std::uint64_t now() override { return inner.now(); }
+	bool sleep_until(std::uint64_t t, const task::cancel_token& stop) override { return inner.sleep_until(t, stop); }
+};
+
+// C2: threaded with the group's two checkpoint items and a reader. Seals at random entries complete
+// a few entries later (settle_seal, then commit_sealed) while workers build the sealed buffers and
+// later ones; each commit holds the serial commit's files byte for byte (the reader's views may
+// keep older segment files). A reader thread searches the published views throughout: every value
+// it reads is one the writer wrote for that key.
+static void threaded_sealed(std::uint64_t seed) {
+	WorkPool::Options wo;
+	wo.threads = 3;
+	WorkPool pool(wo);
+	work_pool_executor wx(pool, 1);
+	overlap_executor ex(wx);
+	kv_index::options o;
+	o.keyed = true;
+	o.identity_seed = seed + 1;
+	o.buffer_share = 2048;
+	o.buffered_docs_cap = 8;
+	side serial(false, o);
+	fl::filesystem fs;
+	fl::io io(fs);
+	reader_registry reg{8};
+	o.defer_io = true;
+	o.background = &ex;
+	o.readers = &reg;
+	auto ix = kv_index::create(io, o, uuid_of("pi"));
+	auto rd = ix.reader();
+	std::mutex mu;
+	std::set<std::pair<std::string, std::string>> written;  // (key, value), before its apply
+	std::atomic<bool> stop{false};
+	std::atomic<std::uint64_t> views{0}, found{0}, foreign{0};
+	std::thread reader([&] {
+		std::mt19937_64 r(seed + 7);
+		while (!stop.load()) {
+			try {
+				const auto v = rd.acquire();
+				for (int k = 0; k < 20; ++k) {
+					const std::string key = "Q" + std::to_string(k);
+					const auto got = v->get(key);
+					if (!got) { continue; }
+					++found;
+					std::lock_guard l(mu);
+					if (!written.count({key, *got})) { ++foreign; }
+				}
+				++views;
+			} catch (const index_closed&) {
+				return;
+			}
+		}
+	});
+	std::mt19937_64 rs(seed), rp(seed), chance(seed + 3);
+	std::optional<std::uint64_t> seal;
+	std::map<std::string, std::string> at_seal;
+	int left = 0;
+	std::size_t sealed = 0, bad = 0;
+	for (int i = 0; i < 400; ++i) {
+		const transaction t = random_entry(rs, true);
+		(void)random_entry(rp, true);
+		{
+			std::lock_guard l(mu);
+			for (const auto& op : t.ops) {
+				if (!op.doc.key.empty()) { written.insert({op.doc.key, op.doc.stored}); }
+			}
+		}
+		const verdict a = serial.apply(t);
+		verdict b;
+		++applies_started;
+		applying = true;
+		for (int n = 0; n < 100000; ++n) {
+			b = ix.apply(t, {});
+			if (b.result != verdict::flush_owed) { break; }
+			if (gaccess::rotate(ix) == rotation::wait) { std::this_thread::yield(); }
+		}
+		applying = false;
+		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
+		if (seal && left-- == 0) {
+			while (gaccess::settle_seal(ix, *seal) == rotation::wait) { std::this_thread::yield(); }
+			gaccess::commit_sealed(ix, *seal);
+			ix.wait_deletes();
+			if (!same_at_seal(at_seal, fs)) {
+				if (!bad++) {
+					std::fprintf(stderr, "FAIL: threaded_sealed seed %llu: the sealed commit completed at entry %d differs\n", (unsigned long long)seed, i);
+					explain(at_seal, files_of(fs), true);
+				}
+				++failures;
+			}
+			seal.reset();
+		} else if (!seal && chance() % 20 == 0) {
+			(void)serial.commit();
+			at_seal = files_of(serial.fs);
+			seal = gaccess::seal(ix);
+			left = int(chance() % 6);
+			++sealed;
+		} else if (!seal && i % 50 == 49) {
+			while (gaccess::drain_builds(ix) == rotation::wait) { std::this_thread::yield(); }
+			ix.commit();
+			ix.wait_deletes();
+			(void)serial.commit();
+			if (!same_at_seal(files_of(serial.fs), fs)) {
+				if (!bad++) {
+					std::fprintf(stderr, "FAIL: threaded_sealed seed %llu: commit at entry %d differs\n", (unsigned long long)seed, i);
+					explain(files_of(serial.fs), files_of(fs), true);
+				}
+				++failures;
+			}
+		}
+	}
+	if (seal) {
+		while (gaccess::settle_seal(ix, *seal) == rotation::wait) { std::this_thread::yield(); }
+		gaccess::commit_sealed(ix, *seal);
+	}
+	while (gaccess::drain_builds(ix) == rotation::wait) { std::this_thread::yield(); }
+	ix.commit();
+	(void)serial.commit();
+	CHECK(serial.ix.digest() == ix.digest());
+	stop = true;
+	reader.join();
+	ix.close();
+	std::printf("threaded_sealed seed %llu: %zu sealed commits, %llu worker builds, %llu beside an apply, %llu views read (%llu hits)\n", (unsigned long long)seed, sealed,
+		(unsigned long long)ex.builds.load(), (unsigned long long)ex.overlapped.load(), (unsigned long long)views.load(), (unsigned long long)found.load());
+	if (foreign) { std::fprintf(stderr, "FAIL: threaded_sealed seed %llu: the reader read %llu values never written\n", (unsigned long long)seed, (unsigned long long)foreign.load()); }
+	CHECK(foreign == 0);
+	CHECK(sealed > 0);
+}
+
 int main() {
 	for (std::uint64_t seed = 0; seed < 12; ++seed) {
 		for (const bool keyed : {true, false}) {
@@ -811,7 +1160,10 @@ int main() {
 	seal_enospc();
 	storage_reservation();
 	install_metadata();
+	merge_between_seal_and_complete();
+	close_with_queued_builds();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
+	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded_sealed(seed); }
 	xapiand_binding();
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }
 	return failures ? 1 : 0;
