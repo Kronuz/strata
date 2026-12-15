@@ -906,12 +906,8 @@ private:
 			running_ = true;
 		}
 		// Any thread (a build's end kicks from its builder): the drain starts on the chore, which
-		// running_ keeps from tearing down first.
-		if (!chore_.post_call(&start_drain, this)) { task::spawn(chore_, drain()); }
-	}
-	static void start_drain(void* self) {
-		auto* g = static_cast<group*>(self);
-		task::spawn(g->chore_, g->drain());
+		// running_ keeps from tearing down first; one hop, as a spawn on the chore's thread.
+		strata::spawn_from_any(chore_, drain());
 	}
 	// A build ended, on the thread that ended it: a parked item and a waiting checkpoint look again.
 	void build_done() {

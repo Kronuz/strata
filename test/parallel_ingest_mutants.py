@@ -24,6 +24,7 @@ CHECKPOINT = "include/strata/core/index_checkpoint.hh"
 MERGE = "include/strata/core/index_merge.hh"
 GROUP = "include/strata/group/group.hh"
 CATALOG_PIN = "include/strata/core/catalog_pin.hh"
+EXECUTOR = "include/strata/core/executor.hh"
 TEST = "parallel_ingest_test"
 HANG = 120
 
@@ -151,7 +152,14 @@ MUTANTS = {
     # the builder's thread (TSan: group_build_wait inline checkpoint; BUILD_DIR is a TSan build).
     "wake-posts": [(GROUP, "\t\tif (sealing) { strata::wake(sealing->home, sealing->handle); }", "\t\tif (sealing) { sealing->home.post(sealing->handle); }")],
     # L1's class: a build's end kicks the chore by spawning on it from the builder's thread (TSan).
-    "kick-spawns": [(GROUP, "\t\tif (!chore_.post_call(&start_drain, this)) { task::spawn(chore_, drain()); }", "\t\ttask::spawn(chore_, drain());")],
+    "kick-spawns": [(GROUP, "\t\tstrata::spawn_from_any(chore_, drain());", "\t\ttask::spawn(chore_, drain());")],
+    # Round 14: a kick on the chore's own thread starts the drain two hops later (post_call, then a
+    # spawn's post), so every chore's schedule shifts: seeds that settle by an install no longer do.
+    "kick-two-hops": [(GROUP, "\t\tstrata::spawn_from_any(chore_, drain());",
+                       "\t\tif (!chore_.post_call([](void* g) { task::spawn(static_cast<group*>(g)->chore_, static_cast<group*>(g)->drain()); }, this)) { task::spawn(chore_, drain()); }")],
+    # Round 14's class: spawn_from_any reaches the scheduler in two hops, off a spawn's place.
+    "spawn-two-hops": [(EXECUTOR, "\ttask::spawn(task::scheduler_ref::of(w), std::move(t));",
+                        "\t(void)w;\n\tstruct start { task::scheduler_ref s; task::task<void> t; static void run(void* a) { auto* p = static_cast<start*>(a); task::spawn(p->s, std::move(p->t)); delete p; } };\n\tif (!s.post_call(&start::run, new start{s, std::move(t)})) { std::terminate(); }")],
     # L1's class: an open's delivery, on a pool thread, posts to the waiter's scheduler (TSan).
     "deliver-posts": [(CATALOG_PIN, "\t\t\t\twake(sched, h);  // from the thread that ended the transition", "\t\t\t\tsched.post(h);")],
     # L2/DU11: the install leaves the pending seals, so one whose item 2 a damaged replica refused
@@ -174,7 +182,8 @@ TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush
          "item2-commits-void": "group_install_bundle_test seal", "wake-posts": "group_build_wait_test inline checkpoint",
          "kick-spawns": "group_build_wait_test inline after-park", "deliver-posts": "catalog_post_lifetime_test",
          "install-leaves-seal": "parallel_ingest_crash_test install-orphan", "install-leaves-seal-group": "group_install_bundle_test seal-damage",
-         "drop-no-notify": "group_install_bundle_test seal"}
+         "drop-no-notify": "group_install_bundle_test seal",
+         "kick-two-hops": "group_voters_test", "spawn-two-hops": "spawn_from_any_test"}
 
 
 def main():

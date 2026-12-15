@@ -27,6 +27,18 @@ inline void wake(task::scheduler_ref s, std::coroutine_handle<> h) {
 	if (s.heavy() || !s.post_call([](void* a) { std::coroutine_handle<>::from_address(a).resume(); }, h.address())) { s.post(h); }
 }
 
+// Starts t on s from any thread in one hop, as task::spawn(s, t) does on s's own thread: the
+// spawn's post goes through wake, and t is linked into s's roots.
+inline void spawn_from_any(task::scheduler_ref s, task::task<void> t) {
+	struct waking {
+		task::scheduler_ref s;
+		void post(std::coroutine_handle<> h) const { wake(s, h); }
+		std::uint64_t now() const { return s.now(); }
+		task::root_list* roots() const noexcept { return s.roots(); }
+	} w{s};
+	task::spawn(task::scheduler_ref::of(w), std::move(t));
+}
+
 // The class of a group's work, for an executor that schedules them apart: merges and the
 // engine's other background work, or segment builds, which foreground writes wait for.
 enum class work_kind : std::uint8_t { merge, flush };

@@ -104,8 +104,11 @@ resume's retry or a synchronous caller), and `drop_builds` for each queued build
 woken wait reads the handles again and waits again until every one ended, built or failed. The
 notifier runs on the thread that ended the build, so it reaches the checkpoint's scheduler and
 the chore only through task's cross-thread entry, `post_call` (`strata::wake`, and `kick()`'s
-`start_drain`): an `inline_scheduler`'s `post` belongs to the thread that drives it. A scheduler
-with no `post_call` takes `post` from any thread; a heavy reference posts to its heavy lane. Then
+`strata::spawn_from_any`): an `inline_scheduler`'s `post` belongs to the thread that drives it. A
+scheduler with no `post_call` takes `post` from any thread; a heavy reference posts to its heavy
+lane. Both reach the scheduler in one hop, so on its own thread they take a `post`'s place in its
+order and the chore's schedule is a spawn's (a second hop shifts every chore's drain by a turn;
+`spawn_from_any_test`, mutants kick-two-hops and spawn-two-hops). Then
 it queues item 2 at the chore's back, behind the ranges queued meanwhile. Item 2 calls
 `settle_seal(ix, e_P)`: it installs what is built in freeze order (a no-op for buffers a range's
 `rotate()` or a synchronous `flush()` installed first), and its claim loop finds nothing queued.
