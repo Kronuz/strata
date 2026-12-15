@@ -92,9 +92,17 @@ MUTANTS = {
     # source's metadata changes, so the rollover writes the old head's metadata (install_metadata).
     "install-meta-unlisted": [(CHECKPOINT, "it == meta_.end() || it->second != v) { meta_since_[k] = freezes_ + 1; }", "(void)it, false) {}"),
                               (CHECKPOINT, "if (!m_.metadata.count(k)) { meta_since_[k] = freezes_ + 1; }", "(void)v;")],
+    # C4: an install allocates after it moved its segments into segs_ (the change list unreserved),
+    # so a bare commit's retry after that bad_alloc installs moved-out segments (apply_atomic).
+    "install-unreserved": [(FLUSH, "\tdeleted_since_.reserve(deleted_since_.size() + since.size());\n", "")],
+    # C4: the install's landings cache is built in place, so a throw leaves a partial one that the
+    # retry takes as whole and drops the deferred deletes it lacks.
+    "landings-partial": [(FLUSH, "\t\tstd::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;\n", "\t\tauto& landings = j.landings;\n"),
+                         (FLUSH, "\t\tj.landings = std::move(landings);\n", "")],
 }
 # The test each mutant's failure shows in, when not TEST.
-TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test"}
+TESTS = {"build-self-wait": "flush_memory_test", "close-refuses-workers": "flush_memory_test", "notifier-kept": "group_footprint_test",
+         "install-unreserved": "apply_atomic_test", "landings-partial": "apply_atomic_test"}
 
 
 def main():

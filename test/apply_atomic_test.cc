@@ -3,11 +3,13 @@
 // index equal to a twin that never saw it: reads, metadata, the storage budget, the committed files,
 // and the next transaction. Variants: a live reader (the rollback keeps the lane), earlier buffered
 // records, and a storage budget (the reservation is returned). Then a commit, one reclaiming a
-// merge's sources, and an install, with an allocation failing at each point, alone and with the
-// next one: unfenced it changed nothing, fenced it reopens to the old or new state (SR4); a
-// reader's view held across it reads as before.
+// merge's sources, one installing held builds (with and without a pending seal), and an install,
+// with an allocation failing at each point, alone and with the next one: unfenced it changed
+// nothing, fenced it reopens to the old or new state (SR4); a reader's view held across it reads
+// as before.
 #include "kv_test.hh"
 
+#include "strata/core/executor.hh"
 #include "strata/core/format.hh"
 
 #include <algorithm>
@@ -94,18 +96,37 @@ static bool damage_section(fl::filesystem& fs, fl::io& io, format::section kind)
 	return damaged;
 }
 
+// Builds that never run on a worker: the writer claims each one at the install that needs it.
+struct held_executor final : executor {
+	struct held_group final : group {
+		held_executor* e;
+		explicit held_group(held_executor* x) : e(x) {}
+		void post(work w) override { e->queue.push_back(std::move(w)); }
+		void cancel() noexcept override {}
+		void wait() override {}
+	};
+	std::vector<work> queue;
+	std::unique_ptr<group> open() override { return std::make_unique<held_group>(this); }
+	std::unique_ptr<group> open_for(work_kind) override { return open(); }
+	std::uint64_t now() override { return 0; }
+	bool sleep_until(std::uint64_t, const task::cancel_token&) override { return true; }
+};
+using gaccess = strata::group_access<document_layout>;
+
 // S1 holds Q1 and S2 holds Q2; with `damage`, S1's keys section is damaged at its size, so the
-// open passes and the first read of that region throws corrupt_segment.
+// open passes and the first read of that region throws corrupt_segment. With `builds`, the index
+// reopens with held builds and 4-document buffers, and `prior` is left out.
 struct world {
 	fl::filesystem fs;
 	fl::io io{fs};
 	byte_budget storage{1ull << 40}, mem{1ull << 40};
 	reader_registry reg{32};
+	held_executor ex;
 	kv_index::options o;
 	std::optional<kv_index> ix;
 	std::optional<kv_index::reader_handle> rd;
 
-	world(bool damage, bool reader, bool prior) {
+	world(bool damage, bool reader, bool prior, bool builds = false) {
 		o.keyed = true;
 		o.auto_merge = false;
 		o.identity_seed = 7;
@@ -121,9 +142,14 @@ struct world {
 			c.close();
 		}
 		if (damage) { damage_section(fs, io, format::section::keys); }
+		if (builds) {
+			o.defer_io = true;
+			o.background = &ex;
+			o.buffered_docs_cap = 4;
+		}
 		ix.emplace(kv_index::open(io, o));
 		if (reader) { rd.emplace(ix->reader()); }
-		if (prior) {
+		if (prior && !builds) {
 			ix->apply(tx({add("Q5", "five"), set_meta("p", "1")}), {});
 			ix->apply(tx({replace("Q2", "b0")}), {});
 		}
@@ -311,14 +337,37 @@ struct durable_case {
 	bool reader;
 	std::function<void(world&)> prepare;  // unarmed, before the step
 	std::function<void(world&)> step;
+	bool builds = false;
 };
 
 static void prepare_commit_edit(world& w) { w.ix->apply(tx({replace("Q1", "a3"), set_meta("c", "1")}), {}); }
 
+// Applies `t`, freezing the active buffer whenever it is due; the builds stay queued.
+static void put(world& w, const transaction& t) {
+	for (int n = 0; n < 100; ++n) {
+		if (w.ix->apply(t, {}).result != verdict::flush_owed) { return; }
+		(void)gaccess::rotate(*w.ix);
+	}
+	CHECK(!"apply never settled");
+}
+
+// C4: B1 frozen and unbuilt; deletes and replaces naming its copies, so B2's freeze defers them to
+// B1 (rule 1); with `sealed`, a group seal pending over both; then an active buffer whose pending
+// deletes name B2's copies, renamed at B2's install. A bare commit builds and installs them all.
+static void prepare_held_builds(world& w, bool sealed) {
+	put(w, tx({add("K0", "a0"), add("K1", "a1"), add("K2", "a2"), add("K3", "a3")}));
+	put(w, tx({replace("K0", "b0"), erase("K1"), set_meta("m", "1")}));
+	put(w, tx({add("K4", "a4"), add("K5", "a5"), replace("K2", "b2")}));
+	if (sealed) { (void)gaccess::seal(*w.ix); }
+	put(w, tx({add("K6", "a6"), erase("K3"), replace("K4", "c4"), set_meta("m", "2")}));
+	put(w, tx({erase("K5"), replace("K6", "c6"), add("K7", "a7")}));
+	CHECK(!w.ex.queue.empty());
+}
+
 enum class durable_outcome { retried, fenced, not_thrown, wrong };
 static durable_outcome durable_attempt(const durable_case& c, std::size_t n, const std::string& old_digest, const std::string& new_digest, std::size_t& durable) {
 	auto digest = [](kv_index& ix) { return std::to_string(ix.digest()); };
-	world w(false, c.reader, true);
+	world w(false, c.reader, true, c.builds);
 	c.prepare(w);
 	const auto logs = logs_of(w.fs);
 	std::optional<decltype(std::declval<kv_index::reader_handle&>().acquire())> held;
@@ -392,7 +441,7 @@ static void durable_sweep(const durable_case& c, std::size_t burst) {
 		old_digest = std::to_string(before.ix->digest());
 	}
 	{
-		world twin(false, false, true);
+		world twin(false, false, true, c.builds);
 		c.prepare(twin);
 		c.step(twin);
 		twin.ix->close();
@@ -480,6 +529,8 @@ int main() {
 		 }, commit},
 		{"install", false, [](world&) {}, install},
 		{"install with a held view", true, [](world&) {}, install},
+		{"commit installing held builds", false, [](world& w) { prepare_held_builds(w, false); }, commit, true},
+		{"commit installing held builds under a pending seal", false, [](world& w) { prepare_held_builds(w, true); }, commit, true},
 	};
 	for (const auto& c : cases) {
 		durable_sweep(c, 0);

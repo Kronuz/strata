@@ -2144,7 +2144,7 @@ private:
 		std::vector<std::array<std::uint8_t, 16>> identities;
 		// Deletes naming its copies (rule 1): the deleting buffer's freeze number, the record.
 		std::vector<std::pair<std::uint64_t, wbuf::ref_t>> deferred;
-		std::vector<std::unique_ptr<open_segment>> out;  // a segment per id, in id order
+		std::vector<std::shared_ptr<open_segment>> out;  // a segment per id, in id order
 		std::vector<std::pair<std::string, std::uint64_t>> files;  // their names and sizes, for the ledger
 		std::vector<flush_charge> charges;  // held until the install publishes the segments
 		std::vector<ordinal_t> order;       // an inverting build's ordinals in segment order; empty: as is

@@ -21,6 +21,17 @@ public:
 		at = size;
 	}
 
+	// track() for each of `fresh`, whose nodes are already allocated: it splices them, so it cannot throw.
+	void adopt(sizes&& fresh) noexcept {
+		while (!fresh.empty()) {
+			auto node = fresh.extract(fresh.begin());
+			const std::uint64_t size = node.mapped();
+			const auto r = files_.insert(std::move(node));
+			on_disk_ += size - (r.inserted ? 0 : r.position->second);
+			if (!r.inserted) { r.position->second = size; }
+		}
+	}
+
 	// A durable rename: the same bytes under the new name, replacing whatever it named.
 	void rename(const std::string& from, const std::string& to) {
 		const std::uint64_t size = size_of(from);

@@ -371,68 +371,103 @@ void basic_index<Layout>::install_built() {
 	if (wb_) { wb_->lane.require_unpinned(); }
 	build_job& j = *fb->job;
 	assert(j.state.load(std::memory_order_acquire) == build_job::built);
-	frozen_bytes_ -= j.bytes;
-	// Its files replace its reservation in the storage count (N4).
-	for (const auto& [name, size] : j.files) { ledger_.track(name, size); }
-	reserved_ -= j.reserved;
-	frozen_reserved_ -= j.reserved;
-	for (std::size_t k = 0; k < j.out.size(); ++k) {
-		// In id order, which the manifest requires: a merge scheduled after the freeze holds a larger id.
-		const std::uint64_t id = j.out[k]->ref.id;
-		const auto at = std::lower_bound(segs_.begin(), segs_.end(), id, [](const auto& s, std::uint64_t x) { return s->ref.id < x; });
-		segs_.emplace(at, std::move(j.out[k]));
-		if (k < j.charges.size()) { j.charges[k].settle(); }
-	}
-	if (!j.out.empty()) { index_ranges(); }
-	const auto seg_of = [&](std::uint64_t id) -> open_segment& {
-		return **std::lower_bound(segs_.begin(), segs_.end(), id, [](const auto& s, std::uint64_t x) { return s->ref.id < x; });
+	// All or nothing: every allocation happens first, on locals and reserved capacity, and only
+	// no-throw steps change the index, so a throw leaves the buffer frozen and built for the retry.
+	static_assert(std::is_nothrow_move_constructible_v<sealed_segment> && std::is_nothrow_move_assignable_v<sealed_segment>);
+	const std::size_t n = j.out.size();  // a segment per id, in id order
+	const auto slot = [&](std::uint64_t id) {
+		return std::size_t(std::lower_bound(j.out.begin(), j.out.end(), id, [](const auto& s, std::uint64_t x) { return s->ref.id < x; }) - j.out.begin());
 	};
+	// Each segment's deletes as the install leaves them: its own bits, shared until a delete clones them.
+	struct landed {
+		deleted_bits bits;
+		std::uint64_t dead;
+		bool dirty;
+	};
+	std::vector<landed> st;
+	st.reserve(n);
+	for (const auto& s : j.out) { st.push_back({s->deleted.share(), s->dead, s->deletes_dirty}); }
 	// The deletes deferred to it, in the freeze order of the buffers that made them (rule 1). A
 	// seal at or after its freeze takes its segments as they stand after the deletes tagged at or
 	// below the seal's number (the seal table).
-	auto seal_at = std::find_if(seals_.begin(), seals_.end(), [&](const auto& s) { return s->freeze_number >= j.freeze_number; });
+	const auto first_seal = std::find_if(seals_.begin(), seals_.end(), [&](const auto& s) { return s->freeze_number >= j.freeze_number; });
+	auto seal_at = first_seal;
+	std::vector<std::vector<sealed_segment>> taken;  // per seal from first_seal
 	const auto take = [&](std::uint64_t below) {
 		for (; seal_at != seals_.end() && (*seal_at)->freeze_number < below; ++seal_at) {
-			seal_state& s = **seal_at;
-			for (std::size_t k = 0; k < j.ids.size(); ++k) {
-				const auto& g = seg_of(j.ids[k]);
-				const auto at = std::lower_bound(s.segs.begin(), s.segs.end(), g.ref.id, [](const auto& x, std::uint64_t v) { return x.seg->ref.id < v; });
-				s.segs.insert(at, {*std::lower_bound(segs_.begin(), segs_.end(), g.ref.id, [](const auto& x, std::uint64_t v) { return x->ref.id < v; }), g.deleted.share(), g.dead, g.deletes_dirty});
-			}
+			auto& t = taken.emplace_back();
+			t.reserve(n);
+			for (std::size_t k = 0; k < n; ++k) { t.push_back({j.out[k], st[k].bits.share(), st[k].dead, st[k].dirty}); }
 		}
 	};
+	std::vector<deleted_entry> since;
+	since.reserve(j.deferred.size());
 	for (const auto& [tag, r] : j.deferred) {
 		take(tag);
 		const auto at = landing(*fb, r);
 		if (!at) { continue; }  // the plan left the document out
-		auto& s = seg_of(at->first);
-		if (!s.deleted.test(at->second)) {
-			deleted_since_.push_back({at->first, at->second, tag});
-			s.deleted.set(at->second);
+		landed& s = st[slot(at->first)];
+		if (!s.bits.test(at->second)) {
+			since.push_back({at->first, at->second, tag});
+			s.bits.set(at->second);
 			++s.dead;
 		}
-		s.deletes_dirty = true;
+		s.dirty = true;
 	}
 	take(~std::uint64_t(0));
 	// The active buffer's pending deletes naming it now name its segments.
+	std::vector<std::pair<std::size_t, std::pair<std::uint64_t, ordinal_t>>> renames;  // pending's index, its new name
+	pending_set keys;
 	if (wb_ && !wb_->pending.empty() && !j.ids.empty()) {
-		bool renamed = false;
-		for (auto& [id, ord] : wb_->pending) {
+		for (std::size_t i = 0; i < wb_->pending.size(); ++i) {
+			const auto [id, ord] = wb_->pending[i];
 			if (id != (j.ids.front() | frozen_copy)) { continue; }
 			const auto at = landing(*fb, wbuf::ref_t(ord));
 			if (!at) { fence("strata: install: a pending delete names a document the build left out"); }
-			id = at->first;
-			ord = at->second;
-			seg_of(id).deletes_dirty = true;
-			renamed = true;
+			renames.push_back({i, *at});
+			st[slot(at->first)].dirty = true;
 		}
-		if (renamed) {
-			wb_->pending_keys.clear();
-			for (const auto& [id, ord] : wb_->pending) {
-				if (!(id & frozen_copy)) { wb_->pending_keys.insert(pending_key(id, ord)); }
+		if (!renames.empty()) {
+			keys.reserve(wb_->pending.size());
+			std::size_t r = 0;
+			for (std::size_t i = 0; i < wb_->pending.size(); ++i) {
+				const auto [id, ord] = r < renames.size() && renames[r].first == i ? renames[r++].second : wb_->pending[i];
+				if (!(id & frozen_copy)) { keys.insert(pending_key(id, ord)); }
 			}
 		}
 	}
+	// Its files replace its reservation in the storage count (N4).
+	index_detail::file_ledger::sizes fresh;
+	for (const auto& [name, size] : j.files) { fresh[name] = size; }
+	segs_.reserve(segs_.size() + n);
+	deleted_since_.reserve(deleted_since_.size() + since.size());
+	for (auto s = first_seal; s != seal_at; ++s) { (*s)->segs.reserve((*s)->segs.size() + n); }
+	// From here on nothing throws.
+	frozen_bytes_ -= j.bytes;
+	ledger_.adopt(std::move(fresh));
+	reserved_ -= j.reserved;
+	frozen_reserved_ -= j.reserved;
+	for (std::size_t k = 0; k < n; ++k) {
+		open_segment& g = *j.out[k];
+		g.deleted = std::move(st[k].bits);
+		g.dead = st[k].dead;
+		g.deletes_dirty = st[k].dirty;
+		// In id order, which the manifest requires: a merge scheduled after the freeze holds a larger id.
+		const auto at = std::lower_bound(segs_.begin(), segs_.end(), g.ref.id, [](const auto& s, std::uint64_t x) { return s->ref.id < x; });
+		segs_.insert(at, std::move(j.out[k]));
+		if (k < j.charges.size()) { j.charges[k].settle(); }
+	}
+	if (n) { index_ranges(); }
+	for (std::size_t i = 0; i < taken.size(); ++i) {
+		auto& segs = first_seal[std::ptrdiff_t(i)]->segs;
+		for (sealed_segment& e : taken[i]) {
+			const auto at = std::lower_bound(segs.begin(), segs.end(), e.seg->ref.id, [](const auto& x, std::uint64_t v) { return x.seg->ref.id < v; });
+			segs.insert(at, std::move(e));
+		}
+	}
+	deleted_since_.insert(deleted_since_.end(), since.begin(), since.end());
+	for (const auto& [i, to] : renames) { wb_->pending[i] = to; }
+	if (!renames.empty()) { wb_->pending_keys.swap(keys); }
 	fb->job.reset();
 	frozen_.erase(frozen_.begin());
 	settle_storage();
@@ -444,27 +479,30 @@ auto basic_index<Layout>::landing(const buffer& b, wbuf::ref_t r) const -> std::
 	build_job& j = *b.job;
 	if (j.ids.empty()) { return std::nullopt; }
 	if (j.landings.empty()) {
-		// Built once per install that needs it: each segment document's record.
+		// Built once per install that needs it: each segment document's record,
+		// built aside: a throw leaves the cache empty, never partial.
+		std::unordered_map<const record*, std::pair<std::uint64_t, ordinal_t>> landings;
 		const std::size_t n = inverting() ? (j.order.empty() ? j.newest.size() : j.order.size()) : j.docs.size();
-		j.landings.reserve(n);
+		landings.reserve(n);
 		if (inverting()) {
 			std::unordered_map<ordinal_t, ordinal_t> at;
 			for (std::size_t k = 0; k < j.order.size(); ++k) { at.emplace(j.order[k], ordinal_t(k)); }
 			for (const wbuf::ref_t q : j.newest) {
 				const record& x = b.lane.at(q);
 				if (j.order.empty()) {
-					j.landings.emplace(&x, std::pair{j.ids.front(), x.ordinal()});  // as is: its own ordinal
+					landings.emplace(&x, std::pair{j.ids.front(), x.ordinal()});  // as is: its own ordinal
 				} else if (const auto it = at.find(x.ordinal()); it != at.end()) {
-					j.landings.emplace(&x, std::pair{j.ids.front(), it->second});
+					landings.emplace(&x, std::pair{j.ids.front(), it->second});
 				}
 			}
 		} else {
 			const std::size_t runs = j.ids.size();
 			for (std::size_t k = 0; k < runs; ++k) {
 				const std::size_t begin = n * k / runs, end = n * (k + 1) / runs;
-				for (std::size_t i = begin; i < end; ++i) { j.landings.emplace(j.docs[i], std::pair{j.ids[k], ordinal_t(i - begin)}); }
+				for (std::size_t i = begin; i < end; ++i) { landings.emplace(j.docs[i], std::pair{j.ids[k], ordinal_t(i - begin)}); }
 			}
 		}
+		j.landings = std::move(landings);
 	}
 	const auto it = j.landings.find(&b.lane.at(r));
 	if (it == j.landings.end()) { return std::nullopt; }
