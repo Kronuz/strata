@@ -2914,11 +2914,11 @@ private:
 	// first map failed its checks (corrupt_segment, until heal()), leaves the index as refresh()
 	// leaves it: flushed segments and installed merges in segs_, nothing durable, nothing fenced.
 	// The facts and bodies installed so far are true and stay.
-	void prepare_commit() { prepare_commit(snapshot(freezes_ + 1)); }
+	void prepare_commit() { prepare_commit(seal_state_at(freezes_ + 1)); }
 	void prepare_commit(const seal_state& s);
 	// The commit's inputs as they are now, tagged at or below `e` (a seal's, or the next freeze's
 	// for a commit with nothing between its snapshot and its edit).
-	seal_state snapshot(std::uint64_t e) const;
+	seal_state seal_state_at(std::uint64_t e) const;
 
 	// A segment's live figures at the commit's target, and the ordinals the change list newly
 	// deleted in it when the head holds it (D3).
@@ -2950,7 +2950,7 @@ private:
 	// instead and owes the rollover to the next commit (D8), and never past the reader's 2x bound.
 	// ENOSPC leaves the index as it was; any other failure fences.
 	void commit_files() {
-		seal_state s = snapshot(freezes_ + 1);
+		seal_state s = seal_state_at(freezes_ + 1);
 		commit_files(s);
 	}
 	void commit_files(seal_state& s);

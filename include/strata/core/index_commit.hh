@@ -19,7 +19,7 @@ void basic_index<Layout>::commit() {
 	publish_merges(false, false);  // none while a seal is pending (rule 6)
 	if (opts_.auto_merge) { maybe_merge(); }
 	// A seal and its complete back to back: it covers any pending seal (rule 5).
-	seal_state s = snapshot(freezes_ + 1);
+	seal_state s = seal_state_at(freezes_ + 1);
 	prepare_commit(s);  // the input maps, outside guarded(): a failure leaves the index as refresh() does
 	guarded([&] { commit_files(s); });
 	finish_commit(nullptr);
@@ -48,7 +48,7 @@ void basic_index<Layout>::finish_commit(const seal_state* cut) {
 }
 
 template <class Layout>
-auto basic_index<Layout>::snapshot(std::uint64_t e) const -> seal_state {
+auto basic_index<Layout>::seal_state_at(std::uint64_t e) const -> seal_state {
 	seal_state s;
 	s.freeze_number = e;
 	s.edits = edits_;
@@ -80,7 +80,7 @@ std::uint64_t basic_index<Layout>::seal() {
 	freeze();
 	if (frozen_.size() != before) { start_build(); }
 	if (freezes_ == last) { ++freezes_; }  // a number of its own: changes after the seal tag above it
-	seals_.push_back(std::make_unique<seal_state>(snapshot(freezes_)));
+	seals_.push_back(std::make_unique<seal_state>(seal_state_at(freezes_)));
 	return freezes_;
 }
 

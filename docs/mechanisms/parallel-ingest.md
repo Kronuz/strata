@@ -58,7 +58,7 @@ publish there or at the chores (design, "The group's driver").
 
 A group's checkpoint is two chore items. Item 1 captures P_b and calls `seal()`: a freeze with a
 freeze number of its own (e_P, bumped even when the active buffer is empty) and a `seal_state`
-taken from the live state (`snapshot()`): the scalars, `applied_since_commit_`, each installed
+taken from the live state (`seal_state_at()`): the scalars, `applied_since_commit_`, each installed
 segment with a share of its deleted bits, its dead count and `deletes_dirty`, the metadata map
 when a key changed, the field table's length (its prefix never changes), attributes and pins.
 Entries apply above P_b. Item 2 settles the seal's builds (`settle_builds(false, e_P)`, claim
