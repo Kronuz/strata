@@ -12,6 +12,7 @@
 #   test/group/ingest_bench.sh profile OUT NDJSON DOCS THREADS SIDE FILE   macOS `sample` of one
 #     run (1 ms interval) into FILE
 # On Linux each run is pinned to THREADS + 1 CPUs (the workers and the main thread).
+# test/group/ingest_bench_summary.py ROWS makes the perf doc's table from a run's rows.
 set -eu
 mode=$1
 if [ "$mode" = vm ]; then

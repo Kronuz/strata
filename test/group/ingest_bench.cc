@@ -36,8 +36,9 @@ namespace j = kronuz::journal;
 namespace fl = kronuz::faultlab;
 namespace sg = strata::group;
 
-// The index's directory, counting segment files created: all, and on the main thread (A: every
-// build; B: the builds the writer claims, rule 4 and the one-item form's drain).
+// The index's directory, counting segment files created: all, and on the writer's (main) thread.
+// A creates every one there; B, those of the builds the writer runs itself: rule 4's claims, the
+// one-item form's drain and a synchronous caller's. It counts files, not claims.
 class counting_io final : public j::IO {
 public:
 	explicit counting_io(fl::filesystem& fs) : inner_(fs) {}
@@ -49,7 +50,7 @@ public:
 	std::unique_ptr<j::File> create_exclusive(std::string_view name) override {
 		if (name.starts_with("seg-")) {
 			segments.fetch_add(1, std::memory_order_relaxed);
-			if (std::this_thread::get_id() == main_thread) { main_segments.fetch_add(1, std::memory_order_relaxed); }
+			if (std::this_thread::get_id() == main_thread) { writer_segments.fetch_add(1, std::memory_order_relaxed); }
 		}
 		return inner_.create_exclusive(name);
 	}
@@ -64,7 +65,7 @@ public:
 	void sync_directory() override { inner_.sync_directory(); }
 	void flush_device() override { inner_.flush_device(); }
 	const std::thread::id main_thread = std::this_thread::get_id();
-	std::atomic<std::uint64_t> segments{0}, main_segments{0};
+	std::atomic<std::uint64_t> segments{0}, writer_segments{0};
 
 private:
 	fl::io inner_;
@@ -332,7 +333,7 @@ int main(int argc, char** argv) {
 	const auto t0 = steady::now();
 	const double main0 = cpu_s(CLOCK_THREAD_CPUTIME_ID), proc0 = cpu_s(CLOCK_PROCESS_CPUTIME_ID);
 	const std::uint64_t idle0 = idle_passes;
-	const std::uint64_t segs0 = dir->segments.load(), main_segs0 = dir->main_segments.load();
+	const std::uint64_t segs0 = dir->segments.load(), writer_segs0 = dir->writer_segments.load();
 	std::vector<double> cp_ms;  // each periodic checkpoint, from its call to its answer
 	steady::time_point cp_start{};
 	std::vector<std::tuple<std::size_t, std::size_t, std::shared_ptr<started<sg::answer>>>> flying;
@@ -399,7 +400,7 @@ int main(int argc, char** argv) {
 	const double wall = since(t0);
 	const double main_cpu = cpu_s(CLOCK_THREAD_CPUTIME_ID) - main0, proc_cpu = cpu_s(CLOCK_PROCESS_CPUTIME_ID) - proc0;
 	const std::uint64_t idle = idle_passes - idle0;
-	const std::uint64_t segs = dir->segments.load() - segs0, main_segs = dir->main_segments.load() - main_segs0;
+	const std::uint64_t segs = dir->segments.load() - segs0, writer_segs = dir->writer_segments.load() - writer_segs0;
 	const double cp_p50 = percentile(cp_ms, 0.5), cp_p99 = percentile(cp_ms, 0.99);
 
 	const auto t_down = steady::now();
@@ -418,8 +419,8 @@ int main(int argc, char** argv) {
 	exec.reset();
 	const double teardown_s = since(t_down);
 
-	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu log_full=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f cp_p50_ms=%.2f cp_p99_ms=%.2f seg_files=%llu main_seg_files=%llu\n",
+	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu log_full=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f cp_p50_ms=%.2f cp_p99_ms=%.2f seg_files=%llu writer_seg_files=%llu\n",
 		label.c_str(), n, threads, per_group, per_entry, commit_every, checkpoints, full, double(n) / wall, wall, main_cpu, main_cpu / wall, proc_cpu - main_cpu, (proc_cpu - main_cpu) / wall,
-		(unsigned long long)idle, setup_s, teardown_s, cp_p50, cp_p99, (unsigned long long)segs, (unsigned long long)main_segs);
+		(unsigned long long)idle, setup_s, teardown_s, cp_p50, cp_p99, (unsigned long long)segs, (unsigned long long)writer_segs);
 	return 0;
 }
