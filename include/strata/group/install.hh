@@ -10,6 +10,7 @@
 // so the replica is either the old one or the complete new one.
 #pragma once
 
+#include "strata/core/executor.hh"
 #include "strata/core/index.hh"
 #include "strata/group/bundle.hh"
 #include "strata/group/file_set.hh"
@@ -262,7 +263,7 @@ struct window_awaiter {
 			auto done = [this, &s](std::error_code e, std::optional<std::string> b) {
 				s.error = e;
 				s.bytes = std::move(b);
-				if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) { home.post(handle); }
+				if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) { wake(home, handle); }  // any fetch thread
 			};
 			try {
 				(*fetch)(s.name, done);
