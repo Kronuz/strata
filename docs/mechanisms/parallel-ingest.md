@@ -26,7 +26,7 @@ chore in `include/strata/group/group.hh`.
 
 | State \ event | claim (a worker or a waiter) | build ends | build throws | install | `resume()` / retry | close |
 |---|---|---|---|---|---|---|
-| queued | running, on the claimer's thread | - | - | - | - | claimed by `drop_builds()`, never run |
+| queued | running, on the claimer's thread | - | - | - | - | claimed by `drop_builds()`, never run: failed, notified, so close's second drop (`clear_buffer`) finds it ended |
 | running | refused | built, `notify_all`, the finished count bumps | failed, its names removed (best effort) | - | - | awaited on the word |
 | built | refused | - | - | the job leaves with its buffer | - | its files removed |
 | failed | refused | - | - | stalls (`rotation::stall`); ENOSPC only, else fence | the writer removes its names, syncs the directory, runs it again with the same ids | as built, no files |
