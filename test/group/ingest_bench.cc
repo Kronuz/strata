@@ -14,6 +14,8 @@
 #include "strata/core/work_pool_executor.hh"
 #include "strata/group/group.hh"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,47 @@ namespace cs = kronuz::consensus;
 namespace j = kronuz::journal;
 namespace fl = kronuz::faultlab;
 namespace sg = strata::group;
+
+// The index's directory, counting segment files created: all, and on the main thread (A: every
+// build; B: the builds the writer claims, rule 4 and the one-item form's drain).
+class counting_io final : public j::IO {
+public:
+	explicit counting_io(fl::filesystem& fs) : inner_(fs) {}
+	std::unique_ptr<j::OwnerLock> acquire_owner(bool create) override { return inner_.acquire_owner(create); }
+	std::unique_ptr<j::OwnerLock> acquire_directory_owner() override { return inner_.acquire_directory_owner(); }
+	j::FilesystemClass directory_filesystem() const override { return inner_.directory_filesystem(); }
+	j::DirectoryTrust directory_trust() const override { return inner_.directory_trust(); }
+	std::unique_ptr<j::File> open_existing(std::string_view n) override { return inner_.open_existing(n); }
+	std::unique_ptr<j::File> create_exclusive(std::string_view name) override {
+		if (name.starts_with("seg-")) {
+			segments.fetch_add(1, std::memory_order_relaxed);
+			if (std::this_thread::get_id() == main_thread) { main_segments.fetch_add(1, std::memory_order_relaxed); }
+		}
+		return inner_.create_exclusive(name);
+	}
+	std::unique_ptr<j::File> open_existing_read_only(std::string_view n) override { return inner_.open_existing_read_only(n); }
+	void open_existing_read_only_into(std::string_view n, j::File& f) override { inner_.open_existing_read_only_into(n, f); }
+	std::unique_ptr<j::File> open_reclaim_candidate_read_only(std::string_view n) override { return inner_.open_reclaim_candidate_read_only(n); }
+	bool open_reclaim_candidate_read_only_into(std::string_view n, j::File& f) override { return inner_.open_reclaim_candidate_read_only_into(n, f); }
+	void replace(std::string_view a, std::string_view b) override { inner_.replace(a, b); }
+	void remove(std::string_view name) override { inner_.remove(name); }
+	std::unique_ptr<j::DirectoryCursor> scan_directory() override { return inner_.scan_directory(); }
+	std::optional<j::EntryFootprint> entry_footprint(std::string_view name) override { return inner_.entry_footprint(name); }
+	void sync_directory() override { inner_.sync_directory(); }
+	void flush_device() override { inner_.flush_device(); }
+	const std::thread::id main_thread = std::this_thread::get_id();
+	std::atomic<std::uint64_t> segments{0}, main_segments{0};
+
+private:
+	fl::io inner_;
+};
+
+// The p-th percentile of `v` (sorted in place), 0 when empty.
+double percentile(std::vector<double>& v, double p) {
+	if (v.empty()) { return 0; }
+	std::sort(v.begin(), v.end());
+	return v[std::min(v.size() - 1, std::size_t(p * double(v.size() - 1) + 0.5))];
+}
 
 [[noreturn]] void die(const std::string& what) {
 	std::fprintf(stderr, "FAIL: %s\n", what.c_str());
@@ -250,7 +293,7 @@ int main(int argc, char** argv) {
 	o.keyed = true;
 	o.storage = &storage;
 	o.background = exec.get();
-	auto dir = std::make_unique<fl::io>(dir_fs);
+	auto dir = std::make_unique<counting_io>(dir_fs);
 	std::optional<group_type::index_type> ix;
 	ix.emplace(group_type::open_index(*dir, o, {'i', 'n', 'g', 'e', 's', 't'}));
 	auto g = std::make_unique<group_type>(*lp, config(), *dir, *ix, a, task::scheduler_ref::of(chore_s));
@@ -289,6 +332,9 @@ int main(int argc, char** argv) {
 	const auto t0 = steady::now();
 	const double main0 = cpu_s(CLOCK_THREAD_CPUTIME_ID), proc0 = cpu_s(CLOCK_PROCESS_CPUTIME_ID);
 	const std::uint64_t idle0 = idle_passes;
+	const std::uint64_t segs0 = dir->segments.load(), main_segs0 = dir->main_segments.load();
+	std::vector<double> cp_ms;  // each periodic checkpoint, from its call to its answer
+	steady::time_point cp_start{};
 	std::vector<std::tuple<std::size_t, std::size_t, std::shared_ptr<started<sg::answer>>>> flying;
 	std::shared_ptr<started<cs::CheckpointPublished>> k;
 	std::size_t next = 0, acked = 0, committed_at = 0, checkpoints = 0, full = 0;
@@ -299,6 +345,8 @@ int main(int argc, char** argv) {
 	auto checkpoint_done = [&] {
 		if (!k || !k->done) { return; }
 		if (k->error) { die("checkpoint: " + what(k->error)); }
+		if (cp_start != steady::time_point{}) { cp_ms.push_back(std::chrono::duration<double, std::milli>(steady::now() - cp_start).count()); }
+		cp_start = {};
 		++checkpoints;
 		log_full = false;
 		k.reset();
@@ -341,6 +389,7 @@ int main(int argc, char** argv) {
 		checkpoint_done();
 		if (!k && (log_full || acked >= committed_at + commit_every) && acked < n) {
 			committed_at = acked;
+			cp_start = steady::now();
 			k = start(loop_ref, g->checkpoint());
 		}
 	}
@@ -350,6 +399,8 @@ int main(int argc, char** argv) {
 	const double wall = since(t0);
 	const double main_cpu = cpu_s(CLOCK_THREAD_CPUTIME_ID) - main0, proc_cpu = cpu_s(CLOCK_PROCESS_CPUTIME_ID) - proc0;
 	const std::uint64_t idle = idle_passes - idle0;
+	const std::uint64_t segs = dir->segments.load() - segs0, main_segs = dir->main_segments.load() - main_segs0;
+	const double cp_p50 = percentile(cp_ms, 0.5), cp_p99 = percentile(cp_ms, 0.99);
 
 	const auto t_down = steady::now();
 	stop.request(task::cancel_reason::shutdown);
@@ -367,8 +418,8 @@ int main(int argc, char** argv) {
 	exec.reset();
 	const double teardown_s = since(t_down);
 
-	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu log_full=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f\n",
+	std::printf("row label=%s docs=%zu threads=%u per_group=%u per_entry=%zu commit_every=%zu checkpoints=%zu log_full=%zu docs_per_s=%.0f wall_s=%.3f main_cpu_s=%.3f main_busy=%.3f workers_cpu_s=%.3f workers_busy=%.3f idle_passes=%llu setup_s=%.3f teardown_s=%.3f cp_p50_ms=%.2f cp_p99_ms=%.2f seg_files=%llu main_seg_files=%llu\n",
 		label.c_str(), n, threads, per_group, per_entry, commit_every, checkpoints, full, double(n) / wall, wall, main_cpu, main_cpu / wall, proc_cpu - main_cpu, (proc_cpu - main_cpu) / wall,
-		(unsigned long long)idle, setup_s, teardown_s);
+		(unsigned long long)idle, setup_s, teardown_s, cp_p50, cp_p99, (unsigned long long)segs, (unsigned long long)main_segs);
 	return 0;
 }
