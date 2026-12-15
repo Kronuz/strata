@@ -493,7 +493,8 @@ struct sim {
 	}
 	void inject() {
 		// One node down at a time: a process crash, a power cut, or a power cut at one of its
-		// data device's next mutations.
+		// data device's next five mutations (a node writes a few per down window, in bursts, so
+		// a deeper cut rarely lands before the window ends).
 		if (armed) {
 			auto* x = at(armed);
 			if (x && x->up() && x->dir_disk.powered_off()) {
@@ -522,7 +523,7 @@ struct sim {
 					++t.power_cuts;
 					break;
 				default:
-					x.dir_disk.power_off_after(pick(40));
+					x.dir_disk.power_off_after(pick(5));
 					armed = x.id;
 					break;
 				}
