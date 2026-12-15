@@ -9,6 +9,8 @@
 #   test/group/ingest_bench.sh vm "VMCTL" OUT build | run NDJSON ...   the same inside a Linux VM:
 #     VMCTL start|stop|status|ssh CMD (as ~/.scratch/vm-document-gate/vm.sh linux); the sources
 #     go from OUT to ~/spi-a5 in the VM, a corpus to ~/spi-a5/corpora; a VM it started it stops
+#   test/group/ingest_bench.sh profile OUT NDJSON DOCS THREADS SIDE FILE   macOS `sample` of one
+#     run (1 ms interval) into FILE
 # On Linux each run is pinned to THREADS + 1 CPUs (the workers and the main thread).
 set -eu
 mode=$1
@@ -26,6 +28,14 @@ if [ "$mode" = vm ]; then
 		$vmctl ssh "test -s $R/corpora/$name" || { $vmctl ssh "mkdir -p $R/corpora"; $vmctl ssh "cat > $R/corpora/$name" < "$corpus"; }
 		$vmctl ssh "bash $R/src-b/test/group/ingest_bench.sh run $R $R/corpora/$name $*"
 	fi
+	exit 0
+fi
+if [ "$mode" = profile ]; then
+	OUT=$2 corpus=$3 docs=$4 t=$5 side=$6 file=$7
+	"$OUT/$side/group_ingest_bench" "$corpus" "$docs" "$t" 1 100 1000 "$side-profile" &
+	pid=$!
+	sample "$pid" 30 1 -mayDie -file "$file" > /dev/null 2>&1 || true
+	wait "$pid"
 	exit 0
 fi
 if [ "$mode" = build ]; then
