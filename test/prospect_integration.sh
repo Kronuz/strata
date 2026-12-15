@@ -8,13 +8,20 @@ P=$1 M=$2 OUT=${3:-${JOB_OUT:-.scratch}/prospect}
 S=$PWD
 mkdir -p "$OUT"
 fail=0
-# prospect's shared dependencies at strata's own pins, as a host that pins both does (Xapiand):
-# strata's configure fetches them, and each becomes prospect's FETCHCONTENT_SOURCE_DIR_<NAME>.
+# Each shared dependency at the newer of strata's and prospect's pins, as a host that pins both
+# does (Xapiand): strata's configure fetches its pins, and one becomes prospect's
+# FETCHCONTENT_SOURCE_DIR_<NAME> unless prospect pins a descendant of it.
+pin_of() { sed -n "s/^FetchContent_Declare($1 .*GIT_TAG \([0-9a-f]*\).*/\1/p" "$P/CMakeLists.txt" | head -1; }
 cfg() {
 	cmake -S "$2" -B "$OUT/$1-deps" -G Ninja -DCMAKE_BUILD_TYPE=Release > "$OUT/$1-deps-config.log" 2>&1 || return 1
-	local pins=() d n
+	local pins=() d n t
 	for d in "$OUT/$1-deps"/_deps/*-src; do
-		n=$(basename "$d"); n=${n%-src}
+		n=$(basename "$d"); n=${n%-src}; t=$(pin_of "$n")
+		if [ -n "$t" ] && ! git -C "$d" merge-base --is-ancestor "$t" HEAD 2>/dev/null; then
+			git -C "$d" cat-file -e "$t^{commit}" 2>/dev/null || git -C "$d" fetch -q origin "$t" || return 1
+			if git -C "$d" merge-base --is-ancestor HEAD "$t"; then echo "$1: $n at prospect's $t"; continue; fi
+			echo "$1: $n pins diverge (strata $(git -C "$d" rev-parse HEAD), prospect $t)"; return 1
+		fi
 		pins+=("-DFETCHCONTENT_SOURCE_DIR_$(printf '%s' "$n" | tr 'a-z-' 'A-Z_')=$d")
 	done
 	cmake -S "$P" -B "$OUT/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_SOURCE_DIR_STRATA="$2" ${pins[@]+"${pins[@]}"} > "$OUT/$1-config.log" 2>&1
