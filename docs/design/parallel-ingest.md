@@ -459,6 +459,10 @@ documents and their deletes are still the serial ones; only segment boundaries m
    next checkpoint or `refresh()` publishes those. Installs publish nothing.
 7. **Close and fence.** A close waits for the index's builds as it waits for merges; a fence
    stops them.
+8. **Manifest history.** A group checkpoint whose seal a bare commit covers (the catalog's commit
+   hook between its two items) writes no edit of its own: the bare commit's edit holds its state
+   (rule 5). The manifest has one generation fewer than today's group writes there; the content
+   is the same.
 
 ### What Xapiand changes
 
