@@ -4,13 +4,19 @@
 // stays byte-identical:
 //   install    a learner given the newer leader's bundle fences at validate, nothing staged;
 //   recovery   a rollback restart on the newer build's checkpoint fails its open, the file set
-//              not cut back to the bundle's lengths.
-// `compat_group_state_test install|recovery [seed]`.
+//              not cut back to the bundle's lengths;
+//   refound    the older build's restart on a newer re-found's marker refuses the target's open,
+//              the marker kept and the target unfounded; the newer build then serves it.
+// `stage` (N1): a staged log of a newer files version is refused naming it, the learner not fenced.
+// `compat_group_state_test install|recovery|refound|stage [seed]`.
 #include "../placement/repair_world.hh"
+
+#include "strata/group/refound.hh"
 
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <string>
 
 namespace {
@@ -36,19 +42,38 @@ struct replica_t final : replica {
 	using group_type = sg::group<versioned>;
 	versioned app;
 	group_test::borrowed<group_type> g;
+	std::optional<sg::refound_target> target;  // set: the boot opens the re-found's target
 
 	void open_group(std::uint64_t) override {
 		group_type::config c;
-		fill(c);
+		if (target) {
+			c = group_type::config{target->id, target->options, target->identity, std::nullopt};
+		} else {
+			fill(c);
+		}
 		c.options.snapshots = cs::SnapshotLimits{1, 1 << 20, 2};
 		g.emplace(*p->lp, std::move(c), std::make_unique<fl::io>(dir_disk), storage, {'g', char('0' + gid), char('0' + inc)}, app, task::scheduler_ref::of(p->chore_s));
-		p->opening = start(p->loop_ref(), g->open());
+		if (target) {
+			// The restart's order: the marker's finish (leaves the old group), then the target's open.
+			auto work = [](fl::filesystem* d, sg::loop* l, group_type* gr) -> task::task<void> {
+				fl::io io(*d);
+				co_await sg::refound_finish(io, *l);
+				co_await gr->open();
+			};
+			p->opening = start(p->loop_ref(), work(&dir_disk, p->lp.get(), &*g));
+		} else {
+			p->opening = start(p->loop_ref(), g->open());
+		}
 	}
-	void fence_group() override { g->fenced("the process stopped"); }
+	void fence_group() override {
+		if (g) { g->fenced("the process stopped"); }
+	}
 	void drop_group() override { g.reset(); }
 	cs::Index applied() const override { return g ? g->applied() : 0; }
 	bool fenced() const override { return g && g->fenced(); }
 	std::string fence_reason() const override { return g ? g->fence_reason() : std::string(); }
+	cs::GroupId open_id() const { return target ? target->id : gid; }
+	std::optional<sg::loop::driver_type::GroupState> st() const { return open() ? std::optional(p->lp->driver().state(open_id())) : std::nullopt; }
 };
 constexpr cs::GroupId gid = 1;
 
@@ -73,6 +98,8 @@ struct transfers {
 	};
 	std::deque<frame> frames;
 	std::deque<fetch> fetches;
+	// Rewrites what the source answers for `name`, to forge a newer build's files.
+	std::function<std::optional<std::string>(const std::string&, std::optional<std::string>)> tamper;
 
 	void wire(replica& r) {
 		const auto from = r.inc;
@@ -97,6 +124,7 @@ struct transfers {
 			const bool reached = source && source->open();
 			std::optional<std::string> bytes;
 			if (reached) { bytes = source->g->serve(f.name); }
+			if (tamper) { bytes = tamper(f.name, std::move(bytes)); }
 			f.done(reached ? std::error_code{} : std::make_error_code(std::errc::connection_aborted), std::move(bytes));
 			if (auto* r = w.find(gid, f.from)) { r->run(); }
 			return;
@@ -179,6 +207,118 @@ void recovery(std::uint64_t seed) {
 	check(!sg::marked_damaged(io), "the replica is not marked damaged");
 }
 
+std::map<std::string, std::string> without_turns(std::map<std::string, std::string> t) {
+	for (auto it = t.begin(); it != t.end();) { it = it->first.find("-turns-") != std::string::npos ? t.erase(it) : std::next(it); }
+	return t;
+}
+
+// A re-found by the newer build, then the older build's restart (refound_finish, then the target's
+// open): refused naming the state, the index, set and journal byte-identical but for the turn log
+// the new process writes, the marker kept, the target unfounded. The newer build then serves it.
+void refound(std::uint64_t seed) {
+	context = "refound, seed " + std::to_string(seed);
+	world w(seed);
+	transfers t{w};
+	auto* r = newer_leader(w, t);
+	if (!r) { return; }
+	sg::refound_target target;
+	{
+		replica_t::group_type::config c;
+		r->fill(c);
+		target.id = 9;
+		target.options = c.options;
+		target.options.snapshots = cs::SnapshotLimits{1, 1 << 20, 2};
+		target.options.configuration.cluster = cs::Identity{'N', 'C'};
+		target.options.configuration.configuration = cs::Identity{'N', 'G', '9'};
+		target.identity = j::Identity{'R', 'F', '9'};
+	}
+	auto s = start(r->p->loop_ref(), sg::refound(*r->g, target));
+	r->run();
+	run_until(t, [&] { return s->done; });
+	if (!check(s->done && !s->error, "the newer build's re-found completes: " + (s->done ? what(s->error) : std::string("not done")))) { return; }
+	const auto base = r->g->recovered();
+	r->shut(false, 0);
+	{
+		fl::io io(r->dir_disk);
+		if (!check(sg::read_marker(io).has_value(), "the marker is written")) { return; }
+	}
+	r->target = target;
+	r->app.writes = 1;  // the rollback: an older build restarts on the newer one's marker
+	const auto dir = tree(r->dir_disk), host = without_turns(tree(r->host_disk));
+	r->boot(w.now, seed * 31 + 7, w.sender());
+	t.wire(*r);
+	run_until(t, [&] { return r->p->opening->done; }, 40000);
+	const auto error = r->p->opening->done ? what(r->p->opening->error) : std::string("still opening");
+	check(r->p->opening->done && r->p->opening->error && names_state(error), "the target's open refuses naming the newer state: " + error);
+	check(tree(r->dir_disk) == dir, "the index and file set are byte-identical");
+	check(without_turns(tree(r->host_disk)) == host, "the journal is byte-identical but for the new process's turn log: the target is unfounded");
+	{
+		fl::io io(r->dir_disk);
+		check(sg::read_marker(io).has_value(), "the refused restart keeps the marker");
+		check(!sg::marked_damaged(io), "the replica is not marked damaged");
+	}
+	r->shut(false, 0);
+	r->app.writes = 2;
+	r->boot(w.now, seed * 31 + 9, w.sender());
+	t.wire(*r);
+	run_until(t, [&] { return r->p->opening->done; }, 40000);
+	if (!check(r->open(), "the newer build opens the target after the refusal: " + what(r->p->opening->error))) { return; }
+	check(r->g->id() == target.id && r->g->identity() == target.identity, "the node serves the target");
+	check(r->g->recovered().position >= base.position, "the target's base is the marker's");
+	{
+		fl::io io(r->dir_disk);
+		check(!sg::read_marker(io).has_value(), "the marker is gone");
+	}
+	check(run_until(t, [&] { auto x = r->st(); return x && x->role == cs::Role::Leader; }), "the target leads");
+}
+
+// N1: a learner stages a newer build's checkpoint, its manifest log of a newer block version (the
+// pin and the log's chunk forged to match): refused as unsupported, named; not a fence, no install,
+// the staged bytes swept.
+void stage(std::uint64_t seed) {
+	context = "stage, seed " + std::to_string(seed);
+	world w(seed);
+	transfers t{w};
+	w.found<replica_t>(gid, {{1, sp::role::voter}});
+	auto& l = static_cast<replica_t&>(*w.find(gid, 1));
+	t.wire(l);
+	if (!check(w.settle(), "the group settles") || !write(t, l, 0, 6) || !checkpoint(t, l) || !write(t, l, 6, 4)) { return; }
+	std::string forged_name, forged;
+	t.tamper = [&](const std::string& name, std::optional<std::string> bytes) -> std::optional<std::string> {
+		if (!bytes) { return bytes; }
+		if (name.ends_with("/pin")) {
+			auto pin = sg::decode_pin(*bytes);
+			auto& file = pin.strata.front();  // the manifest log holding the generation
+			forged_name = sg::chunk_name(pin.base.position, 's', 0, file.name);
+			forged = l.g->serve(forged_name).value_or(std::string());
+			if (!check(forged.size() == file.length && forged.size() > 64, "the log is one chunk: " + std::to_string(forged.size()))) { return bytes; }
+			forged[7] = '2';  // STRLOG02, its header's CRC good: a newer build's block
+			const auto header = kronuz::journal::framing::header_bytes(kronuz::journal::framing::no_manifest);
+			std::string crc;
+			kronuz::journal::put32(crc, ::kronuz::crc32c::crc32c(std::string_view(forged).substr(0, header - 4)));
+			forged.replace(header - 4, 4, crc);
+			file.crc = ::kronuz::crc32c::crc32c(forged);
+			return sg::encode(pin);
+		}
+		return name == forged_name ? std::optional(forged) : bytes;
+	};
+	auto& j = w.join<replica_t>(gid, 2, 2);
+	t.wire(j);
+	if (!check(run_until(t, [&] { return j.open(); }, 40000), "the learner opens: " + what(j.p->opening->error))) { return; }
+	auto next = l.state()->membership;
+	next.members.push_back({2, 2, cs::MemberRole::Learner});
+	next.next_incarnation = 3;
+	auto placed = start(l.p->loop_ref(), l.p->lp->driver().change_membership(gid, next));
+	(void)placed;
+	l.run();
+	run_until(t, [&] { return !j.g->stage_refusal().empty(); });
+	const auto refusal = j.g->stage_refusal();
+	check(refusal.find("version 2") != std::string::npos, "the stage is refused naming the newer log: " + (refusal.empty() ? std::string("no refusal") : refusal));
+	check(!j.fenced(), "the learner is not fenced: a refusal the leader retries");
+	check(j.g->installs() == 0, "the learner activated no install");
+	for (const auto& n : j.dir_disk.list()) { check(!n.starts_with("is.") && !n.starts_with("ia.") && n != "ip", "nothing staged is kept: " + n); }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -188,8 +328,12 @@ int main(int argc, char** argv) {
 		install(seed);
 	} else if (which == "recovery") {
 		recovery(seed);
+	} else if (which == "refound") {
+		refound(seed);
+	} else if (which == "stage") {
+		stage(seed);
 	} else {
-		std::fprintf(stderr, "usage: compat_group_state_test install|recovery [seed]\n");
+		std::fprintf(stderr, "usage: compat_group_state_test install|recovery|refound|stage [seed]\n");
 		return 2;
 	}
 	if (failures) { std::printf("FAIL: %d checks\n", failures); }

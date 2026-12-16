@@ -84,7 +84,14 @@ of each placement record, root command and root state.
   or recovered: `validate` fences the learner naming it, `activate` fails the activation naming it,
   and the open fails with it, the directory as it was. `adopt` takes the decoded state from its
   caller. `App::decode` is a function of its bytes alone, called on the loop as well as the
-  chore. `compat_group_state_test` (install, recovery) shows it.
+  chore. `compat_group_state_test` (install, recovery, refound) shows it. A re-found killed
+  after its marker: an older build's `refound_finish` deletes the old group's journal entry
+  before the target's open refuses; that is safe, because the marker is the commit point and a
+  newer build serves the target from it.
+- **Staged log (N1).** A staged checkpoint whose manifest log is of a newer version is refused as
+  `unsupported`, naming it (`group::stage_refusal()`), the staged bytes swept. It is a refusal,
+  not a fence: the leader's retry meets it again, as a leader's newer state meets `validate`.
+  `compat_group_state_test stage` shows it.
 
 ## The writer rules
 
@@ -117,4 +124,10 @@ of each placement record, root command and root state.
   never rewritten.
 - F8: three voters, a root command of format 2: every replica fences naming it, applies nothing
   past it, keeps its records, is not marked damaged, and fences again after a restart.
-- Mutants: `unsupported-as-noop` (F8), `newer-log-read` (W1), `block-version-unchecked` (U4).
+- F2, F3, N1: `compat_group_state_test` on a newer build's state (version 2) and an older one
+  (reads 1): `install`, `recovery`, `refound` (the older build's restart on a newer re-found's
+  marker is refused, the marker kept, the target unfounded, the directory byte-identical but for
+  the turn log), and `stage` (a newer staged log).
+- Mutants: `unsupported-as-noop` (F8), `newer-log-read` (W1), `block-version-unchecked` (U4),
+  `fallback-newer-as-damage` (F1), `late-state-decode` (F2), `refound-base-decode-only` (F3),
+  `stage-refusal-unnamed` (N1).

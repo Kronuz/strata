@@ -24,6 +24,14 @@ LATE_STATE_DECODE = [
     (GROUP, "\t\tstate_ = std::move(state);", "\t\tstate_ = b.state.empty() ? std::move(state) : app_->decode(b.state);"),
 ]
 
+STAGE_REFUSAL = """				try {
+					throw;
+				} catch (const ::strata::unsupported& e) {
+					std::lock_guard lock(mu_);
+					stage_refusal_ = e.what();  // a newer source's files: named, the leader's retry stays refused
+				} catch (...) {}
+"""
+
 # name: (target, args, [(file, old, new), ...])
 MUTANTS = {
     # F8 (A2): the root applies a command it cannot read as an `invalid` no-op.
@@ -38,6 +46,11 @@ MUTANTS = {
     # the file set was recovered, so a newer state is refused after bytes changed.
     "late-state-decode": ("compat_group_state_test", ["install"], LATE_STATE_DECODE),
     "late-state-decode-recovery": ("compat_group_state_test", ["recovery"], LATE_STATE_DECODE),
+    # D1 (F3): the re-found marker's base judged by its bundle alone, so a newer application state
+    # is read as empty and the target founded over it.
+    "refound-base-decode-only": ("compat_group_state_test", ["refound"], [(GROUP, "\t\t\t\tauto base = decode_whole(b.marker->bundle);", "\t\t\t\tauto base = whole{decode(b.marker->bundle), state_type{}};")]),
+    # D1 (N1): a staged log of a newer version fails the stage unnamed, as any other failure.
+    "stage-refusal-unnamed": ("compat_group_state_test", ["stage"], [(GROUP, STAGE_REFUSAL, "")]),
     # D1, U4: an STRLOG block of another version is left to the tail rule.
     "block-version-unchecked": ("compat_test", ["t2-log"], [(LOG, "\tcheck_log_blocks(bytes, log_stream(uuid, g));\n", "")]),
 }

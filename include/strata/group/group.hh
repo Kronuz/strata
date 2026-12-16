@@ -559,6 +559,11 @@ public:
 		std::lock_guard lock(mu_);
 		return fence_reason_;
 	}
+	// What the last stage refused as unsupported, naming it; empty if none. A refusal, not a fence.
+	std::string stage_refusal() const {
+		std::lock_guard lock(mu_);
+		return stage_refusal_;
+	}
 	// The chore's state, for a host or a test once the chore is idle.
 	index_type& strata() { return *ix_; }
 	file_set& files() noexcept { return files_; }
@@ -2031,6 +2036,12 @@ private:
 				settle(files_.io());
 				ok = true;
 			} catch (...) {
+				try {
+					throw;
+				} catch (const ::strata::unsupported& e) {
+					std::lock_guard lock(mu_);
+					stage_refusal_ = e.what();  // a newer source's files: named, the leader's retry stays refused
+				} catch (...) {}
 				if (complete) {
 					try {
 						sweep(files_.io());  // bytes the pin vouches for but strata refuses: none kept
@@ -2298,7 +2309,7 @@ private:
 	bool row_closing_ = false;            // the loop's: the row's close in flight, in row_mode_
 	cs::Close row_mode_ = cs::Close::now;
 	task::async_mutex checkpoints_;
-	std::string fence_reason_;
+	std::string fence_reason_, stage_refusal_;
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer
 	bool refused_by_damage_ = false;  // refused_ is a damage's, which the repair clears
 	std::string damage_reason_;
