@@ -25,15 +25,56 @@ keep `Close::now`.
 
 | Path | Mode passed to `Driver::close` |
 |---|---|
-| `group::close(mode)`, on the loop | `mode` |
-| `group::close_blocking(mode)`, from a thread that is not the loop, the chore or the write lease's holder | `mode` |
-| a failed `group::open(teardown)` or `open_blocking(teardown)`: the teardown closes the row before the open throws | `teardown` |
+| `group::close(mode)`, on the loop | `mode`, or `now` if a close(now) of the group asked (Joined closes) |
+| `group::close_blocking(mode)`, from a thread that is not the loop, the chore or the write lease's holder | the same |
+| a failed `group::open(teardown)` or `open_blocking(teardown)`: the teardown closes the row before the open throws | `teardown`, or `now` as above |
 | `witness::close(mode)` | `mode` |
 | a failed `witness::open(teardown)` | `teardown` |
 
-A second `group::close` returns at once once the first tore down, so the first close's mode is the
-one the Store receives. Consensus joins two closes of one row that are both pending before its Store
-closes: the record is committed now if any of them asks for it.
+A group's two closes pass `Driver::close` through one place, `close_row`, on the loop.
+
+## Joined closes
+
+Closes of one group take `now` if any of them asks for it before the Store closes, as consensus's
+own closes do (consensus `docs/mechanisms/lazy-noop.md`, Close modes): `group::close(Close::now)`
+returns with the table record committed whether or not another close of the group is in flight.
+The first close holds the checkpoint serializer through its teardown, so a second close waits for
+it and returns once it tore down (with the first's error, if its own join failed). A close(now)
+upgrades the close in flight in one of two ways, by when it arrives:
+
+| A close(now) arrives while the close in flight | How it upgrades it | Tested by (`joined`) |
+|---|---|---|
+| checkpoints, before its mode reaches `Driver::close` | it sets `close_now_` before it waits for the serializer; `close_row` reads it and passes `now` | close(now) while the deferred close checkpoints (mutant `flag`) |
+| has its `Driver::close` pending in the deferred mode (`row_closing_`, `row_mode_`, the loop's) | on the loop it calls `Driver::close(id, now)` itself, which joins the row's close; consensus sets the Worker's close mode to `now` before its Store closes | close(now) while the deferred close closes its row (mutant `join`) |
+| has its Store closed already (consensus's window: the Driver still waits on the group's IO or a watch, or the close returned and has not torn down) | it cannot: the record is staged, and the host commits staged records only all at once (`commit_closes`) | not reachable by a test's order; the same window as consensus's |
+
+A close(now) with no close in flight passes through both steps and changes nothing: the flag is its
+own mode, and no row's close is pending.
+
+## A closing group never waits on a peer
+
+A checkpoint whose publication consensus refuses `Busy` (a learner's install flight is Sending, its
+bundle below the capture: D5) waits for the flight's release and retries, bounded by
+`snapshot_timeout` (60 s by default) per flight. A close never waits for that:
+
+- `close()` sets `closing_` and wakes a publication waiting for a release (`wake_publication`),
+  and a release waiter is done once `closing_` is set: a host's or a pinning checkpoint that holds
+  the serializer answers `Busy` at once (mutants `wake`, `done`);
+- from then on a refused publication rethrows `Busy` instead of waiting (mutant `rethrow`);
+- the close's own checkpoints end at a `Busy`: it keeps no closed record, and `Driver::close`
+  closes the row with its log after the last bundle, so the Store writes no record and the group
+  is released, its records durable in the log (What reaches the Store); the reopen replays them
+  (mutant `catch`).
+
+The close then returns at once: `busy` holds a learner's flight Sending forever (its pin fetch never
+answered), writes past the flight's bundle, and reads that close(now) returns after 1 ms of virtual
+time (the flight would hold it for the world's `snapshot_timeout`, 3.6 s), that the table holds no
+record for it, that a checkpoint that was waiting answers `Busy`, and that the reopened leader's
+digest equals a replay of the log. Without `rethrow` the close's publication retries `Busy` on the
+loop with no wait and never returns; the test's watchdog fails it after 60 s of wall time.
+
+A learner's own install tasks are a different wait: the teardown waits for a stage in flight, which
+fetches from its source under the fetch's deadline.
 
 ## What reaches the Store
 
@@ -449,3 +490,11 @@ record and the ballot. What each open finds afterwards:
   close in each mode, and a witness's refused open, whose fenced Worker writes no record.
 - `created`: the table above, each row by value, for a close made now and a deferred close, with
   and without a kill -9 after it returned.
+- `joined`: a close(now) racing a deferred close of a group written past its checkpoint, in the
+  first two rows of the Joined closes table (the first close's capture held; the second started
+  from `close_row_hook` as the first passes its mode). Both return, the table holds the record
+  committed, and again after a kill -9 with no `commit_closes()`; the reopen serves the write.
+- `busy` (on `world.hh`): A closing group never waits on a peer, for the close's own checkpoint
+  and for a host checkpoint already waiting on the flight, two seeds each.
+
+`modes` runs `joined` and `busy` too.
