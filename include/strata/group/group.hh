@@ -62,7 +62,8 @@ struct entry {
 // The application (Xapiand's command, D3): every function of the entry's starting state, so a
 // replica, a replay and a retry agree. `effects` writes the file set positionally (ENOSPC
 // throws std::system_error and the entry retries from its start); `transaction` is the strata
-// write, if any; `advance` moves the state whatever strata answered.
+// write, if any; `advance` moves the state whatever strata answered. `decode` is a function of
+// its bytes alone, called on the loop too; a state it cannot read throws strata::unsupported.
 template <class A>
 concept application = requires(A& a, const typename A::state& s, typename A::state& m, const entry& e, file_set& f, std::string_view bytes) {
 	typename A::layout;
@@ -305,18 +306,19 @@ public:
 			}
 			// Recovery goes first: the ranges Core delivers meanwhile wait behind it.
 			hold_.store(true);
-			std::optional<bundle> restored;
+			std::optional<whole> restored;
 			bool founded = false;
 			const auto status = loop_->host().status(id_);
 			if (marked && status == jn::GroupStatus::none) {
 				// Rule 3: the found at the marker's bundle, strata's head on it, else nothing written.
-				auto base = decode(b.marker->bundle);
-				base.membership = seed;  // the new group's at its base, not the old group's
-				if (b.head != cs::LogBoundary{base.position, base.term}) {
+				auto base = decode_whole(b.marker->bundle);
+				auto& bb = base.b;
+				bb.membership = seed;  // the new group's at its base, not the old group's
+				if (b.head != cs::LogBoundary{bb.position, bb.term}) {
 					throw group_fenced("strata::group: strata's durable head (" + std::to_string(b.head.index) + ", term " + std::to_string(b.head.term) +
-						") is not the re-found's base (" + std::to_string(base.position) + ", term " + std::to_string(base.term) + "): put its index back");
+						") is not the re-found's base (" + std::to_string(bb.position) + ", term " + std::to_string(bb.term) + "): put its index back");
 				}
-				co_await driver.create_from_capture(id_, opening_->identity, source{encode(base), 0, base.position, base.term, 0}, base.term + refound_term_shift);
+				co_await driver.create_from_capture(id_, opening_->identity, source{encode(bb), 0, bb.position, bb.term, 0}, bb.term + refound_term_shift);
 				restored = std::move(base);
 				founded = true;
 			} else if (status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
@@ -325,7 +327,7 @@ public:
 				try {
 					co_await driver.recover(
 						id_,
-						[&](jn::ArtifactReader& r) { restored = decode(read_image(r)); },
+						[&](jn::ArtifactReader& r) { restored = decode_whole(read_image(r)); },
 						std::move(opening_->closed),
 						b.accept);
 				} catch (const cs::recover_refused& r) {
@@ -647,7 +649,11 @@ public:
 		}
 		std::optional<bundle> b;
 		try {
-			b = decode(read_image(image));
+			b = decode_whole(read_image(image)).b;
+		} catch (const ::strata::unsupported& e) {
+			fence(e.what());  // no build of this one reads it: refused before anything is staged
+			loop_->driver().validation_failed(id_, token);
+			return;
 		} catch (...) {}
 		if (!b || b->position != boundary.index || !loop_->fetch) {
 			loop_->driver().validation_failed(id_, token);
@@ -659,11 +665,15 @@ public:
 	// consensus persisted the install: the replica becomes its bundle, on the chore after what
 	// it queued below the boundary.
 	void activate(cs::Token token, cs::LogBoundary boundary, jn::ArtifactReader& image) override {
-		std::optional<bundle> b;
+		std::optional<whole> b;
 		try {
-			b = decode(read_image(image));
+			b = decode_whole(read_image(image));
+		} catch (const ::strata::unsupported& e) {
+			fence_local(e.what());  // refused before the activation changes a byte
+			loop_->driver().activation_failed(id_, token, e.what());
+			return;
 		} catch (...) {}
-		if (!b || b->position != boundary.index) {
+		if (!b || b->b.position != boundary.index) {
 			loop_->driver().activation_failed(id_, token, "strata::group: the install's image is not a bundle at its boundary");
 			return;
 		}
@@ -672,6 +682,18 @@ public:
 	}
 
 private:
+	// A bundle and its application state, both judged: every site that takes a bundle's bytes
+	// decodes them here, so a version this build cannot read is refused before a byte changes.
+	struct whole {
+		bundle b;
+		state_type state;
+	};
+	whole decode_whole(std::string_view bytes) const {
+		auto b = decode(bytes);
+		auto state = app_->decode(b.state);
+		return {std::move(b), std::move(state)};
+	}
+
 	// --- the chore ------------------------------------------------------------------------
 
 	// build_wait: the item waits for a segment build a worker runs; it stays at the front, and the
@@ -1606,13 +1628,13 @@ private:
 	// skips at or below P_H; the open's gate checked that the recovered log holds P_H's entry.
 	// With no bundle, the membership in force is the founding one (`seed`), as consensus's Core
 	// takes it at create; a joiner's is unknown until its install or its join's entry.
-	void recover(std::optional<bundle> restored, std::optional<cs::Membership> seed) {
+	void recover(std::optional<whole> restored, std::optional<cs::Membership> seed) {
 		if (!restored) {
-			restored.emplace();
-			restored->membership = std::move(seed);
-			adopt(*restored, false);
+			bundle none;
+			none.membership = std::move(seed);
+			adopt(none, state_type{});
 		} else {
-			adopt(*restored, true);
+			adopt(restored->b, std::move(restored->state));
 		}
 		// A pin outlives its process in strata's manifest; no flight does. Its release commits,
 		// so it waits on the chore, where short of space it stalls and never fails the open.
@@ -1629,7 +1651,8 @@ private:
 	// Recovery's, and an install's activation, which so is what a restore after a crash does.
 	// A replica marked damaged, or whose set fails its checks, adopts the bundle's position only,
 	// damaged, and reinstalls (repair.hh); an activation that replaced its bytes ends the damage.
-	void adopt(const bundle& b, bool restored) {
+	// `state` is the bundle's, decoded by decode_whole before any of this changed a byte.
+	void adopt(const bundle& b, state_type state) {
 		recovered_ = b;
 		try {
 			if (commit_at(b.position, [&] { return ::strata::group::resume(files_.io(), b, *ix_); })) {
@@ -1652,7 +1675,7 @@ private:
 			mark_damaged(files_.io(), e.what());
 			return adopt_damaged(b, e.what());
 		}
-		state_ = restored ? app_->decode(b.state) : state_type{};
+		state_ = std::move(state);
 		membership_ = b.membership ? std::make_unique<const cs::Membership>(*b.membership) : nullptr;
 		applied_term_ = b.term;
 		phase_ = phase::effects;
@@ -2021,13 +2044,13 @@ private:
 		}
 	}
 	// Activation on the chore, then the answer on the loop; a failure fences the replica.
-	task::task<void> activate_image(bundle b, cs::Token token) {
+	task::task<void> activate_image(whole b, cs::Token token) {
 		const task_scope counted{this};
 		std::optional<std::string> failed;
 		try {
 			co_await on_chore(
 				[this, &b] {
-					adopt(b, true);  // the image replaces the index: check_stage checked its head
+					adopt(b.b, std::move(b.state));  // the image replaces the index: check_stage checked its head
 					release_later();
 				},
 				false, true);

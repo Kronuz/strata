@@ -17,6 +17,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 ROOT_APP = "include/strata/placement/root.hh"
 LOG = "include/strata/core/manifest_log.hh"
 OPEN = "include/strata/core/index_open.hh"
+GROUP = "include/strata/group/group.hh"
+
+LATE_STATE_DECODE = [
+    (GROUP, "\t\tauto state = app_->decode(b.state);\n\t\treturn {std::move(b), std::move(state)};", "\t\treturn {std::move(b), state_type{}};"),
+    (GROUP, "\t\tstate_ = std::move(state);", "\t\tstate_ = b.state.empty() ? std::move(state) : app_->decode(b.state);"),
+]
 
 # name: (target, args, [(file, old, new), ...])
 MUTANTS = {
@@ -28,6 +34,10 @@ MUTANTS = {
     "newer-log-read": ("compat_test", ["writers"], [(LOG, "\twindow.check<unsupported_index>(v);", "\t(void)0;")]),
     # D1 (F1): a fallback open takes a newer log as damage and rolls it back over at this version.
     "fallback-newer-as-damage": ("compat_test", ["t2-log"], [(OPEN, "\t\t} catch (const unsupported&) {\n\t\t\tthrow;", "\t\t} catch (const unsupported&) {\n\t\t\tnewest = top;")]),
+    # D1 (F2): the bundle's application state decoded only at adopt, after the stage activated and
+    # the file set was recovered, so a newer state is refused after bytes changed.
+    "late-state-decode": ("compat_group_state_test", ["install"], LATE_STATE_DECODE),
+    "late-state-decode-recovery": ("compat_group_state_test", ["recovery"], LATE_STATE_DECODE),
     # D1, U4: an STRLOG block of another version is left to the tail rule.
     "block-version-unchecked": ("compat_test", ["t2-log"], [(LOG, "\tcheck_log_blocks(bytes, log_stream(uuid, g));\n", "")]),
 }
