@@ -21,8 +21,11 @@ work lands on `main`; it does not wait for approval to start (owner, 2026-10-17)
   with no row lost; only the decoder's safety (it reads untrusted bytes) gets a review. One
   freeze-readiness review happens once, before the first release that real data lives in. After
   release, formats are per segment (each segment records its version): a new format is a new
-  writer, readers keep the previous version for one major release, and merges rewrite old
-  segments forward, with no flag day. Wire protocols follow the same rule.
+  writer, and every format keeps one window for the whole major: a build reads every version
+  from release 1's to its own, writes in two steps (read first, write a release later), and
+  refuses a version past its window by name with the bytes unchanged
+  ([compatibility](mechanisms/compatibility.md); Xapiand's `docs/design/compatibility.md` D1, D2).
+  Merges still rewrite old segments forward, with no flag day. Wire protocols follow the same rule.
 - **Quick freezes before release (owner, 2026-10-20)** are checkpoints, not commitments: the
   pre-freeze version becomes the format's number (13, then 14, ...), the fixtures are re-pinned,
   the commit is tagged `format-N`, CI is green, and the ledger records it. No review and no

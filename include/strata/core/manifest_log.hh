@@ -58,6 +58,28 @@ inline constexpr std::uint32_t log_block_bytes = 512;
 inline ::kronuz::journal::framing::Stream log_stream(const std::array<char, 16>& uuid, std::uint64_t generation) {
 	return {std::string_view(log_magic, 8), uuid, log_block_bytes, generation, 1, false};
 }
+// The block family `STRLOG` and its two-digit version, read apart (compatibility.md D1). The
+// envelope frozen for the major: 512-byte blocks, each opening with the 58-byte fixed header
+// (magic, identity, segment, block, epoch, a zero manifest, count 0xffff) and its CRC-32C.
+inline constexpr version_window log_block_window{"manifest log block", 1, 1, 1};
+
+// Refuses a log holding a block of another version, wherever it sits (U4: not only block 0),
+// before the tail rule could read it as torn or damage: a block whose header verifies under its
+// own magic. A block that does not verify is the scan's damage or torn tail, as before.
+inline void check_log_blocks(std::string_view bytes, const ::kronuz::journal::framing::Stream& stream) {
+	namespace fr = ::kronuz::journal::framing;
+	const std::string_view family(log_magic, 6);
+	for (std::uint64_t at = 0; at < bytes.size(); at += log_block_bytes) {
+		const std::string_view block = bytes.substr(at, log_block_bytes);
+		if (block.size() < 8 || block.substr(0, 6) != family || block.substr(0, 8) == stream.magic) { continue; }
+		fr::Stream as = stream;
+		as.magic = block.substr(0, 8);
+		if (fr::parse_header(block, as, at / log_block_bytes).check != fr::Check::ok) { continue; }
+		const unsigned char hi = static_cast<unsigned char>(block[6]) - '0', lo = static_cast<unsigned char>(block[7]) - '0';
+		if (hi > 9 || lo > 9) { log_block_window.refuse<unsupported_index>("block magic at offset " + std::to_string(at)); }
+		log_block_window.check<unsupported_index>(hi * 10u + lo);
+	}
+}
 
 enum class log_kind : std::uint8_t { snapshot = 1, edit = 2 };
 
@@ -371,7 +393,7 @@ inline constexpr std::uint64_t log_state::* log_scalars[log_scalar::count] = {&l
 // The files version before applied_term (docs/mechanisms/applied-term.md): its records lack that
 // scalar, so a log of it reads with term 0, and the open owes a rollover to this version.
 inline constexpr std::uint64_t pre_term_version = 0x8000'0008;
-static_assert(version != pre_term_version);
+static_assert(version != pre_term_version && window.min_read == pre_term_version && window.max_read == version);
 
 // An edit's sections, in record order: its section mask has bit i for section i.
 namespace log_section {
@@ -600,11 +622,10 @@ inline void check_scalars(const scalar_values& v, bool segments) {
 
 // Readability (F13-R42): the mask's bits and the segment versions against what this binary reads.
 inline void check_readable(std::uint64_t mask, std::uint64_t min_version, std::uint64_t max_version, const readable_by& r) {
-	if (const std::uint64_t lacked = mask & ~r.bits) {
-		throw unsupported_index("strata: unsupported index: structure bit " + std::to_string(std::countr_zero(lacked)));
-	}
+	const version_window segments{"index's segments", r.min_version, r.max_version, r.max_version};
+	if (const std::uint64_t lacked = mask & ~r.bits) { segments.refuse<unsupported_index>("structure bit " + std::to_string(std::countr_zero(lacked))); }
 	if ((min_version && min_version < r.min_version) || max_version > r.max_version) {
-		throw unsupported_index("strata: unsupported index: segment format versions " + std::to_string(min_version) + " to " + std::to_string(max_version));
+		segments.refuse<unsupported_index>("segment format versions " + std::to_string(min_version) + " to " + std::to_string(max_version));
 	}
 }
 
@@ -658,7 +679,7 @@ inline log_shape shape_of(const log_state& s) noexcept {
 // The bytes encode_snapshot() takes, from the sizes apply() keeps: no section is walked.
 inline std::uint64_t snapshot_size(const log_shape& s) noexcept {
 	using namespace log_detail;
-	std::uint64_t n = leb_bytes(std::uint64_t(log_kind::snapshot)) + leb_bytes(s.generation) + leb_bytes(version) + 16;
+	std::uint64_t n = leb_bytes(std::uint64_t(log_kind::snapshot)) + leb_bytes(s.generation) + leb_bytes(window.write) + 16;
 	for (std::uint64_t v : s.scalars) { n += leb_bytes(v); }
 	return n + leb_bytes(s.pins) + s.sizes.pins + leb_bytes(s.segments) + s.sizes.segments + leb_bytes(s.metadata) + s.sizes.metadata + leb_bytes(s.fields) +
 		s.sizes.fields + s.attributes;
@@ -679,7 +700,7 @@ inline std::string encode_snapshot(const log_state& s) {
 	std::string out;
 	put(out, std::uint64_t(log_kind::snapshot));
 	put(out, s.generation);
-	put(out, version);
+	put(out, window.write);  // W3: a new snapshot at the write version
 	out.append(s.uuid.data(), 16);
 	for (auto m : log_scalars) { put(out, s.*m); }
 	put(out, s.pins.size());
@@ -791,7 +812,7 @@ inline log_state decode_snapshot(std::string_view record, const readable_by& r =
 	s.generation = in.get();
 	if (s.generation == 0) { in.bad("generation"); }
 	const std::uint64_t v = in.get();
-	if (v != version && v != pre_term_version) { throw unsupported_index("manifest log: version " + std::to_string(v)); }
+	window.check<unsupported_index>(v);
 	if (files_version) { *files_version = v; }
 	std::memcpy(s.uuid.data(), in.bytes(16).data(), 16);
 	for (unsigned i = 0; i < log_scalar::count; ++i) {
@@ -1206,6 +1227,7 @@ inline log_read read_log(std::string_view bytes, std::uint64_t g, const readable
 	if (to && *to < g) { throw generation_not_retained(*to); }
 	std::array<char, 16> uuid{};
 	if (bytes.size() >= 24) { std::memcpy(uuid.data(), bytes.data() + 8, 16); }  // a damaged header fails the scan below
+	check_log_blocks(bytes, log_stream(uuid, g));
 	const fr::Scan scan = fr::scan(bytes, log_stream(uuid, g));
 	if (scan.records.empty()) { bad("no whole snapshot"); }  // D6.3
 	log_read out;

@@ -14,7 +14,8 @@
 //
 // A value is a format byte (a namespace's 2 when it carries attributes), then LEB128 integers in their shortest form and byte strings as a
 // length and bytes; a decoder bounds every count by the bytes left, refuses trailing bytes and
-// throws corrupt_record on any other input.
+// throws corrupt_record on any other input, except a format, write kind or key family this build
+// lacks: unsupported_record (compatibility.md D1, F8).
 #pragma once
 
 #include "strata/core/format.hh"
@@ -38,11 +39,18 @@ namespace strata::placement {
 struct corrupt_record : std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
+// A record or command of a format this build does not read, or naming a write kind or key family
+// it lacks (F8). Never corrupt: the root never answers it `invalid`, and the group fences on it.
+struct unsupported_record : unsupported {
+	using unsupported::unsupported;
+};
 
 using node_id = std::uint64_t;   // consensus's NodeId; 0 is no node
 using group_id = std::uint64_t;  // consensus's GroupId; 0 is no group
 
 inline constexpr std::uint8_t record_format = 1;
+// The records' window (D1); the namespace record's is below.
+inline constexpr version_window record_window{"placement record", 1, 1, record_format};
 
 // --- keys --------------------------------------------------------------------------------
 
@@ -60,6 +68,8 @@ inline constexpr char leave = 'V';
 // record without attributes keeps format 1, so each record has one encoding and records
 // written before attributes read as records without them.
 inline constexpr std::uint8_t namespace_attributes_format = 2;
+// The namespace record's window: format 1, and 2, which is format 1 with attributes.
+inline constexpr version_window namespace_window{"namespace record", record_format, namespace_attributes_format, namespace_attributes_format};
 
 // The longest path: strata's key limit less the tag byte.
 inline constexpr std::size_t max_path = format::max_term_bytes - 1;
@@ -267,8 +277,11 @@ struct reader {
 		if (n > left() / least) { fail("count past the bytes left"); }
 		return std::size_t(n);
 	}
-	void format() {
-		if (byte() != record_format) { fail("unknown format"); }
+	// The format byte, within `w`; another is the one refusal, naming the record.
+	std::uint8_t format(const version_window& w = record_window) {
+		const auto f = byte();
+		if (!w.reads(f)) { w.refuse<unsupported_record>(std::string(what) + " format " + std::to_string(f)); }
+		return f;
 	}
 	void end() const {
 		if (left()) { fail("trailing bytes"); }
@@ -391,8 +404,7 @@ inline std::string encode(const namespace_record& ns) {
 }
 inline namespace_record decode_namespace(std::string_view in) {
 	codec::reader r{in, "namespace record"};
-	const auto f = r.byte();
-	if (f != record_format && f != namespace_attributes_format) { r.fail("unknown format"); }
+	const auto f = r.format(namespace_window);
 	namespace_record ns;
 	ns.rf = r.number<std::uint32_t>();
 	if (ns.rf == 0) { r.fail("rf 0"); }
@@ -498,6 +510,14 @@ struct command {
 };
 
 inline constexpr std::uint8_t command_format = 1;
+inline constexpr version_window command_window{"root command", 1, 1, command_format};
+
+// Whether a key's first byte names a record family this build knows; another family is a later
+// release's (unsupported), never a malformed key.
+inline bool known_family(std::string_view key) {
+	constexpr char families[] = {tag::directory, tag::groups, tag::load, tag::node, tag::path, tag::settings, tag::leave};
+	return !key.empty() && std::string_view(families, sizeof families).find(key[0]) != std::string_view::npos;
+}
 
 inline std::string encode(const command& c) {
 	std::string out(1, char(command_format));
@@ -535,16 +555,18 @@ inline std::size_t encoded_size(const command& c) {
 // decoder accepts, and no erase of a counter.
 inline command decode_command(std::string_view in) {
 	codec::reader r{in, "command"};
-	if (r.byte() != command_format) { r.fail("unknown format"); }
+	r.format(command_window);
 	command c;
 	c.writes.resize(r.count(4));  // a kind, a key length and byte, a flag
 	if (c.writes.empty()) { r.fail("no writes"); }
 	std::set<std::string_view> keys;
 	for (auto& w : c.writes) {
 		const auto k = r.byte();
-		if (k != write::put && k != write::erase) { r.fail("unknown write"); }
+		if (k != write::put && k != write::erase) { command_window.refuse<unsupported_record>("write kind " + std::to_string(k)); }
 		w.kind = write::kind_type(k);
 		const auto key = r.bytes();
+		if (key.empty()) { r.fail("an empty key"); }
+		if (!known_family(key)) { command_window.refuse<unsupported_record>("key family " + std::to_string(static_cast<unsigned char>(key[0]))); }
 		if (!keys.insert(key).second) { r.fail("a key twice"); }
 		w.key = key;
 		const auto flag = r.byte();

@@ -41,7 +41,9 @@ struct root {
 	void effects(const state&, const group::entry&, Files&) {}
 
 	// A command that fails decode_command is a transaction strata refuses as invalid (an
-	// operation without a key): it writes nothing and its proposer hears `invalid`.
+	// operation without a key): it writes nothing and its proposer hears `invalid`. One this
+	// build cannot read (unsupported_record) is thrown on: the group fences at its entry, which
+	// stays unapplied for a build that reads it (compatibility.md F8), never a no-op.
 	std::optional<index_type::transaction> transaction(const state&, const group::entry& e) const {
 		if (e.kind != kronuz::consensus::EntryKind::Command) { return std::nullopt; }
 		index_type::transaction t;
@@ -69,9 +71,10 @@ struct root {
 	}
 
 	void advance(state&, const group::entry&) const {}
-	std::string encode(const state&) const { return std::string(1, char(record_format)); }
+	std::string encode(const state&) const { return std::string(1, char(record_window.write)); }
 	state decode(std::string_view bytes) const {
-		if (bytes.size() != 1 || std::uint8_t(bytes[0]) != record_format) { throw group::corrupt_bundle("strata::placement: root state"); }
+		if (bytes.size() != 1) { throw group::corrupt_bundle("strata::placement: root state"); }
+		if (!record_window.reads(std::uint8_t(bytes[0]))) { record_window.refuse<unsupported_record>("root state format " + std::to_string(std::uint8_t(bytes[0]))); }
 		return {};
 	}
 };
@@ -118,7 +121,7 @@ public:
 				c = decode_command(p);
 			} catch (const corrupt_record&) {
 				continue;  // refused at apply: it writes nothing
-			}
+			}  // unsupported_record goes on: nothing is predicted past a command this build cannot read
 			for (auto& w : c.writes) {
 				const auto before = get(w.key);
 				if (w.kind == write::put) {

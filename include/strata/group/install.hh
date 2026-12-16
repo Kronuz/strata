@@ -76,6 +76,9 @@ struct install_counts {
 namespace install_detail {
 
 inline constexpr char magic[8] = {'S', 'T', 'G', 'I', 'N', 'S', 0, 1};
+// The family `STGINS`, then its version, a big-endian u16, as the bundle's (compatibility.md D1).
+inline constexpr version_window window{"install pin", 1, 1, 1};
+static_assert(magic[6] == 0 && magic[7] == window.write);  // W3: encode writes `magic`
 // Staging names beside the replica: strata's under `is.`, the set's under `ia.` (a set name and
 // its prefix stay within NAME_MAX), and the complete stage's marker `ip`. Neither strata nor the
 // set's recovery reads or removes them.
@@ -302,7 +305,7 @@ inline std::string encode(const install_pin& p) {
 inline install_pin decode_pin(std::string_view bytes) {
 	bundle_detail::reader r{bytes};
 	try {
-		if (std::memcmp(r.take(sizeof install_detail::magic).data(), install_detail::magic, sizeof install_detail::magic) != 0) { throw corrupt_pin("strata::group: pin magic or version"); }
+		bundle_detail::check_head<corrupt_pin>(r.take(sizeof install_detail::magic), install_detail::magic, install_detail::window);
 		install_pin p;
 		p.generation = r.get(8);
 		p.base = decode(r.take(std::size_t(r.get(4))));
@@ -597,7 +600,8 @@ inline task::task<install_counts> stage(kronuz::journal::IO& dir, install_pin p,
 	co_return counts;
 }
 
-// The pin of a complete stage in `dir`, if any; a marker that fails its checks is none.
+// The pin of a complete stage in `dir`, if any; a marker that fails its checks is none. One of
+// another version throws `unsupported`: the stage stays as it is.
 inline std::optional<install_pin> staged(kronuz::journal::IO& dir) {
 	auto f = install_detail::open_if(dir, install_detail::marker);
 	if (!f) { return std::nullopt; }

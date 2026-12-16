@@ -493,6 +493,14 @@ entries no leader committed (`core.h:884-888`), and one that conflicts fences th
 
 ### D6. Wire versions: a range, negotiated per session (SYS-3)
 
+*Amended by compatibility (Xapiand's `docs/design/compatibility.md` F6, D4):* consensus built the
+hello as `DTHL0003`, a fixed 180 bytes with `wire_min..wire_max` and `rpc_min..rpc_max`, not this
+design's `DTHL0002` with a length at offset 8. Those 180 bytes are permanent for the major, every
+field and the reserved flag bits included; a later handshake addition is a frame sent after the
+hellos at a negotiated wire version that defines it; and a build keeps every wire version down to
+release 1's for the major, not N and N − 1. The magic's family `DTHL` and its version are read
+apart, so another version is refused by name (unsupported), never as corrupt.
+
 - A wire version is a number naming the hello and the codec's frames, kinds, and fields. Every
   binary speaks two: its own N and N − 1.
 - The dialer's hello offers its range. The acceptor chooses v, the smaller of the two maxima,

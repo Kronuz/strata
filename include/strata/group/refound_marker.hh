@@ -25,7 +25,7 @@ namespace strata::group {
 namespace cs = kronuz::consensus;
 namespace jn = kronuz::journal;
 
-// A marker that fails its checks, or names a version this build does not know.
+// A marker that fails its checks. One of a version this build does not read is `unsupported`.
 struct corrupt_refound_marker : std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
@@ -52,6 +52,8 @@ namespace refound_detail {
 // bytes, then a CRC32C of everything before it.
 inline constexpr char magic[4] = {'S', 'T', 'R', 'F'};
 inline constexpr std::uint32_t version = 1;
+// The family `STRF`, then its version, a little-endian u32: bytes 0-7, frozen for the major (D1).
+inline constexpr version_window window{"re-found marker", 1, 1, version};
 inline constexpr std::string_view marker = "rf", marker_tmp = "rf.tmp";
 
 inline void put(std::string& out, std::uint64_t v, int bytes) {
@@ -93,7 +95,7 @@ inline std::string encode(const refound_marker& m) {
 	namespace d = refound_detail;
 	if (m.bundle.size() > 0xffffffffu) { throw std::length_error("strata::group: re-found marker's bundle too large"); }
 	std::string out(d::magic, sizeof d::magic);
-	d::put(out, d::version, 4);
+	d::put(out, d::window.write, 4);  // W3
 	d::put(out, m.old_id, 8);
 	d::put(out, m.old_incarnation, 8);
 	d::put(out, m.target, 8);
@@ -107,12 +109,12 @@ inline std::string encode(const refound_marker& m) {
 	return out;
 }
 
-// Decodes a marker; an unknown version is refused, naming it.
+// Decodes a marker; a version outside the window is refused, naming it (unsupported).
 inline refound_marker decode_marker(std::string_view bytes) {
 	namespace d = refound_detail;
 	d::reader r{bytes};
 	if (std::memcmp(r.take(sizeof d::magic).data(), d::magic, sizeof d::magic) != 0) { throw corrupt_refound_marker("strata::group: re-found marker magic"); }
-	if (const auto v = r.get(4); v != d::version) { throw corrupt_refound_marker("strata::group: re-found marker version " + std::to_string(v) + " is unknown"); }
+	d::window.check(r.get(4));
 	refound_marker m;
 	m.old_id = r.get(8);
 	m.old_incarnation = r.get(8);

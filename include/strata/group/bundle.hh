@@ -13,6 +13,7 @@
 #pragma once
 
 #include "consensus/membership.h"
+#include "strata/core/files.hh"
 
 #include <crc32c/crc32c.hh>
 
@@ -51,6 +52,16 @@ struct bundle {
 namespace bundle_detail {
 
 inline constexpr char magic[8] = {'S', 'T', 'G', 'B', 'N', 'D', 0, 2};
+// The family `STGBND`, then its version, a big-endian u16 (compatibility.md D1): bytes 0-7 are
+// the envelope frozen for the major.
+inline constexpr version_window window{"group bundle", 2, 2, 2};
+static_assert(magic[6] == 0 && magic[7] == window.write);  // W3: encode writes `magic`
+// Reads a family's 8-byte head: a wrong family is `Corrupt`; a version outside `w` the one refusal.
+template <class Corrupt>
+void check_head(std::string_view head, const char (&family)[8], const version_window& w) {
+	if (head.size() < 8 || std::memcmp(head.data(), family, 6) != 0) { throw Corrupt(std::string("strata::group: ") + w.family + " magic"); }
+	w.check(std::uint64_t(static_cast<unsigned char>(head[6])) << 8 | static_cast<unsigned char>(head[7]));
+}
 // On disk a name carries the file set's prefix in the index's directory (file_set.hh), so it
 // stays within NAME_MAX (255) with it.
 inline constexpr std::string_view prefix = "app.";
@@ -118,7 +129,7 @@ inline std::string encode(const bundle& b) {
 inline bundle decode(std::string_view bytes) {
 	namespace d = bundle_detail;
 	d::reader r{bytes};
-	if (std::memcmp(r.take(sizeof d::magic).data(), d::magic, sizeof d::magic) != 0) { throw corrupt_bundle("strata::group: bundle magic or version"); }
+	d::check_head<corrupt_bundle>(r.take(sizeof d::magic), d::magic, d::window);
 	bundle b;
 	b.position = r.get(8);
 	b.term = r.get(8);

@@ -1,6 +1,7 @@
 // What the manifest log's records share (manifest_log.hh): the files family's version, the errors
 // a decoder throws, a segment's reference and attributes, and the record reader, which reads
-// LEB128 integers in their shortest form and bounds every length by the bytes left.
+// LEB128 integers in their shortest form and bounds every length by the bytes left. Also every
+// strata format's version window and its one refusal (docs/mechanisms/compatibility.md).
 #pragma once
 
 #include "varint.hh"
@@ -24,10 +25,40 @@ struct corrupt_index : std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
+// Bytes of a known family at a version this build does not read, or naming a kind it lacks
+// (compatibility.md D1). Never damage: nothing repairs, quarantines, truncates or skips them.
+struct unsupported : std::runtime_error {
+	using std::runtime_error::runtime_error;
+};
+
 // An index this binary cannot read: a well-formed log of another version, or a snapshot or edit
 // naming structures or segment versions it lacks (F20). Not damage, so it never fences.
-struct unsupported_index : std::runtime_error {
-	using std::runtime_error::runtime_error;
+struct unsupported_index : unsupported {
+	using unsupported::unsupported;
+};
+
+// A format's version window (D1): `min_read` is what release 1 writes and never moves within the
+// major; `max_read` the newest this build decodes; `write` what it writes (D2: at most max_read).
+struct version_window {
+	const char* family;
+	std::uint64_t min_read, max_read, write;
+	constexpr bool reads(std::uint64_t v) const noexcept { return v >= min_read && v <= max_read; }
+	// The one refusal: E naming the family, the version or kind found, and the window read.
+	template <class E = unsupported>
+	[[noreturn, gnu::cold]] void refuse(const std::string& found) const {
+		throw E(std::string("strata: unsupported ") + family + ": " + found + "; this build reads versions " + std::to_string(min_read) + " to " +
+			std::to_string(max_read) + " (nothing was changed)");
+	}
+	template <class E = unsupported>
+	void check(std::uint64_t v) const {
+		if (!reads(v)) { refuse<E>("version " + std::to_string(v)); }
+	}
+	// W1: the version a stream that declared `declared` at its head takes its next record at, or
+	// nullopt when the writer rolls it over first at `write`. A newer stream this build encodes
+	// continues at its own version: never rolled back to an older one.
+	constexpr std::optional<std::uint64_t> append_at(std::uint64_t declared) const noexcept {
+		return declared >= write && declared <= max_read ? std::optional(declared) : std::nullopt;
+	}
 };
 
 namespace files {
@@ -41,6 +72,8 @@ namespace files {
 // 0x8000'0009: the log's applied_term scalar (applied-term); a log of 0x8000'0008 reads with term 0.
 inline constexpr std::uint64_t pre_freeze = 0x8000'0009;
 inline constexpr std::uint64_t version = pre_freeze;
+// The files family's window: a log of 0x8000'0008 (pre_term_version) still reads (applied-term).
+inline constexpr version_window window{"manifest log", 0x8000'0008, version, version};
 // The retired manifest file's magic: a `manifest-<g>` that starts with it is another build's
 // index (unsupported_index, D11).
 inline constexpr char manifest_magic[8] = {'S', 'T', 'R', 'M', 'A', 'N', '0', '1'};

@@ -28,6 +28,7 @@
 #pragma once
 
 #include <crc32c/crc32c.hh>
+#include "files.hh"
 #include "termdict.hh"
 #include "varint.hh"
 
@@ -57,8 +58,8 @@ struct corrupt_segment : std::runtime_error {
 
 // Raised for a segment this binary cannot read: another format version, or a structure it
 // lacks (format-13.md F2, F4). Not damage, so it never fences a segment by itself.
-struct unsupported_segment : std::runtime_error {
-	explicit unsupported_segment(const std::string& what) : std::runtime_error("strata: unsupported segment: " + what) {}
+struct unsupported_segment : unsupported {
+	using unsupported::unsupported;
 };
 
 // Throws corrupt_segment, out of line and cold, so the decoders that check keep no throw
@@ -77,6 +78,8 @@ inline constexpr char footer_magic[4] = {'S', 'E', 'N', 'D'};
 inline constexpr std::uint32_t pre_freeze = 0x8000'000D;
 inline constexpr std::uint32_t version = pre_freeze;
 inline constexpr std::uint32_t min_read_version = pre_freeze;
+// The segment's window (compatibility.md D1); every refusal below names it.
+inline constexpr version_window window{"segment", min_read_version, version, version};
 // Bytes 0-15, frozen in every version: magic, version, CRC-32C of bytes 0-11 (F2).
 inline constexpr std::size_t prefix_size = 16;
 inline constexpr std::size_t header_size = 36;
@@ -270,10 +273,10 @@ inline std::uint32_t read_version(std::string_view file) {
 	if (file.size() < prefix_size || std::memcmp(file.data(), header_magic, 8) != 0) { corrupt("header magic"); }
 	const std::uint32_t v = get<std::uint32_t>(file.data() + 8);
 	if (::kronuz::crc32c::crc32c(file.data(), 12) == get<std::uint32_t>(file.data() + 12)) {
-		if (v < min_read_version || v > version) { throw unsupported_segment("format version " + std::to_string(v)); }
+		window.check<unsupported_segment>(v);
 		return v;
 	}
-	if (v < 13 && get<std::uint32_t>(file.data() + 12) == 0) { throw unsupported_segment("format version " + std::to_string(v)); }
+	if (v < 13 && get<std::uint32_t>(file.data() + 12) == 0) { window.refuse<unsupported_segment>("version " + std::to_string(v)); }
 	corrupt("header prefix checksum");
 }
 
@@ -416,7 +419,7 @@ inline void classify_structures(structure_bits structures, structure_bits readab
 		if ((structures & b) && requires_of(b) && !(structures & requires_of(b))) { corrupt("structure without its owner"); }
 	}
 	if (const structure_bits lacked = structures & ~readable) {
-		throw unsupported_segment("structure bit " + std::to_string(std::countr_zero(lacked)));
+		window.refuse<unsupported_segment>("structure bit " + std::to_string(std::countr_zero(lacked)));
 	}
 }
 
@@ -455,7 +458,7 @@ inline bool read_index_sort(std::string_view s, structure_bits structures) {
 			corrupt("index_sort's slot without values");
 		}
 	}
-	if (!key) { throw unsupported_segment("index_sort by slot"); }
+	if (!key) { window.refuse<unsupported_segment>("index_sort by slot"); }
 	return true;
 }
 
