@@ -50,6 +50,20 @@ bool refuses(F decode, std::string_view in) {
 	return false;
 }
 
+// A format, write kind or key family this build lacks: unsupported_record, never corrupt (F8).
+template <class F>
+bool unsupported(F decode, std::string_view in) {
+	try {
+		decode(in);
+	} catch (const sp::unsupported_record&) {
+		return true;
+	} catch (const std::exception& e) {
+		std::cerr << "  (threw " << e.what() << ", not unsupported_record)\n";
+		return false;
+	}
+	return false;
+}
+
 // A fixture: the value, its bytes, and the decoder that reads them.
 template <class R, class D>
 void fixture(const char* name, const R& value, const std::string& expected, D decode) {
@@ -137,7 +151,7 @@ void attributes() {
 	check(refuses(nsd, old + bytes({1, 'x'})), "format 1 with attributes after its shards");
 	auto f3 = old;
 	f3[0] = 3;
-	check(refuses(nsd, f3 + bytes({1, 'x'})), "a namespace format past 2");
+	check(unsupported(nsd, f3 + bytes({1, 'x'})), "a namespace format past 2");
 	check(refuses(nsd, empty2 + bytes({5, 'a', 'b'})), "attributes past the record's end");
 }
 
@@ -170,6 +184,9 @@ void attributes_corruption() {
 				check(sp::encode(d) == in, "byte " + std::to_string(i) + " xor " + std::to_string(x) + " decodes to a record with other bytes");
 			} catch (const sp::corrupt_record&) {
 				++refused;
+			} catch (const sp::unsupported_record&) {
+				check(i == 0, "byte " + std::to_string(i) + " xor " + std::to_string(x) + " is unsupported: only the format byte may be");
+				++refused;
 			} catch (const std::exception& e) {
 				check(false, "byte " + std::to_string(i) + " xor " + std::to_string(x) + " threw " + e.what() + ", not corrupt_record");
 			}
@@ -189,7 +206,7 @@ void rules() {
 	const auto cmd = [](std::string_view s) { return sp::decode_command(s); };
 	check(refuses(dir, sp::encode(sp::directory_record{0, ""})), "next node 0");
 	check(refuses(grp, sp::encode(sp::groups_record{0})), "next group 0");
-	check(refuses(dir, bytes({2, 3, 0})), "an unknown format");
+	check(unsupported(dir, bytes({2, 3, 0})), "an unknown format");
 	check(refuses(dir, bytes({1, 0x83, 0x00, 0})), "an overlong integer");
 	check(refuses(dir, bytes({1, 0x83, 0x80, 0x00, 0})), "an overlong integer of three bytes");
 	// The fuzzer's crash input: an overlong node id re-encodes to other bytes.
@@ -223,14 +240,14 @@ void rules() {
 	const auto load0 = sp::encode(sp::load_record{});
 	check(!refuses(cmd, sp::encode(sp::command{{put(sp::load_key(1), load0), erase(sp::namespace_key("a"))}})), "a put and an erase are a command");
 	check(refuses(cmd, bytes({1, 0})), "a command without writes");
-	check(refuses(cmd, bytes({2, 1, 2, 2, 'P', 'a', 0})), "an unknown command format");
-	check(refuses(cmd, bytes({1, 1, 3, 2, 'P', 'a', 0})), "an unknown write kind");
+	check(unsupported(cmd, bytes({2, 1, 2, 2, 'P', 'a', 0})), "an unknown command format");
+	check(unsupported(cmd, bytes({1, 1, 3, 2, 'P', 'a', 0})), "an unknown write kind");
 	check(refuses(cmd, bytes({1, 1, 2, 2, 'P', 'a', 2})), "an unknown expectation flag");
 	check(refuses(cmd, sp::encode(sp::command{{erase(sp::namespace_key("a")), erase(sp::namespace_key("a"))}})), "a key twice");
 	check(refuses(cmd, sp::encode(sp::command{{erase(sp::directory_key())}})), "an erase of the directory");
 	check(refuses(cmd, sp::encode(sp::command{{erase(sp::groups_key())}})), "an erase of the group counter");
 	check(refuses(cmd, sp::encode(sp::command{{put(sp::node_key(1), load0)}})), "a put whose value its key does not accept");
-	check(refuses(cmd, sp::encode(sp::command{{put("X", load0)}})), "a put of an unknown key");
+	check(unsupported(cmd, sp::encode(sp::command{{put("X", load0)}})), "a put of an unknown key");
 	check(refuses(cmd, sp::encode(sp::command{{erase(std::string("N\0\0\0\0\0\0\0\0", 9))}})), "node id 0 is no key");
 	check(refuses(cmd, sp::encode(sp::command{{erase("Nabc")}})), "a node key of the wrong length");
 	check(refuses(cmd, sp::encode(sp::command{{erase("Pa//b")}})), "a namespace key of an invalid path");
@@ -245,7 +262,7 @@ void rules() {
 	check(refuses(lv, bytes({1, 0, 1, 0})), "an empty path");
 	check(refuses(lv, bytes({1, 0, 1, 2, 'a', '/'})), "an invalid path");
 	check(refuses(lv, bytes({1, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40})), "a path length past the bytes left");
-	check(refuses(lv, bytes({2, 0, 1, 1, 'a'})), "an unknown leave format");
+	check(unsupported(lv, bytes({2, 0, 1, 1, 'a'})), "an unknown leave format");
 
 	// encoded_size counts what encode writes; a path of max_leave_path fits one row's command.
 	std::mt19937_64 rng(11);

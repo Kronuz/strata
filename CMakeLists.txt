@@ -568,6 +568,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(placement_test ${placement_tests})
     include("${placement_test}")
   endforeach()
+  # Compatibility within one major (test/compat/*.cmake; docs/mechanisms/compatibility.md).
+  file(GLOB compat_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test/compat/*.cmake")
+  foreach(compat_test ${compat_tests})
+    include("${compat_test}")
+  endforeach()
   # The boundary (docs/design/core-split.md): every core header compiled alone, in a translation
   # unit of its own, with only strata::core's include root and libraries. core_boundary builds
   # with everything else, so a header that is not self-contained or reaches outside core fails

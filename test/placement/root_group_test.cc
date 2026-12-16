@@ -186,8 +186,9 @@ void lone() {
 	auto race = w.read(l, [](const sp::view& v) { return v.namespace_at("race"); });
 	check(race->value && *race->value && (*race->value)->record == *winner, "the record is the winner's");
 
-	// A command that fails its decoder is refused `invalid` and writes nothing.
-	for (std::string bytes : {std::string("\x01\x01\x02\x01" "D\x00", 6), std::string("garbage")}) {
+	// A command of format 1 that fails its decoder is refused `invalid` and writes nothing (another
+	// format fences: test/compat/root_fence_test.cc).
+	for (std::string bytes : {std::string("\x01\x01\x02\x01" "D\x00", 6), std::string("\x01garbage")}) {
 		auto p = start(l.p->loop_ref(), l.p->g->propose(bytes));
 		w.run_until(p);
 		check(p->done && !p->error && p->value->applied && p->value->applied->result == strata::verdict::invalid, "a malformed command is answered invalid");

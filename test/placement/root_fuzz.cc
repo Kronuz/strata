@@ -21,7 +21,8 @@ template <class D>
 void round_trip(D decode, std::string_view in) {
 	try {
 		require(sp::encode(decode(in)) == in);
-	} catch (const sp::corrupt_record&) {}
+	} catch (const sp::corrupt_record&) {
+	} catch (const sp::unsupported_record&) {}
 }
 
 }  // namespace
@@ -42,7 +43,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 			const auto c = sp::decode_command(in);
 			require(sp::encode(c) == in);
 			for (const auto& w : c.writes) { require(w.kind == sp::write::erase || sp::valid_record(w.key, w.value)); }
-		} catch (const sp::corrupt_record&) {}
+		} catch (const sp::corrupt_record&) {
+		} catch (const sp::unsupported_record&) {}
 		break;
 	}
 	return 0;

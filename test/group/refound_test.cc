@@ -151,6 +151,9 @@ void codec() {
 			(void)sg::decode_marker(flipped);
 		} catch (const sg::corrupt_refound_marker&) {
 			++refused;
+		} catch (const strata::unsupported&) {
+			check(at >= 4 && at < 8, "only a version byte reads as unsupported, not byte " + std::to_string(at));
+			++refused;
 		}
 	}
 	check(refused == bytes.size(), "every flipped byte is refused: " + std::to_string(refused) + " of " + std::to_string(bytes.size()));
@@ -159,8 +162,8 @@ void codec() {
 	try {
 		(void)sg::decode_marker(later);
 		check(false, "version 2 is refused");
-	} catch (const sg::corrupt_refound_marker& e) {
-		check(std::string(e.what()).find("version 2 is unknown") != std::string::npos, std::string("the refusal names version 2: ") + e.what());
+	} catch (const strata::unsupported& e) {
+		check(std::string(e.what()).find("version 2;") != std::string::npos, std::string("the refusal names version 2: ") + e.what());
 	}
 	try {
 		(void)sg::decode_marker(bytes + "x");
@@ -268,7 +271,10 @@ void bundle_codec() {
 	refuses(flag, "a membership flag of 2");
 	auto v1 = bytes;
 	v1[7] = 1;
-	refuses(v1, "version 1");
+	try {
+		(void)sg::decode(resealed(v1));
+		check(false, "version 1 is refused");
+	} catch (const strata::unsupported&) {}  // outside the window: unsupported, never corrupt (D1)
 	auto other = bytes;
 	other[flag_at + 1 + 4 + 4] ^= 0x01;  // a byte of the membership's version
 	refuses(other, "a membership of an unknown version");
