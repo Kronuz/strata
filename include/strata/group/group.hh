@@ -324,15 +324,19 @@ public:
 			} else if (status == jn::GroupStatus::stored || status == jn::GroupStatus::closed || status == jn::GroupStatus::bounded) {
 				// With the last close's record, a matching one resumes its term with no election.
 				// The gate refuses before Start, so a refused journal stays as recovered (D3).
+				std::optional<std::string> image;
 				try {
 					co_await driver.recover(
 						id_,
-						[&](jn::ArtifactReader& r) { restored = decode_whole(read_image(r)); },
+						[&](jn::ArtifactReader& r) { image = read_image(r); },
 						std::move(opening_->closed),
 						b.accept);
 				} catch (const cs::recover_refused& r) {
 					throw group_fenced(refusal(b, r));
 				}
+				// Judged whole before adopt changes a byte; a refusal here is a failed open, whose
+				// teardown closes the row in the open's mode.
+				if (image) { restored = decode_whole(*image); }
 			} else if (b.head.index != 0 && !b.damaged) {
 				// D4: a journal that holds no group under an index with state; nothing created.
 				throw group_fenced("strata::group: the journal holds no group under strata's durable head P_H = " + std::to_string(b.head.index) +

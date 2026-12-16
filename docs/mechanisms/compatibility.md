@@ -78,9 +78,10 @@ of each placement record, root command and root state.
   one, so a leader never prepares past a command it cannot read.
 - **Group bundle and its application state (F2).** `group::decode_whole` decodes a bundle and
   then its state (`App::decode`), and every site that takes a bundle's bytes goes through it: the
-  learner's `validate`, `activate`, recovery's restore and the re-found marker's base. So a state
-  version the build cannot read is refused before anything is staged, activated, found or
-  recovered: `validate` fences the learner naming it, `activate` fails the activation naming it,
+  learner's `validate`, `activate`, recovery's restored image (once consensus recovered the group,
+  so the failed open's teardown closes the row in the open's mode) and the re-found marker's base.
+  So a state version the build cannot read is refused before anything is staged, activated, found
+  or recovered: `validate` fences the learner naming it, `activate` fails the activation naming it,
   and the open fails with it, the directory as it was. `adopt` takes the decoded state from its
   caller. `App::decode` is a function of its bytes alone, called on the loop as well as the
   chore. `compat_group_state_test` (install, recovery) shows it.
