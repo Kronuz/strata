@@ -700,7 +700,9 @@ bool write_range(process& p, group_type& g, int from, int to) {
 // Proposes on `g` from its own thread until stopped: the loop finds `g` for each Committed notice.
 class writer {
 public:
-	writer(process& p, group_type& g) : t_([this, &p, &g] {
+	// `lead` delays the first write, as a thread that has not yet been scheduled.
+	writer(process& p, group_type& g, std::chrono::milliseconds lead = std::chrono::milliseconds(0)) : t_([this, &p, &g, lead] {
+		std::this_thread::sleep_for(lead);
 		for (int i = 0; !stop_.load() && i < 4000; ++i) {
 			auto w = start(p.loop_t.ref(), g.propose("P|" + key(1 + i % 10) + "|w" + std::to_string(i)));
 			while (!w->done.load(std::memory_order_acquire)) { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
@@ -709,6 +711,13 @@ public:
 		}
 	}) {}
 	~writer() { stop(); }
+	// Waits until the first write is committed (false: none in 20 s).
+	bool first_write() const {
+		const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		while (written_.load() == 0 && std::chrono::steady_clock::now() < end) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+		return written_.load() > 0;
+	}
+	int written() const { return written_.load(); }
 	int stop() {
 		stop_.store(true);
 		if (t_.joinable()) { t_.join(); }
@@ -758,12 +767,14 @@ void failed_open() {
 
 // Groups open on the catalog's lane while another writes on the loop: the constructor leaves the
 // loop's table alone and open() joins it on the loop.
-void attach() {
+void attach_after(std::chrono::milliseconds lead) {
 	disks d;
 	process p(d);
 	auto first = p.pin(strata::open_intent::create, key_of(11));
 	if (!first) { return; }
-	writer w(p, *first.payload().g);
+	writer w(p, *first.payload().g, lead);
+	check(w.first_write(), "the first group's writer wrote before the opens");
+	const int before = w.written();
 	std::vector<cat_t::pin> pins;
 	for (cs::GroupId id = 12; id <= 16; ++id) {
 		auto pk = p.pin(strata::open_intent::create, key_of(id));
@@ -771,13 +782,19 @@ void attach() {
 		pins.push_back(std::move(pk));
 	}
 	const int written = w.stop();
-	check(pins.size() == 5 && written > 0, "five groups opened while the first wrote: " + std::to_string(pins.size()) + ", " + std::to_string(written) + " writes");
+	check(pins.size() == 5 && written > before, "five groups opened while the first wrote: " + std::to_string(pins.size()) + ", " + std::to_string(before) + " then " + std::to_string(written) + " writes");
 	for (auto& x : pins) { check(p.write(*x.payload().g, "P|a|v1"), "a group opened beside a writing one writes"); }
 	pins.clear();
 	first.release();
 	(void)p.shut();
 	check(p.payload_closes.load() == 6, "the shutdown closed every group through close_payload: " + std::to_string(p.payload_closes.load()));
-	std::printf("attach: %d writes on the first group while five opened\n", written);
+	std::printf("attach%s: %d writes on the first group while five opened\n", lead.count() ? " (delayed writer)" : "", written);
+}
+
+// The second run starts the writer's first write 250 ms late: the opens wait for it and it keeps writing.
+void attach() {
+	attach_after(std::chrono::milliseconds(0));
+	attach_after(std::chrono::milliseconds(250));
 }
 
 // After a reopen: the close's bundle recovered, every value read, and one more write.
