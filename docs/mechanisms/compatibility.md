@@ -49,6 +49,8 @@ The group command (`core/command.hh`, kind and version 1) already refused unknow
 `unsupported_index`. Manifest-log record kinds and the records' roles, states and leave kinds are
 closed within their version: a new value comes with a new version, so under a known version an
 unknown one is corrupt.
+So are the key shapes within a known key family: a new shape needs a new command format, or old
+replicas would take it as corrupt, apply it as a no-op and diverge.
 
 **The frozen envelopes.** What a reader uses to find the version stays put for the major: the
 segment's bytes 0-15; each manifest-log block's 58-byte fixed header (with `count` 0xffff, no
