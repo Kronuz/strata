@@ -703,9 +703,60 @@ static void install_metadata() {
 	CHECK(kv_index::open(io, o).metadata() == after);
 }
 
+// Applies t through its flush points as the group's driver does: a wait parks until a build ends
+// (counted before the rotate), so a descheduled worker delays the entry and never drops it.
+static verdict apply_through(kv_index& ix, const transaction& t) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+	for (;;) {
+		const verdict v = ix.apply(t, {});
+		if (v.result != verdict::flush_owed) { return v; }
+		const std::uint64_t seen = gaccess::builds_finished(ix);
+		if (gaccess::rotate(ix) != rotation::wait) { continue; }
+		while (gaccess::builds_finished(ix) == seen) {
+			if (std::chrono::steady_clock::now() > deadline) {
+				std::fprintf(stderr, "FAIL: parallel_ingest: no build ended in 120 s\n");
+				std::exit(1);
+			}
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+	}
+}
+
+// The index's directory with the first segment create off the writer's thread held for `hold`: a
+// build worker descheduled for that long, as a loaded CI host does.
+class held_io final : public kronuz::journal::IO {
+public:
+	held_io(fl::io& in, std::chrono::milliseconds hold) : in_(in), hold_(hold), writer_(std::this_thread::get_id()) {}
+	std::unique_ptr<kronuz::journal::OwnerLock> acquire_owner(bool c) override { return in_.acquire_owner(c); }
+	std::unique_ptr<kronuz::journal::OwnerLock> acquire_directory_owner() override { return in_.acquire_directory_owner(); }
+	kronuz::journal::FilesystemClass directory_filesystem() const override { return in_.directory_filesystem(); }
+	kronuz::journal::DirectoryTrust directory_trust() const override { return in_.directory_trust(); }
+	std::unique_ptr<kronuz::journal::File> open_existing(std::string_view n) override { return in_.open_existing(n); }
+	std::unique_ptr<kronuz::journal::File> create_exclusive(std::string_view n) override {
+		if (n.starts_with("seg-") && std::this_thread::get_id() != writer_ && !held_.exchange(true)) { std::this_thread::sleep_for(hold_); }
+		return in_.create_exclusive(n);
+	}
+	std::unique_ptr<kronuz::journal::File> open_existing_read_only(std::string_view n) override { return in_.open_existing_read_only(n); }
+	void open_existing_read_only_into(std::string_view n, kronuz::journal::File& f) override { in_.open_existing_read_only_into(n, f); }
+	std::unique_ptr<kronuz::journal::File> open_reclaim_candidate_read_only(std::string_view n) override { return in_.open_reclaim_candidate_read_only(n); }
+	bool open_reclaim_candidate_read_only_into(std::string_view n, kronuz::journal::File& f) override { return in_.open_reclaim_candidate_read_only_into(n, f); }
+	void replace(std::string_view a, std::string_view b) override { in_.replace(a, b); }
+	void remove(std::string_view n) override { in_.remove(n); }
+	std::unique_ptr<kronuz::journal::DirectoryCursor> scan_directory() override { return in_.scan_directory(); }
+	std::optional<kronuz::journal::EntryFootprint> entry_footprint(std::string_view n) override { return in_.entry_footprint(n); }
+	void sync_directory() override { in_.sync_directory(); }
+	void flush_device() override { in_.flush_device(); }
+
+private:
+	fl::io& in_;
+	std::chrono::milliseconds hold_;
+	std::thread::id writer_;
+	std::atomic<bool> held_{false};
+};
+
 // Builds on a real pool's workers while the writer applies and reads the frozen buffers they build
 // from (N3), as strata::group drives it: the TSan case. Every commit equals the inline run's.
-static void threaded(std::uint64_t seed) {
+static void threaded(std::uint64_t seed, std::chrono::milliseconds starve = std::chrono::milliseconds(0)) {
 	WorkPool::Options po;
 	po.threads = 3;
 	WorkPool pool(po);
@@ -717,21 +768,18 @@ static void threaded(std::uint64_t seed) {
 	o.buffered_docs_cap = 8;
 	side serial(false, o);
 	fl::filesystem fs;
-	fl::io io(fs);
+	fl::io plain(fs);
+	held_io held(plain, starve);
+	kronuz::journal::IO& io = starve.count() ? static_cast<kronuz::journal::IO&>(held) : plain;
 	o.defer_io = true;
 	o.background = &ex;
 	auto ix = kv_index::create(io, o, uuid_of("pi"));
 	std::mt19937_64 rs(seed), rp(seed), reads(seed + 1);
-	for (int i = 0; i < 400; ++i) {
+	for (int i = 0; i < (starve.count() ? 120 : 400); ++i) {
 		const transaction t = random_entry(rs, true);
 		(void)random_entry(rp, true);
 		const verdict a = serial.apply(t);
-		verdict b;
-		for (int n = 0; n < 100000; ++n) {
-			b = ix.apply(t, {});
-			if (b.result != verdict::flush_owed) { break; }
-			if (gaccess::rotate(ix) == rotation::wait) { std::this_thread::yield(); }
-		}
+		const verdict b = apply_through(ix, t);
 		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
 		const std::string k = "Q" + std::to_string(reads() % 20);
 		CHECK(serial.ix.get(k) == ix.get(k));  // through the frozen buffers while workers build them
@@ -746,6 +794,10 @@ static void threaded(std::uint64_t seed) {
 	}
 	ix.close();
 }
+
+// threaded with the first worker's segment create held 1.5 s: the writer waits for the build to end
+// and every commit still equals the inline run's.
+static void starved_worker() { threaded(0, std::chrono::milliseconds(1500)); }
 
 // Xapiand's binding (D4): work_pool_executor(pool, 1) with a block_guard that counts, and every
 // background worker held by a long merge. The writer claims the queued builds itself: a checkpoint
@@ -1083,14 +1135,9 @@ static void threaded_sealed(std::uint64_t seed) {
 			}
 		}
 		const verdict a = serial.apply(t);
-		verdict b;
 		++applies_started;
 		applying = true;
-		for (int n = 0; n < 100000; ++n) {
-			b = ix.apply(t, {});
-			if (b.result != verdict::flush_owed) { break; }
-			if (gaccess::rotate(ix) == rotation::wait) { std::this_thread::yield(); }
-		}
+		const verdict b = apply_through(ix, t);
 		applying = false;
 		CHECK(a.result == b.result && a.docids == b.docids && a.versions == b.versions);
 		if (seal && left-- == 0) {
@@ -1163,6 +1210,7 @@ int main() {
 	merge_between_seal_and_complete();
 	close_with_queued_builds();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded(seed); }
+	starved_worker();
 	for (std::uint64_t seed = 0; seed < 3; ++seed) { threaded_sealed(seed); }
 	xapiand_binding();
 	if (failures) { std::fprintf(stderr, "FAIL: parallel_ingest: %d checks failed\n", failures); }

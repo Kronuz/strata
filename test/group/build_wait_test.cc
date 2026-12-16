@@ -261,6 +261,7 @@ public:
 	std::unique_ptr<kronuz::journal::File> create_exclusive(std::string_view name) override {
 		if (name.starts_with("seg-")) { (worker_executor::on_worker() ? worker_segments : other_segments).fetch_add(1); }
 		if (worker_executor::on_worker() && name.starts_with("seg-") && armed.exchange(false)) {
+			if (const int d = gate_delay_ms.load(); d > 0) { std::this_thread::sleep_for(std::chrono::milliseconds(d)); }  // a worker slow between its claim and the gate
 			blocked.store(true);
 			std::unique_lock l(mu_);
 			cv_.wait(l, [&] { return released_; });
@@ -286,6 +287,7 @@ public:
 		cv_.notify_all();
 	}
 	std::atomic<bool> armed{true}, blocked{false};
+	std::atomic<int> gate_delay_ms{0};
 	std::atomic<int> worker_segments{0}, other_segments{0};  // segment files created on the worker, elsewhere
 
 private:
@@ -301,17 +303,18 @@ const char* const mode_names[] = {"after-park", "before-park", "checkpoint", "cl
 
 bool inline_drive = false;
 
-void run(mode m) {
+void run(mode m, int gate_delay_ms = 0) {
 	const bool before_park = m == mode::before_park;
 	const bool sealed = m == mode::checkpoint || m == mode::close;
 	const bool waiting = m >= mode::later_first;  // the seal's own build blocks or waits (item 2's states)
-	context = std::string(inline_drive ? "inline " : "") + mode_names[int(m)];
+	context = std::string(inline_drive ? "inline " : "") + mode_names[int(m)] + (gate_delay_ms ? " slow-gate" : "");
 	fl::filesystem host_disk, dir;
 	fl::io dir_io{dir};
 	strata::byte_budget storage{std::uint64_t(1) << 30};
 	blob::app app;
 	worker_executor builds(m == mode::later_first ? 2 : 1);  // outlives the index
 	gated_io io{dir_io, builds};
+	io.gate_delay_ms.store(gate_delay_ms);
 
 	driven loop_t, chore_t;
 	task::inline_scheduler loop_i, chore_i;
@@ -378,7 +381,8 @@ void run(mode m) {
 	}
 	while (!waiting && !io.blocked.load() && n < 4000) {
 		write();
-		if (!check(until([&] { return writes.back()->done.load(); }), "write " + std::to_string(n) + " answers before the build blocks")) { break; }
+		// The worker may claim its build and stall before the gate: a write parked behind it answers at the release.
+		if (!check(until([&] { return writes.back()->done.load() || io.blocked.load(); }), "write " + std::to_string(n) + " answers or the build blocks")) { break; }
 	}
 	check(waiting || io.blocked.load(), "a worker's build blocks inside its segment's create after " + std::to_string(n) + " writes");
 	const int first_burst = n;
@@ -586,6 +590,7 @@ int main(int argc, char** argv) {
 	}
 	const std::string which = argc > a ? argv[a] : "";
 	if (which.empty() || which == "after-park") { run(mode::after_park); }
+	if (which.empty() || which == "after-park-slow") { run(mode::after_park, 20); }  // 20 ms between the claim and the gate
 	if (which.empty() || which == "before-park") { run(mode::before_park); }
 	if (which.empty() || which == "checkpoint") { run(mode::checkpoint); }
 	if (which.empty() || which == "close") { run(mode::close); }
