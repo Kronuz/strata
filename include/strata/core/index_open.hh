@@ -371,6 +371,8 @@ void basic_index<Layout>::recover(std::optional<std::uint64_t> to) {
 			newest = chosen == logs.back() && lr.end == ledger_.size_of(index_detail::manifest_name(chosen)) ? m_.generation : read(logs.back(), std::nullopt).state.generation;
 		} catch (const files::log_damage& e) {
 			newest = e.generation;  // the damaged edit was a commit, now lost (Q2: "damage at generation x")
+		} catch (const unsupported&) {
+			throw;  // a newer log is never damage: refused with the bytes unchanged (D1)
 		} catch (const std::exception&) {
 			newest = top;
 		}

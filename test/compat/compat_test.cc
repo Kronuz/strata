@@ -336,6 +336,29 @@ void t2_log() {
 		refused("a manifest log of the next files version", [&] { (void)kv_index::open(io, index_options()); });
 		check(tree(fs) == before, "a manifest log of the next files version leaves its directory byte-identical");
 	}
+	// A fallback open past a newer build's rollover (D1): the newest log, one snapshot at the next
+	// files version, is refused, never taken as damage and rolled back over at this build's version.
+	{
+		fl::filesystem fs;
+		load_index(fs);
+		const auto g = head_generation(fs);
+		auto s = files::read_log(fs.view(index_detail::manifest_name(g)), g).state;
+		const auto to = s.generation;
+		s.generation = to + 1;
+		fr::Emitter emitter(files::log_stream(s.uuid, s.generation), 0);
+		emitter.record(with_files_version(files::encode_snapshot(s), files::window.max_read + 1));
+		{
+			fl::io io(fs);
+			put_file(io, index_detail::manifest_name(to + 1), emitter.bytes());
+		}
+		const auto before = tree(fs);
+		fl::io io(fs);
+		auto o = index_options();
+		o.retained_predecessors = 2;
+		refused("an open to an older generation past a log of the next files version", [&] { (void)kv_index::open(io, o, to); });
+		check(head_generation(fs) == to + 1, "an open to an older generation writes no log above a newer one");
+		check(tree(fs) == before, "an open to an older generation past a newer log leaves its directory byte-identical");
+	}
 	// An STRLOG02 block in the middle of the log (U4), its header's CRC good: unsupported, never a
 	// torn tail the open would drop and roll over, nor damage it would repair.
 	fl::filesystem fs;
