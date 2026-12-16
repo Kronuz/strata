@@ -419,11 +419,12 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 			// its rotation, so the 8 below fit the next buffer however late that build ends: one more
 			// rotation would pass rule 4's 2L, which waits for the blocked seal.
 			check(until([&] { return io.blocked.load(); }), "the seal's build blocks on a worker");
-			while (rewakes.load() == 0 && n < 4000) {
+			const auto seal_posted = builds.posted.load();
+			while (builds.posted.load() == seal_posted && n < 4000) {
 				write();
 				if (!check(until([&] { return writes.back()->done.load(); }), "a write past item 1 answers")) { break; }
 			}
-			check(rewakes.load() > 0, "a later build's end wakes the wait with the seal not ended (" + std::to_string(n) + " writes)");
+			check(until([&] { return rewakes.load() > 0; }), "a later build's end wakes the wait with the seal not ended (" + std::to_string(n) + " writes)");
 			const std::size_t from = writes.size();
 			for (int i = 0; i < 8; ++i) { write(); }
 			check(all_done(from) && !cp->done.load(), "8 writes apply after the early wake while the seal's build blocks");
