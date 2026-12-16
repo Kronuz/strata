@@ -54,6 +54,7 @@ inline constexpr char magic[4] = {'S', 'T', 'R', 'F'};
 inline constexpr std::uint32_t version = 1;
 // The family `STRF`, then its version, a little-endian u32: bytes 0-7, frozen for the major (D1).
 inline constexpr version_window window{"re-found marker", 1, 1, version};
+static_assert(window.ordered());
 inline constexpr std::string_view marker = "rf", marker_tmp = "rf.tmp";
 
 inline void put(std::string& out, std::uint64_t v, int bytes) {

@@ -78,6 +78,7 @@ namespace install_detail {
 inline constexpr char magic[8] = {'S', 'T', 'G', 'I', 'N', 'S', 0, 1};
 // The family `STGINS`, then its version, a big-endian u16, as the bundle's (compatibility.md D1).
 inline constexpr version_window window{"install pin", 1, 1, 1};
+static_assert(window.ordered());
 static_assert(magic[6] == 0 && magic[7] == window.write);  // W3: encode writes `magic`
 // Staging names beside the replica: strata's under `is.`, the set's under `ia.` (a set name and
 // its prefix stay within NAME_MAX), and the complete stage's marker `ip`. Neither strata nor the

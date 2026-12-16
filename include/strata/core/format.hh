@@ -80,6 +80,7 @@ inline constexpr std::uint32_t version = pre_freeze;
 inline constexpr std::uint32_t min_read_version = pre_freeze;
 // The segment's window (compatibility.md D1); every refusal below names it.
 inline constexpr version_window window{"segment", min_read_version, version, version};
+static_assert(window.ordered());
 // Bytes 0-15, frozen in every version: magic, version, CRC-32C of bytes 0-11 (F2).
 inline constexpr std::size_t prefix_size = 16;
 inline constexpr std::size_t header_size = 36;

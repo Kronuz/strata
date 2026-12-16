@@ -43,6 +43,8 @@ struct version_window {
 	const char* family;
 	std::uint64_t min_read, max_read, write;
 	constexpr bool reads(std::uint64_t v) const noexcept { return v >= min_read && v <= max_read; }
+	// min_read <= write <= max_read: every window's static_assert, so a renumbering never empties it.
+	constexpr bool ordered() const noexcept { return min_read <= write && write <= max_read; }
 	// The one refusal: E naming the family, the version or kind found, and the window read.
 	template <class E = unsupported>
 	[[noreturn, gnu::cold]] void refuse(const std::string& found) const {
@@ -74,6 +76,7 @@ inline constexpr std::uint64_t pre_freeze = 0x8000'0009;
 inline constexpr std::uint64_t version = pre_freeze;
 // The files family's window: a log of 0x8000'0008 (pre_term_version) still reads (applied-term).
 inline constexpr version_window window{"manifest log", 0x8000'0008, version, version};
+static_assert(window.ordered());  // at the freeze min_read becomes the release's number too
 // The retired manifest file's magic: a `manifest-<g>` that starts with it is another build's
 // index (unsupported_index, D11).
 inline constexpr char manifest_magic[8] = {'S', 'T', 'R', 'M', 'A', 'N', '0', '1'};

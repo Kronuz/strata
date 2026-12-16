@@ -51,6 +51,7 @@ using group_id = std::uint64_t;  // consensus's GroupId; 0 is no group
 inline constexpr std::uint8_t record_format = 1;
 // The records' window (D1); the namespace record's is below.
 inline constexpr version_window record_window{"placement record", 1, 1, record_format};
+static_assert(record_window.ordered());
 
 // --- keys --------------------------------------------------------------------------------
 
@@ -70,6 +71,7 @@ inline constexpr char leave = 'V';
 inline constexpr std::uint8_t namespace_attributes_format = 2;
 // The namespace record's window: format 1, and 2, which is format 1 with attributes.
 inline constexpr version_window namespace_window{"namespace record", record_format, namespace_attributes_format, namespace_attributes_format};
+static_assert(namespace_window.ordered());
 
 // The longest path: strata's key limit less the tag byte.
 inline constexpr std::size_t max_path = format::max_term_bytes - 1;
@@ -511,6 +513,7 @@ struct command {
 
 inline constexpr std::uint8_t command_format = 1;
 inline constexpr version_window command_window{"root command", 1, 1, command_format};
+static_assert(command_window.ordered());
 
 // Whether a key's first byte names a record family this build knows; another family is a later
 // release's (unsupported), never a malformed key.

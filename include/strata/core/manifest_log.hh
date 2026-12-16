@@ -62,6 +62,7 @@ inline ::kronuz::journal::framing::Stream log_stream(const std::array<char, 16>&
 // envelope frozen for the major: 512-byte blocks, each opening with the 58-byte fixed header
 // (magic, identity, segment, block, epoch, a zero manifest, count 0xffff) and its CRC-32C.
 inline constexpr version_window log_block_window{"manifest log block", 1, 1, 1};
+static_assert(log_block_window.ordered());
 
 // Refuses a log holding a block of another version, wherever it sits (U4: not only block 0),
 // before the tail rule could read it as torn or damage: a block whose header verifies under its
