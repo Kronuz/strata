@@ -370,7 +370,7 @@ public:
 		// then refuses ("open on this Driver").
 		if (row) {
 			try {
-				co_await driver.close(id_, teardown);
+				co_await close_row(teardown);
 			} catch (...) {}
 		}
 		co_await leave();
@@ -427,7 +427,8 @@ public:
 	// the directory, commit strata, publish, then unlink what an earlier bundle the journal
 	// flushed omits (unlink_through). One at a time:
 	// consensus refuses a second while one is pending, which would fail a close racing it.
-	// Once the close tore down, it answers `closed`.
+	// Once a close began it never waits for a flight (Busy), and once the close tore down, it
+	// answers `closed`.
 	task::task<cs::CheckpointPublished> checkpoint(task::cancel_token token = {}) {
 		auto serial = co_await checkpoints_.lock();
 		co_return co_await checkpoint_held(std::move(token));
@@ -438,16 +439,32 @@ public:
 	// waiter whose placement this replica never applied answers `closed`: not acknowledged. It
 	// holds the checkpoints through the teardown, so a checkpoint racing it answers `closed`.
 	// At rest, it keeps consensus's closed state (closed_record) for a reopen without election.
+	// It never waits on a peer: a checkpoint refused Busy (a flight Sending) ends the checkpoints,
+	// and the row closes with its log, which the reopen replays.
 	// The teardown always runs: a fenced group publishes nothing and throws group_fenced, a
 	// failed checkpoint throws its error, and either way its log and last bundle stand. On return
 	// the chore is idle and the group touches neither the index nor the directory again (both stay
-	// the host's, D169); a second close returns at once. `mode` is the Store's close: Close::now commits
-	// the host's table record before the close returns, Close::deferred stages it for
-	// Host::commit_closes (docs/mechanisms/group-close.md).
+	// the host's, D169); a second close returns once the first tore down. `mode` is the Store's
+	// close: Close::now commits the host's table record before the close returns, Close::deferred
+	// stages it for Host::commit_closes. Joined closes take now if any asks for it before the
+	// Store closes (docs/mechanisms/group-close.md, Joined closes).
 	task::task<void> close(cs::Close mode = cs::Close::now) {
 		closing_.store(true);
+		wake_publication();  // a checkpoint waiting for a flight's release answers Busy
+		std::exception_ptr joined;
+		if (mode == cs::Close::now) {
+			close_now_.store(true);
+			try {
+				co_await join_now();
+			} catch (...) {
+				joined = std::current_exception();
+			}
+		}
 		auto serial = co_await checkpoints_.lock();
-		if (torn_down()) { co_return; }
+		if (torn_down()) {
+			if (joined) { std::rethrow_exception(joined); }
+			co_return;
+		}
 		std::exception_ptr failed;
 		if (!fenced_.load() && !damaged_.load()) {
 			try {
@@ -458,13 +475,15 @@ public:
 					if (!s || published.through >= s->committed) { break; }
 				}
 				closed_record_ = loop_->driver().closed_state(id_);
+			} catch (const cs::rejected& r) {
+				if (r.reason != cs::RejectReason::Busy) { failed = std::current_exception(); }
 			} catch (...) {
 				failed = std::current_exception();
 			}
 		}
 		co_await task::schedule_on{loop_->scheduler()};
 		try {
-			co_await loop_->driver().close(id_, mode);
+			co_await close_row(mode);
 		} catch (...) {
 			if (!failed) { failed = std::current_exception(); }
 		}
@@ -496,6 +515,11 @@ public:
 		}
 		kick();
 	}
+
+#ifdef STRATA_GROUP_TEST_HOOKS
+	// Tests only (group_close_mode joined): on the loop as a close passes its mode to Driver::close.
+	static inline std::function<void(cs::Close)> close_row_hook;
+#endif
 
 	// --- observers ------------------------------------------------------------------------
 
@@ -785,6 +809,31 @@ private:
 	};
 	idle_awaiter chore_idle() { return idle_awaiter{this, {}, {}}; }
 
+	// On the loop: the row's close, in now if the caller or any close(now) asks for it. The
+	// row's close in flight is marked, so a close(now) arriving meanwhile joins it.
+	task::task<void> close_row(cs::Close mode) {
+		const auto taken = close_now_.load() ? cs::Close::now : mode;
+		row_closing_ = true;
+		row_mode_ = taken;
+#ifdef STRATA_GROUP_TEST_HOOKS
+		if (close_row_hook) { close_row_hook(taken); }
+#endif
+		try {
+			co_await loop_->driver().close(id_, taken);
+		} catch (...) {
+			row_closing_ = false;
+			throw;
+		}
+		row_closing_ = false;
+	}
+	// A close(now) that meets the row's close in flight in the deferred mode joins it: consensus
+	// takes now while its Store has not closed (its joined closes).
+	task::task<void> join_now() {
+		if (task::current() != loop_->scheduler()) { co_await task::schedule_on{loop_->scheduler()}; }
+		if (!row_closing_ || row_mode_ == cs::Close::now) { co_return; }
+		row_mode_ = cs::Close::now;
+		co_await loop_->driver().close(id_, cs::Close::now);
+	}
 	// The end of close() and of a failed open(): the group leaves the loop's table on the loop and
 	// tears down, so the host may destroy it on any thread once it returns.
 	task::task<void> leave() {
@@ -1385,7 +1434,8 @@ private:
 		}
 		const auto cap = made.bytes.size();
 		// consensus refuses a checkpoint past a Sending flight's bundle (Busy): the publication
-		// waits for the next release and retries the same bundle, its pin kept (D5).
+		// waits for the next release and retries the same bundle, its pin kept (D5); once a close
+		// began it answers Busy at once.
 		cs::CheckpointPublished published{};
 		for (;;) {
 			std::uint64_t seen = 0;
@@ -1405,7 +1455,7 @@ private:
 			}
 			if (!refused) { break; }
 			if (busy && flight_since(seen)) { co_await release_since(seen); }
-			if (!busy || !flight_since(seen) || fenced_.load() || torn_down()) {
+			if (!busy || closing_.load() || !flight_since(seen) || fenced_.load() || torn_down()) {
 				release_later();  // an unpublished bundle's pin goes
 				std::rethrow_exception(refused);
 			}
@@ -1757,11 +1807,12 @@ private:
 		std::lock_guard lock(mu_);
 		return releases_ != seen || (sources_ && !sources_->needed.empty());
 	}
-	// Resumes once a flight was released after `seen`, or the group fenced or tore down.
+	// Resumes once a flight was released after `seen`, or a close began, or the group fenced or
+	// tore down.
 	struct release_awaiter {
 		group* self;
 		std::uint64_t seen;
-		bool done() const { return self->releases_ != seen || self->closed_ || self->fenced_.load(); }
+		bool done() const { return self->releases_ != seen || self->closed_ || self->closing_.load() || self->fenced_.load(); }
 		bool await_ready() const {
 			std::lock_guard lock(self->mu_);
 			return done();
@@ -2216,6 +2267,9 @@ private:
 	std::uint64_t build_seen_ = 0;  // on the chore
 	typename group_access<layout>::notifier built_;  // the index's build notifier, cleared at the end
 	std::atomic<bool> hold_{false}, fenced_{false}, closing_{false};
+	std::atomic<bool> close_now_{false};  // a close(now) asked: the row's close takes now
+	bool row_closing_ = false;            // the loop's: the row's close in flight, in row_mode_
+	cs::Close row_mode_ = cs::Close::now;
 	task::async_mutex checkpoints_;
 	std::string fence_reason_;
 	std::exception_ptr refused_;  // fenced, closed or damaged: every waiter's answer

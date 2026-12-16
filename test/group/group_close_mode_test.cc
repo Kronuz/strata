@@ -12,11 +12,17 @@
 //     names the fixed configuration): a reopen with the same configuration finds the same state,
 //     one with another configuration is refused with consensus's error; the same after a kill -9
 //     once the close returned.
-// `group_close_mode_test [modes|created]`.
+//   joined (quest strata-close-join-now A1): a close(now) that meets a close(deferred) in flight
+//     returns with the table record committed, read after a kill -9 with no commit_closes().
+//   busy (strata-close-join-now A4): a leader's close(now) with a learner's install flight held
+//     Sending returns in under 1 s (virtual), and its reopen replays the log; on world.hh.
+// `group_close_mode_test [modes|created|joined|busy]`; modes runs joined and busy too.
+#define STRATA_GROUP_TEST_HOOKS
 #include "blob_app.hh"
 #include "group_catalog_borrow.hh"
 #include "host_io.hh"
 #include "oracle.hh"
+#include "world.hh"
 
 #include "faultlab/faultfs.h"
 #include "strata/group/witness.hh"
@@ -46,12 +52,21 @@ namespace fl = kronuz::faultlab;
 namespace sg = strata::group;
 
 // blob's application, whose state decode fails while `fail_decode` is set: an open that fails in
-// strata's recovery, after consensus recovered the group.
+// strata's recovery, after consensus recovered the group. While `hold_encode`, a checkpoint's
+// capture waits on the chore, `encoding` set once it does.
 struct close_app : blob::app {
 	std::atomic<bool> fail_decode{false};
+	mutable std::atomic<bool> hold_encode{false}, encoding{false};
 	state decode(std::string_view bytes) {
 		if (fail_decode.load()) { throw std::runtime_error("test: the application state does not decode"); }
 		return blob::app::decode(bytes);
+	}
+	std::string encode(const state& s) const {
+		if (hold_encode.load()) {
+			encoding.store(true);
+			while (hold_encode.load()) { std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+		}
+		return blob::app::encode(s);
 	}
 };
 using group_type = sg::group<close_app>;
@@ -582,6 +597,220 @@ void created() {
 	}
 }
 
+// --- joined (A1) --------------------------------------------------------------------------
+
+// The second close, started from close_row_hook as the first passes its mode to Driver::close:
+// queued on the loop ahead of the Driver's step of the row, it joins that close in flight. A
+// header with no hook (the pre-fix code) skips this case.
+template <class G>
+std::shared_ptr<started<bool>> close_now_in_flight(process& p, G& g) {
+	if constexpr (requires { G::close_row_hook; }) {
+		std::shared_ptr<started<bool>> second;
+		G::close_row_hook = [&](cs::Close taken) {
+			if (taken == cs::Close::deferred && !second) { second = start(p.loop_t.ref(), g.close(cs::Close::now)); }
+		};
+		auto first = start(p.loop_t.ref(), g.close(cs::Close::deferred));
+		wait(first, "the deferred close");
+		G::close_row_hook = nullptr;
+		check(!first->error, "the deferred close: " + what(first->error));
+		if (check(second != nullptr, "the deferred close passed its mode to Driver::close")) { wait(second, "the joined close(now)"); }
+		return second;
+	} else {
+		std::printf("%s: skipped, the header has no close_row_hook\n", context.c_str());
+		return nullptr;
+	}
+}
+
+// A close(now) that meets a close(deferred) of the same group in flight returns with the close's
+// table record committed: when it starts while the first checkpoints (its capture held), and
+// when it starts as the first's Driver::close is pending. Read by value: the table holds the
+// record before and after a kill -9 with no commit_closes(), and the reopen serves the write.
+void joined() {
+	for (const bool in_flight : {false, true}) {
+		context = std::string("joined, close(now) while the deferred close ") + (in_flight ? "closes its row" : "checkpoints");
+		const cs::GroupId id = in_flight ? 402 : 401;
+		disks d;
+		std::unique_ptr<disks> killed;
+		{
+			process p(d);
+			if (!make(p, id, shape::dirty)) { continue; }
+			auto& g = *p.groups.at(id);
+			std::shared_ptr<started<bool>> second;
+			if (in_flight) {
+				second = close_now_in_flight(p, g);
+				if (!second) {
+					check(!p.close(id, false, cs::Close::now), "the close");
+					continue;
+				}
+			} else {
+				p.app.hold_encode.store(true);
+				auto first = start(p.loop_t.ref(), g.close(cs::Close::deferred));
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+				while (!p.app.encoding.load() && std::chrono::steady_clock::now() < until) { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
+				check(p.app.encoding.load(), "the deferred close's checkpoint captures");
+				second = start(p.loop_t.ref(), g.close(cs::Close::now));
+				p.on_loop([] { return true; });  // the loop ran the second's first step: it asked for now
+				p.app.hold_encode.store(false);
+				wait(first, "the deferred close");
+				wait(second, "the close(now)");
+				check(!first->error, "the deferred close: " + what(first->error));
+			}
+			check(!second->error, "the close(now): " + what(second->error));
+			const auto got = p.store(id);
+			check(got == received::committed, std::string("the close(now) returned with the record committed, not ") + name(got));
+			std::printf("%s: %s\n", context.c_str(), name(got));
+			killed = d.killed();
+		}
+		process p(*killed);
+		const auto got = p.store(id);
+		check(got == received::committed, std::string("after a kill -9 with no commit_closes(), the table holds the record: ") + name(got));
+		check(!p.open(config(id)), "the reopen");
+		check(p.documents(id).size() == 1, "it serves its write");
+		check(!p.close(id, false, cs::Close::now), "and closes");
+	}
+}
+
+// --- busy (A4) ----------------------------------------------------------------------------
+
+namespace gt = group_test;
+
+bool pin_fetched(gt::world& w, cs::NodeId from) {
+	return std::any_of(w.fetches.begin(), w.fetches.end(), [&](const gt::fetch_request& f) { return f.from == from && f.name.ends_with("/pin"); });
+}
+// One round at 1 ms: messages, IO, every loop and chore; fetches answered, a pin's only when
+// `pins` (as group_install_bundle_test's pump).
+void pump(gt::world& w, bool pins) {
+	w.advance(1);
+	for (int quiet = 0; quiet < 1000; ++quiet) {
+		bool any = !w.net.empty();
+		while (!w.net.empty()) {
+			auto e = std::move(w.net.front());
+			w.net.pop_front();
+			w.deliver(std::move(e));
+		}
+		for (std::size_t i = 0; i < w.fetches.size();) {
+			if (!pins && w.fetches[i].name.ends_with("/pin")) {
+				++i;
+				continue;
+			}
+			auto f = std::move(w.fetches[i]);
+			w.fetches.erase(w.fetches.begin() + std::ptrdiff_t(i));
+			w.answer(std::move(f));
+			any = true;
+		}
+		for (auto& [id, x] : w.nodes) {
+			if (!x->up()) { continue; }
+			while (x->p->held.held()) {
+				any = true;
+				x->p->held.complete(x->p->held.tickets().front());
+				x->run();
+			}
+			any = x->p->chore_s.run() > 0 || any;
+			x->run();
+		}
+		if (!any) { break; }
+	}
+}
+// The world runs on the test's thread: a loop that spins never returns to it, so past 60 s of
+// wall time a watchdog fails the process.
+struct watchdog {
+	std::atomic<bool> done{false};
+	std::thread t;
+	explicit watchdog(std::string what)
+		: t([this, what = std::move(what)] {
+			  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			  while (!done.load()) {
+				  if (std::chrono::steady_clock::now() >= until) {
+					  std::fprintf(stderr, "FAIL [%s]: past the deadline (60 s of wall time): the loop spins or waits\n", what.c_str());
+					  std::_Exit(1);
+				  }
+				  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			  }
+		  }) {}
+	watchdog(const watchdog&) = delete;
+	watchdog& operator=(const watchdog&) = delete;
+	~watchdog() {
+		done.store(true);
+		t.join();
+	}
+};
+bool busy_refusal(std::exception_ptr e) {
+	try {
+		if (e) { std::rethrow_exception(e); }
+	} catch (const cs::rejected& r) {
+		return r.reason == cs::RejectReason::Busy;
+	} catch (...) {}
+	return false;
+}
+
+// Three voters and a learner whose install flight stays Sending: the leader's pin is never
+// answered, and writes land past the flight's bundle, so the leader's checkpoints are refused
+// Busy. `waiting`: a host checkpoint waits for the flight's release first, holding the
+// checkpoint serializer. The leader's close(now) returns within 1 s of virtual time (the flight
+// would hold it for snapshot_timeout, 3.6 s here); the waiting checkpoint answers Busy; the leader
+// then reopens from its log and every node's digest equals a replay.
+void busy(std::uint64_t seed, bool waiting) {
+	context = gt::context = std::string("busy, ") + (waiting ? "a checkpoint waiting on the flight" : "the close's own checkpoint") + ", seed " + std::to_string(seed);
+	const watchdog guard(context);
+	gt::world w(3, seed);
+	std::mt19937_64 gen(seed);
+	if (!gt::check(w.settle(), "the cluster settles")) { return; }
+	gt::write_and_compact(w, gen, 6);
+	auto* l = w.leader();
+	if (!gt::check(l != nullptr, "a leader")) { return; }
+	auto& j = w.add_joiner(4);
+	auto next = gt::membership_at(*l, 3);
+	next.members.push_back({j.id, j.id, cs::MemberRole::Learner});
+	next.next_incarnation = j.id + 1;
+	(void)gt::start(l->p->loop_ref(), l->p->lp->driver().change_membership(gt::gid, next));
+	l->run();
+	// The flight Sends: the learner holds the image and fetches the pin, which nothing answers.
+	for (int r = 0; r < 20000 && !pin_fetched(w, j.id); ++r) { pump(w, false); }
+	if (!gt::check(pin_fetched(w, j.id), "the learner fetches the leader's pin")) { return; }
+	for (int k = 0; k < 3; ++k) {
+		auto s = gt::start(l->p->loop_ref(), l->p->g->propose("P|" + gt::keys[gen() % gt::keys.size()] + "|" + gt::text(gen, 8)));
+		for (int r = 0; r < 2000 && !s->done; ++r) { pump(w, false); }
+		if (!gt::check(s->done && !s->error, "a write past the flight's bundle: " + gt::what(s ? s->error : nullptr))) { return; }
+	}
+	if (!gt::check(w.leader() == l && pin_fetched(w, j.id), "the same leader, its flight Sending")) { return; }
+	std::shared_ptr<gt::started<cs::CheckpointPublished>> k;
+	if (waiting) {
+		k = gt::start(l->p->loop_ref(), l->p->g->checkpoint());
+		for (int r = 0; r < 100; ++r) { pump(w, false); }
+		if (!gt::check(!k->done, "the checkpoint waits for the flight's release: " + gt::what(k->error))) { return; }
+	}
+	const auto since = w.now;
+	const auto wall = std::chrono::steady_clock::now();
+	auto c = gt::start(l->p->loop_ref(), l->p->g->close(cs::Close::now));
+	while (!c->done && w.now - since < 1000) { pump(w, false); }
+	const auto took = w.now - since;
+	const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wall).count();
+	std::printf("%s: close(now) %s after %llu ms virtual (%lld ms wall)\n", context.c_str(), c->done ? "returned" : "still waiting", (unsigned long long)took, (long long)wall_ms);
+	gt::check(c->done && !c->error, "close(now) returns in under 1 s with the flight Sending: " + (c->done ? gt::what(c->error) : std::string("still waiting")));
+	if (waiting) { gt::check(k->done && busy_refusal(k->error), "the waiting checkpoint answers Busy: " + (k->done ? gt::what(k->error) : std::string("still waiting"))); }
+	// No checkpoint covered the log: the Store wrote no record, the group stays in the log.
+	if (c->done) { gt::check(l->p->host->status(gt::gid) != j::GroupStatus::closed, "the close released the group: no table record"); }
+	if (!c->done || (k && !k->done)) {
+		// The code under test waits on the flight: let it end, so the world can stop.
+		for (int r = 0; r < 40000 && !(c->done && (!k || k->done)); ++r) { pump(w, true); }
+		if (!c->done) {
+			std::fprintf(stderr, "FAIL [%s]: the close never returned\n", context.c_str());
+			std::_Exit(1);
+		}
+	}
+	// The log intact: the closed leader's process stops, the node reopens and replays.
+	w.shut(*l, false);
+	if (gt::check(w.settle(), "the cluster settles with the leader reopened")) {
+		gt::check(l->open(), "the closed leader reopened");
+		gt::same_digests(w);
+	}
+}
+void busy() {
+	for (const bool waiting : {false, true}) {
+		for (const std::uint64_t seed : {1, 2}) { busy(seed, waiting); }
+	}
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -591,7 +820,10 @@ int main(int argc, char** argv) {
 		failed_open();
 		witness();
 	}
+	if (only.empty() || only == "modes" || only == "joined") { joined(); }
+	if (only.empty() || only == "modes" || only == "busy") { busy(); }
 	if (only.empty() || only == "created") { created(); }
-	std::printf("group_close_mode %s: %s\n", only.empty() ? "all" : only.c_str(), failures ? "FAIL" : "ok");
-	return failures ? 1 : 0;
+	const bool failed = failures || group_test::failures;
+	std::printf("group_close_mode %s: %s\n", only.empty() ? "all" : only.c_str(), failed ? "FAIL" : "ok");
+	return failed ? 1 : 0;
 }
