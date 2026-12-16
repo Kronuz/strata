@@ -28,7 +28,7 @@
 #pragma once
 
 #include <crc32c/crc32c.hh>
-#include "files.hh"
+#include "strata/core/files.hh"
 #include "termdict.hh"
 #include "varint.hh"
 
