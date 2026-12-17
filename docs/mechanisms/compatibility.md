@@ -33,7 +33,7 @@ the file untouched.
 
 | Format | Family and version | Window (pre-freeze numbers) | Where |
 |---|---|---|---|
-| segment | `STRSEG01`, u32 at 8, CRC-32C of bytes 0-11 at 12 | `format::window` 0x8000000D..0x8000000D | `format.hh` `read_version`, `classify_structures` |
+| segment | `STRSEG01`, u32 at 8, CRC-32C of bytes 0-11 at 12 | `format::window` 0x8000000E..0x8000000E | `format.hh` `read_version`, `classify_structures` |
 | files family (manifest-log snapshot) | LEB128 after the kind and generation | `files::window` 0x80000008..0x80000009, writes 0x80000009 | `manifest_log.hh` `decode_snapshot` |
 | manifest-log edit | none: decoded under its snapshot's version | the snapshot's | `decode_edit(.., v)` |
 | manifest-log block | `STRLOG` and two digits, bytes 0-7 of each 512-byte block | `log_block_window` 1..1 | `check_log_blocks` |
