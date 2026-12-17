@@ -20,3 +20,5 @@ jobs:
       asan_timeout_minutes: 120
       asan_cxx_flags: -O1
       test_parallel: 4
+      # The TSan build and tests each took ~22 minutes against a 60-minute cap: two test shards.
+      tsan_shards: '[1, 2]'
