@@ -117,11 +117,11 @@ const std::vector<shape>& shapes() {
 
 // Main's merges of the shapes above (the whole-section merge).
 const std::vector<std::uint64_t> pinned{
-	0xf49ec55cc49d96adull,
-	0x20d5cd11d154e857ull,
-	0x2efad911c0148c56ull,
-	0x8afc371539295259ull,
-	0x777ce1861b50a049ull};
+	0xff7794d225fa51e4ull,
+	0x05c2965b6451f16eull,
+	0x19463d309b0a00dfull,
+	0xcb916a0651597e30ull,
+	0xc7b3bb841e42a2bcull};
 
 void digests() {
 	for (std::size_t i = 0; i < shapes().size(); ++i) {

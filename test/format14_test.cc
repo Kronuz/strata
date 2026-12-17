@@ -207,7 +207,9 @@ static void fixtures() {
 		CHECK(open_check(old) == outcome::unsupported);
 		CHECK(throws([&] { (void)format::read_version(old); }));
 		const std::string good = now.at("flushed.sx");
-		for (const std::uint32_t v : {format::pre_freeze - 1, format::pre_freeze + 1, std::uint32_t(13), std::uint32_t(14)}) {
+		// 0x8000000D, the series' last version before zstd 1.6.0 and LZ4 1.11.1 changed the blocks' bytes.
+		CHECK(format::pre_freeze == 0x8000'000E);
+		for (const std::uint32_t v : {format::pre_freeze - 1, format::pre_freeze + 1, std::uint32_t(0x8000'000D), std::uint32_t(13), std::uint32_t(14)}) {
 			std::string bad = good;
 			std::memcpy(bad.data() + 8, &v, 4);
 			const std::uint32_t crc = ::kronuz::crc32c::crc32c(bad.data(), 12);
