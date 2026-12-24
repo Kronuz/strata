@@ -58,7 +58,8 @@ length and bytes. Decoders throw `corrupt_record` on a truncated, overlong or tr
 count past the bytes left (checked before anything is allocated), an unknown enum, and on these
 rules: next ids are at least 1; a load's leaderships are at most its groups; a namespace has
 `rf >= 1` and at least one shard, its group ids nonzero and distinct, incarnations at least 1, each
-shard at least one member, its nodes nonzero and distinct, the first a voter.
+shard at least one member, its nodes nonzero and distinct, the first a voter; an alias names a
+nonzero node.
 
 - **The directory** is M1's cluster record as strata sees it: the node counter, with Xapiand's
   fields (CA, name) in `attributes`. Its strata version is the directory version (M5): every node
@@ -87,6 +88,18 @@ as it read it; a command that loses a race is refused `version_conflict` and pre
 | replace namespace | `P`+path at its version, the `L` of every node whose memberships change |
 | delete namespace | given each shard group's membership at its drop: `P`+path erased at its version, its members' `L` decremented, a `V` row per member; past the command bound, the rows first in leading commands (leave-rows.md) |
 | ack leave, retire leaves, note removal | a `V` row erased or written (leave-rows.md) |
+| the application's alias writes | `A`+alias put or erased at its version, in the application's command beside the record it names |
+
+An alias's bytes are the application's: a node's command from `add_node`, `update_node` or
+`remove_node` carries no alias, and the application appends its alias writes to it before it
+proposes it (Xapiand's pin and name, root-pin-index.md), so the node record and the keys naming it
+change in one commit and a snapshot or replay holds both or neither. Apply refuses `invalid` an
+empty alias, one past `max_alias` and an alias put whose value is not an alias record; a key whose
+first byte is none of the eight families above is a later release's (`unsupported_record`), so the
+group fences at it rather than skip it (compatibility.md F8). Tests:
+`test/placement/root_records_test.cc` (the alias command's bytes, the corpus seeds
+`command-put-alias` and `command-erase-alias`, the refusals, and node and alias commands applied,
+snapshotted and replayed to the same records).
 
 ## Placement
 

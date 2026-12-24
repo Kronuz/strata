@@ -3,13 +3,23 @@
 // prefix and a trailing byte refused; each decoder rule refused by a record that breaks it alone;
 // keys and paths, with key order path order, nested paths distinct and a subtree one key range
 // right after its path. The namespace record's attributes (quest strata-index-attributes A1, A2):
-// round trip, records written before them, and every truncation and byte flip of one.
+// round trip, records written before them, and every truncation and byte flip of one. Aliases
+// (quest root-pin-aliases A1, A2): their commands both ways and as the fuzz corpus holds them, an
+// alias cut short, past max_alias or of a family this build lacks refused, and node and alias
+// commands applied, snapshotted and replayed to the same records.
+#include "faultlab/faultfs.h"
 #include "strata/placement/records.hh"
+#include "strata/placement/root.hh"
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -17,6 +27,8 @@
 namespace {
 
 namespace sp = strata::placement;
+namespace sg = strata::group;
+namespace fl = kronuz::faultlab;
 
 int failures = 0;
 bool check(bool ok, const std::string& what) {
@@ -117,6 +129,36 @@ void fixtures() {
 		"alias_of refuses an empty alias, another tag and one past max_alias");
 	check(sp::aliases_begin() <= sp::alias_key(std::string(1, '\0')) && sp::alias_key(std::string(sp::max_alias, '\xff')) < sp::aliases_end(), "every alias is in [aliases_begin, aliases_end)");
 	check(sp::valid_record(sp::alias_key("n"), sp::encode(sp::alias_record{7})) && !sp::valid_record(sp::alias_key("n"), sp::encode(sp::load_record{})), "an alias key takes an alias record");
+	sp::command ac{{{sp::write::put, sp::alias_key("pk"), 0, sp::encode(sp::alias_record{7})}, {sp::write::erase, sp::alias_key("n"), 2, ""}}};
+	fixture("alias command", ac, bytes({1, 2, 1, 3, 'A', 'p', 'k', 1, 0, 2, 1, 7, 2, 2, 'A', 'n', 1, 2}), sp::decode_command);
+}
+
+// A seed of root_fuzz.cc's corpus: its first byte picks the decoder. The corpus is beside this
+// source (__FILE__ is relative to the build directory, ctest's working directory, when relative)
+// or the directory `root_records_test CORPUS` names.
+std::filesystem::path corpus_dir = std::filesystem::path(__FILE__).parent_path() / "root_corpus";
+std::string seed(const char* name) {
+	std::ifstream in(corpus_dir / name, std::ios::binary);
+	check(bool(in), "corpus seed " + (corpus_dir / name).string() + " opens");
+	return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// The alias seeds decode to the commands they name, and encode back to their bytes.
+void alias_corpus() {
+	const std::pair<const char*, sp::command> seeds[] = {
+		{"command-put-alias", sp::command{{{sp::write::put, sp::alias_key("pk"), std::nullopt, sp::encode(sp::alias_record{7})}}}},
+		{"command-erase-alias", sp::command{{{sp::write::erase, sp::alias_key("n"), std::nullopt, ""}}}},
+	};
+	for (const auto& [name, c] : seeds) {
+		const auto in = seed(name);
+		if (!check(in.size() > 1 && static_cast<unsigned char>(in[0]) % 8 == 5, std::string(name) + " is a command seed")) { continue; }
+		try {
+			check(sp::decode_command(in.substr(1)) == c, std::string(name) + " decodes to its command");
+		} catch (const std::exception& e) {
+			check(false, std::string(name) + " decodes: " + e.what());
+		}
+		check(sp::encode(c) == in.substr(1), std::string(name) + " is its command's bytes: " + hex(in.substr(1)) + " vs " + hex(sp::encode(c)));
+	}
 }
 
 // A1: attributes round trip, whatever their bytes and size, and a record written before them
@@ -264,6 +306,24 @@ void rules() {
 	check(!refuses(cmd, sp::encode(sp::command{{put(sp::alias_key("p1"), sp::encode(sp::alias_record{1})), erase(sp::alias_key("n1"))}})), "an alias may be put and erased");
 	check(refuses(cmd, sp::encode(sp::command{{put(sp::alias_key("p1"), load0)}})), "an alias key refuses another record");
 	check(refuses(cmd, sp::encode(sp::command{{erase("A")}})), "an empty alias is no key");
+	check(refuses(cmd, sp::encode(sp::command{{put("A", sp::encode(sp::alias_record{1}))}})), "an empty alias takes no record");
+	check(refuses(cmd, bytes({1, 1, 2, 4, 'A', 'p', 'k'})), "an alias key cut short of its length");
+	check(refuses(cmd, bytes({1, 1, 1, 3, 'A', 'p', 'k', 0, 2, 1})), "an alias record cut short of its length");
+	const auto alias1 = sp::encode(sp::alias_record{1});
+	const auto longest = sp::alias_key(std::string(sp::max_alias, 'x')), past = sp::alias_key(std::string(sp::max_alias + 1, 'x'));
+	check(longest.size() == strata::format::max_term_bytes, "the longest alias key is the term limit");
+	check(!refuses(cmd, sp::encode(sp::command{{put(longest, alias1)}})) && !refuses(cmd, sp::encode(sp::command{{erase(longest)}})), "an alias of max_alias bytes is put and erased");
+	check(refuses(cmd, sp::encode(sp::command{{put(past, alias1)}})), "a put of an alias past max_alias");
+	check(refuses(cmd, sp::encode(sp::command{{erase(past)}})), "an erase of an alias past max_alias");
+	// Every first byte but the eight families is a later release's: unsupported, put or erase.
+	std::size_t unknown = 0;
+	for (int b = 0; b < 256; ++b) {
+		const std::string key = std::string(1, char(b)) + "k";
+		if (sp::known_family(key)) { continue; }
+		++unknown;
+		check(unsupported(cmd, sp::encode(sp::command{{put(key, alias1)}})) && unsupported(cmd, sp::encode(sp::command{{erase(key)}})), "family byte " + std::to_string(b) + " is unsupported");
+	}
+	check(unknown == 248 && sp::known_family("A") && !sp::known_family(sp::aliases_end()), "248 family bytes are unknown, A is known, B is not");
 
 	// Alias records.
 	const auto al = [](std::string_view s) { return sp::decode_alias(s); };
@@ -300,6 +360,141 @@ void rules() {
 		check(sp::max_leave_path(bound) + sp::leave_overhead == bound, "the longest path leaves the row's fixed bytes");
 	}
 	check(sp::max_leave_path(sp::leave_overhead) == 0 && sp::max_leave_path(0) == 0, "a bound below the fixed bytes holds no path");
+}
+
+// A2: node and alias commands as an application writes them (each alias in the command that
+// changes the record it names), applied on a live root; the log replayed from empty, and from a
+// snapshot (the index committed and opened again, the root's state through its own encoding)
+// taken partway with the rest replayed after it: every replica holds the same records.
+using digest = std::map<std::string, std::pair<std::uint64_t, std::string>>;
+
+struct replica {
+	fl::filesystem fs;
+	fl::io io{fs};
+	sp::root app;
+	sp::root::state state;
+	std::optional<sp::index_type> ix;
+	std::uint64_t at = 0;
+
+	static strata::basic_index_options<strata::document_layout> options() {
+		strata::basic_index_options<strata::document_layout> o;
+		o.keyed = true;
+		return o;
+	}
+	replica() { ix.emplace(sp::index_type::create(io, options(), {'a', 'l', 's'})); }
+	bool apply(const std::string& command) {
+		++at;
+		const sg::entry e{at, 1, kronuz::consensus::EntryKind::Command, command};
+		const auto t = app.transaction(state, e);
+		app.advance(state, e);
+		return t && ix->apply(*t, strata::files::position{at, 1}).result == strata::verdict::accepted;
+	}
+	// The bundle's two halves, the index's commit and the state's bytes, and a start from them.
+	void snapshot() {
+		ix->commit();
+		const auto bytes = app.encode(state);
+		ix.reset();
+		ix.emplace(sp::index_type::open(io, options()));
+		state = app.decode(bytes);
+	}
+	digest records() {
+		digest out;
+		ix->scan("", [&](std::string_view k, std::string_view v, std::uint64_t version) { out[std::string(k)] = {version, std::string(v)}; });
+		return out;
+	}
+};
+
+sp::node_record named(std::string name, std::string pin) {
+	sp::node_record n;
+	n.name = std::move(name);
+	n.addresses = {n.name + ":9880"};
+	n.pin = std::move(pin);
+	return n;
+}
+
+// The application's alias writes, conditioned on the versions the view reads.
+sp::write put_alias(const sp::view& v, const std::string& a, sp::node_id id) {
+	const auto cur = v.get(sp::alias_key(a));
+	return {sp::write::put, sp::alias_key(a), cur ? cur->version : 0, sp::encode(sp::alias_record{id})};
+}
+sp::write erase_alias(const sp::view& v, const std::string& a) {
+	const auto cur = v.get(sp::alias_key(a));
+	check(cur.has_value(), "alias " + a + " is there to erase");
+	return {sp::write::erase, sp::alias_key(a), cur ? cur->version : 0, ""};
+}
+std::string with(const sg::prepared& p, std::vector<sp::write> aliases) {
+	if (!check(!p.refused, "the node command is prepared")) { return {}; }
+	auto c = sp::decode_command(p.command);
+	for (auto& w : aliases) { c.writes.push_back(std::move(w)); }
+	return sp::encode(c);
+}
+
+void aliases_replayed() {
+	replica live;
+	std::vector<std::string> log;
+	const auto run = [&](const std::string& c, const std::string& what) {
+		log.push_back(c);
+		check(live.apply(c), what + " applies");
+	};
+	sp::node_id ids[3] = {};
+	const char* names[3] = {"node-a", "node-b", "node-c"};
+	const char* pins[3] = {"pa1", "pb1", "pc1"};
+	for (int i = 0; i < 3; ++i) {
+		const sp::view v(*live.ix);
+		auto p = sp::add_node(v, named(names[i], pins[i]), &ids[i]);
+		run(with(p, {put_alias(v, std::string("k") + pins[i], ids[i]), put_alias(v, std::string("n") + names[i], ids[i])}), std::string("adding ") + names[i]);
+	}
+	const std::size_t snapshot_at = log.size();
+	{  // node-b renamed: its name alias moves
+		const sp::view v(*live.ix);
+		run(with(sp::update_node(v, ids[1], named("node-b2", "pb1")), {erase_alias(v, "nnode-b"), put_alias(v, "nnode-b2", ids[1])}), "renaming node-b");
+	}
+	{  // node-a's certificate renewed: its pin alias moves
+		const sp::view v(*live.ix);
+		run(with(sp::update_node(v, ids[0], named("node-a", "pa2")), {erase_alias(v, "kpa1"), put_alias(v, "kpa2", ids[0])}), "renewing node-a's pin");
+	}
+	{  // node-c removed with its aliases
+		const sp::view v(*live.ix);
+		run(with(sp::remove_node(v, ids[2]), {erase_alias(v, "kpc1"), erase_alias(v, "nnode-c")}), "removing node-c");
+	}
+	{  // an alias re-pointed on the version it read: version 2
+		const sp::view v(*live.ix);
+		run(sp::encode(sp::command{{put_alias(v, "nnode-a", ids[1]), put_alias(v, "nnode-b2", ids[0])}}), "swapping two aliases");
+	}
+
+	const auto expect = live.records();
+	const auto values = [&](replica& r, const std::string& who) {
+		const sp::view v(*r.ix);
+		const auto is = [&](const char* a, sp::node_id id, std::uint64_t version) {
+			const auto got = v.alias(a);
+			return got && got->record.node == id && got->version == version;
+		};
+		check(is("kpa2", ids[0], 1) && is("kpb1", ids[1], 1) && is("nnode-a", ids[1], 2) && is("nnode-b2", ids[0], 2), who + ": every alias names its node at its version");
+		check(!v.alias("kpa1") && !v.alias("nnode-b") && !v.alias("kpc1") && !v.alias("nnode-c"), who + ": moved and removed aliases are gone");
+		const auto b = v.node(ids[1]), a = v.node(ids[0]);
+		check(b && b->record.name == "node-b2" && a && a->record.pin == "pa2" && !v.node(ids[2]), who + ": the node records the aliases follow");
+		std::size_t n = 0;
+		for (const auto& [k, x] : r.records()) { n += k >= sp::aliases_begin() && k < sp::aliases_end(); }
+		check(n == 4, who + ": four aliases, " + std::to_string(n) + " held");
+	};
+	values(live, "live");
+
+	replica empty;
+	for (const auto& c : log) { check(empty.apply(c), "a replay from empty applies"); }
+	check(empty.records() == expect, "a replay from empty holds the live records");
+	values(empty, "replay from empty");
+
+	replica partway;
+	for (std::size_t i = 0; i < snapshot_at; ++i) { check(partway.apply(log[i]), "the log before the snapshot applies"); }
+	partway.snapshot();
+	for (std::size_t i = snapshot_at; i < log.size(); ++i) { check(partway.apply(log[i]), "the log past the snapshot applies"); }
+	check(partway.records() == expect, "a snapshot partway and the rest replayed hold the live records");
+	values(partway, "snapshot partway");
+
+	live.snapshot();
+	check(live.records() == expect, "a snapshot of the whole log holds its records");
+	values(live, "snapshot at the end");
+	std::printf("aliases replayed: %zu commands, %zu records, snapshot after %zu\n", log.size(), expect.size(), snapshot_at);
 }
 
 void paths() {
@@ -359,11 +554,14 @@ void paths() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+	if (argc > 1) { corpus_dir = argv[1]; }
 	fixtures();
 	attributes();
 	attributes_corruption();
+	alias_corpus();
 	rules();
+	aliases_replayed();
 	paths();
 	std::printf("root records: %s\n", failures ? "FAIL" : "ok");
 	return failures ? 1 : 0;
