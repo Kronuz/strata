@@ -54,11 +54,23 @@
 #include <thread>
 #include <vector>
 
-// The allocations a thread makes while it counts: the group's refill window.
+// The allocations a thread makes while it counts: the group's refill window. A sanitizer's
+// runtime owns operator new, so its builds count nothing.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define BUILD_WAIT_COUNTS_NEW 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define BUILD_WAIT_COUNTS_NEW 0
+#endif
+#endif
+#ifndef BUILD_WAIT_COUNTS_NEW
+#define BUILD_WAIT_COUNTS_NEW 1
+#endif
 namespace {
 thread_local bool counting = false;
 thread_local std::size_t counted = 0;
 }  // namespace
+#if BUILD_WAIT_COUNTS_NEW
 void* operator new(std::size_t n) {
 	if (counting) { ++counted; }
 	if (void* p = std::malloc(n ? n : 1)) { return p; }
@@ -66,6 +78,7 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -607,7 +620,8 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 			check(fills.refills * 2 >= fills.fills, "most fills are refills: " + std::to_string(fills.refills) + " of " + std::to_string(fills.fills));
 			check(fills.retries > 0, "an entry is retried (a rotation's flush_owed)");
 		}
-		std::printf("%s: %zu fills, %zu refills (%zu news), %zu retries (%zu the same)\n", context.c_str(), fills.fills, fills.refills, fills.refill_news, fills.retries, fills.retries_same);
+		std::printf("%s: %zu fills, %zu refills (%zu news%s), %zu retries (%zu the same)\n", context.c_str(), fills.fills, fills.refills, fills.refill_news,
+			BUILD_WAIT_COUNTS_NEW ? "" : ", not counted under a sanitizer", fills.retries, fills.retries_same);
 	}
 	if (all && closing) {
 		// The close covered every write: the reopened index holds each key at its last version.
