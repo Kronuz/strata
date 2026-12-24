@@ -110,6 +110,13 @@ void fixtures() {
 	check(sp::leaves_end(~0ull) == "W" && sp::leave_key(~0ull, ~0ull) < sp::leaves_end(~0ull), "the largest node's range ends at the next tag");
 	check(sp::leave_key(258, 9) < sp::leaves_after(258, 9) && sp::leaves_after(258, 9) < sp::leave_key(258, 10), "leaves_after is the first key past a row");
 	check(sp::valid_record(lk, sp::encode(sp::leave_record{})) == false && sp::valid_record(lk, sp::encode(sp::leave_record{sp::leave_kind::dropped, 1, "a"})), "a leave key takes a leave record");
+	fixture("alias", sp::alias_record{300}, bytes({1, 0xac, 0x02}), sp::decode_alias);
+	check(sp::alias_key("pk") == "Apk" && sp::alias_of("Apk") == std::optional<std::string_view>("pk"), "an alias key is the tag and the application's bytes");
+	check(!sp::alias_of("A") && !sp::alias_of(sp::node_key(1)) && sp::alias_of(sp::alias_key(std::string(sp::max_alias, 'x'))) &&
+			  !sp::alias_of(sp::alias_key(std::string(sp::max_alias + 1, 'x'))),
+		"alias_of refuses an empty alias, another tag and one past max_alias");
+	check(sp::aliases_begin() <= sp::alias_key(std::string(1, '\0')) && sp::alias_key(std::string(sp::max_alias, '\xff')) < sp::aliases_end(), "every alias is in [aliases_begin, aliases_end)");
+	check(sp::valid_record(sp::alias_key("n"), sp::encode(sp::alias_record{7})) && !sp::valid_record(sp::alias_key("n"), sp::encode(sp::load_record{})), "an alias key takes an alias record");
 }
 
 // A1: attributes round trip, whatever their bytes and size, and a record written before them
@@ -254,6 +261,16 @@ void rules() {
 	check(!refuses(cmd, sp::encode(sp::command{{erase(sp::leave_key(1, 2))}})), "a leave row may be erased");
 	check(!refuses(cmd, sp::encode(sp::command{{put(sp::leave_key(1, 2), sp::encode(sp::leave_record{sp::leave_kind::dropped, 4, "a"}))}})), "a leave row may be put");
 	check(refuses(cmd, sp::encode(sp::command{{put(sp::leave_key(1, 2), load0)}})), "a leave key refuses another record");
+	check(!refuses(cmd, sp::encode(sp::command{{put(sp::alias_key("p1"), sp::encode(sp::alias_record{1})), erase(sp::alias_key("n1"))}})), "an alias may be put and erased");
+	check(refuses(cmd, sp::encode(sp::command{{put(sp::alias_key("p1"), load0)}})), "an alias key refuses another record");
+	check(refuses(cmd, sp::encode(sp::command{{erase("A")}})), "an empty alias is no key");
+
+	// Alias records.
+	const auto al = [](std::string_view s) { return sp::decode_alias(s); };
+	check(refuses(al, bytes({1, 0})), "an alias of node 0");
+	check(refuses(al, bytes({1, 1, 0})), "an alias with trailing bytes");
+	check(refuses(al, bytes({1})), "an alias without its node");
+	check(unsupported(al, bytes({2, 1})), "an alias of an unknown format");
 
 	// Leave records.
 	const auto lv = [](std::string_view s) { return sp::decode_leave(s); };

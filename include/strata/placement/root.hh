@@ -178,6 +178,7 @@ public:
 	std::optional<versioned<load_record>> load(node_id id) const { return read(load_key(id), decode_load); }
 	std::optional<versioned<namespace_record>> namespace_at(std::string_view path) const { return read(namespace_key(path), decode_namespace); }
 	std::optional<versioned<leave_record>> leave(node_id node, group_id group) const { return read(leave_key(node, group), decode_leave); }
+	std::optional<versioned<alias_record>> alias(std::string_view a) const { return read(alias_key(a), decode_alias); }
 	bool has_leaves(node_id node) const {
 		bool any = false;
 		scan(leaves_begin(node), leaves_end(node), 1, [&](std::string_view, std::uint64_t, std::string_view) { any = true; });
