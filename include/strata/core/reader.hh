@@ -61,6 +61,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strata {
@@ -106,8 +107,21 @@ public:
 	};
 	view_storage() noexcept = default;
 	explicit view_storage(std::size_t block) noexcept : block_(block) {}
-	view_storage(view_storage&&) noexcept = default;
-	view_storage& operator=(view_storage&&) noexcept = default;
+	// A moved-from storage is empty, its block size kept.
+	view_storage(view_storage&& o) noexcept
+		: blocks_(std::exchange(o.blocks_, {})), at_(std::exchange(o.at_, 0)), used_(std::exchange(o.used_, 0)), block_(o.block_), taken_(std::exchange(o.taken_, 0)),
+		  held_(std::exchange(o.held_, 0)) {}
+	view_storage& operator=(view_storage&& o) noexcept {
+		if (this != &o) {
+			blocks_ = std::exchange(o.blocks_, {});
+			at_ = std::exchange(o.at_, 0);
+			used_ = std::exchange(o.used_, 0);
+			block_ = o.block_;
+			taken_ = std::exchange(o.taken_, 0);
+			held_ = std::exchange(o.held_, 0);
+		}
+		return *this;
+	}
 
 	// `n` bytes aligned to `align`, a power of two no larger than new's own alignment.
 	void* take(std::size_t n, std::size_t align = 1) {

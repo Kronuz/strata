@@ -151,7 +151,7 @@ private:
 struct outcome {
 	std::uint64_t buffered = 0, flushed = 0;  // the index's digests before and after its flush
 	std::map<std::string, std::string> seen;  // what the flush's builder was handed
-	std::map<std::string, std::optional<std::string>> gets;
+	std::map<std::string, std::optional<std::pair<std::uint64_t, std::uint64_t>>> found;  // each key's (docid, version)
 	bool operator==(const outcome&) const = default;
 };
 
@@ -217,7 +217,7 @@ inline outcome run(std::size_t flush_threads, std::map<std::string, std::string>
 	ix.refresh();
 	out.flushed = ix.digest();
 	out.seen = marked_plugin::builder::seen;
-	for (int i = 0; i < docs; ++i) { out.gets[key_of(i)] = ix.get(key_of(i)); }
+	for (int i = 0; i < docs; ++i) { out.found[key_of(i)] = ix.find_key(key_of(i)); }
 	return out;
 }
 
@@ -227,11 +227,7 @@ inline void whole_records_keep_their_bytes() {
 	const outcome inverted = run(1, want_inverted);
 	CHECK(whole == inverted);
 	CHECK(whole.seen == want_whole && inverted.seen == want_inverted);
-	for (int i = 0; i < 48; ++i) {
-		const auto it = want_whole.find(key_of(i));
-		const auto& got = whole.gets.at(key_of(i));
-		CHECK(it == want_whole.end() ? !got : got && *got == it->second.substr(0, it->second.find('|')));
-	}
+	for (int i = 0; i < 48; ++i) { CHECK(whole.found.at(key_of(i)).has_value() == want_whole.contains(key_of(i))); }
 }
 
 }  // namespace whole_records

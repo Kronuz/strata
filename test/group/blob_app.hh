@@ -107,8 +107,9 @@ struct app {
 	std::function<void(const strata::group::entry&)> after_effects;
 	// Called as apply asks for an entry's strata write, at each attempt: a test holds apply there.
 	std::function<void(const strata::group::entry&)> before_write;
-	// Called once the write is filled, at each attempt: the transaction, and whether it writes.
-	std::function<void(const strata::group::entry&, const blob::transaction&, bool)> wrote;
+	// Called once the write is filled, at each attempt: the transaction, whether it writes, and
+	// whether it came with capacity from an earlier fill (a refill).
+	std::function<void(const strata::group::entry&, const blob::transaction&, bool, bool)> wrote;
 
 	// The bytes a put or final pushes, from the starting state.
 	template <class Files>
@@ -154,8 +155,9 @@ struct app {
 	// are the entry's bytes, and the bytes it makes are in the transaction's storage.
 	bool transaction(const state& s, const strata::group::entry& e, blob::transaction& t) const {
 		if (before_write) { before_write(e); }
+		const bool refill = t.ops.capacity() > 0 || t.storage.held() > 0;
 		const bool writes = fill(s, e, t);
-		if (wrote) { wrote(e, t, writes); }
+		if (wrote) { wrote(e, t, writes, refill); }
 		return writes;
 	}
 	// The write itself, allocating nothing beyond what `t` grows.

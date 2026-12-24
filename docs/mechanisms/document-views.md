@@ -55,9 +55,16 @@ entry: it calls `tx_.clear()` and then `bool transaction(const state&, const ent
 which fills `out` and answers false for an entry with no strata write. The views borrow the entry's
 command bytes and the application's own storage, or `out.storage`; they live until the apply returns.
 A retried entry (an owed flush, a stage-1 throw) calls the hook again, which fills the transaction
-again from the same starting state. The operations vector and the storage keep their capacity, so
-refilling allocates nothing after the first entry that needs it. `placement::root` keeps the command
-it decoded in a member, which its operations view until the next entry's.
+again from the same starting state. Within one run of the apply chore the operations vector and the
+storage keep their capacity, so refilling allocates nothing after the run's first entry. When the
+chore stops (its queue empty, a park, a stall, a hold, a close) it moves `tx_` out under the group's
+lock and frees it outside: an idle or closed group holds no transaction bytes, since a host keeps
+millions of groups open (the footprint test bounds an idle group's own heap at 1 KiB). A retry after
+a park refills a fresh transaction to the same contents. `placement::root` keeps the command it
+decoded in a member, which its operations view until the next entry's.
+
+A moved-from `view_storage` is empty: its blocks go with the move and its marks reset, so a
+moved-from transaction refills as a new one.
 
 ## Tests
 
@@ -68,5 +75,8 @@ it decoded in a member, which its operations view until the next entry's.
 - `standalone_turn_log_test views`: a decode's views lie in its input; a logged index whose
   transactions' bytes are freed after apply replays after a reopen to the same digest, a chunk run
   and a whole record among them.
-- `group_build_wait_test refill`: 300 entries refill the group's one transaction with no
-  allocation after the first, and every retried entry refills it to the same contents.
+- `group_build_wait_test refill`: waves of 20 entries queue behind the held chore and apply in one
+  run; every refill of the group's one transaction allocates nothing (`operator new` counted on the
+  chore), most fills are refills, and every retried entry refills it to the same contents. Every
+  other mode of the test checks the same of its fills.
+- `group_footprint`: an idle and a closed group's own heap stays within its bound with `tx_`.

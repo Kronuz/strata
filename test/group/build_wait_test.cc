@@ -22,30 +22,50 @@
 // cancel: the seal's build blocks and the checkpoint's token is cancelled: it does not return
 // before the seal's build ends, and the reopened index holds every key.
 // fence: the seal's build blocks and the group fences: the checkpoint answers once it ends.
+// refill (doc-views-strata A3): waves of 20 writes queue while the chore is held at the first's
+// write, then apply in one chore run: the group refills one transaction, allocating nothing (new
+// counted) after the run's first entry. Every mode checks the refills, and that a retried entry
+// refills it to the same contents.
 // Loop and chore are blocking_schedulers on their own threads, so TSan sees every crossing.
 // `inline` first: loop and chore are inline_schedulers the test's thread drives while it waits, as
 // the A5 bench does; a build's end on the worker then reaches them only through post_call.
-// `group_build_wait_test [inline] [after-park|before-park|checkpoint|close|later-first|seal-on-jc|cancel|fence]`.
+// `group_build_wait_test [inline] [after-park|before-park|checkpoint|close|later-first|seal-on-jc|cancel|fence|refill]`.
 #include "blob_app.hh"
 #include "host_io.hh"
 #include "oracle.hh"
 
 #include "faultlab/faultfs.h"
+#include "strata/core/command.hh"
 #include "strata/core/executor.hh"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+// The allocations a thread makes while it counts: the group's refill window.
+namespace {
+thread_local bool counting = false;
+thread_local std::size_t counted = 0;
+}  // namespace
+void* operator new(std::size_t n) {
+	if (counting) { ++counted; }
+	if (void* p = std::malloc(n ? n : 1)) { return p; }
+	throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -301,15 +321,16 @@ private:
 	bool released_ = false;
 };
 
-enum class mode { after_park, before_park, checkpoint, close, later_first, seal_on_jc, cancel, fence };
-const char* const mode_names[] = {"after-park", "before-park", "checkpoint", "close", "later-first", "seal-on-jc", "cancel", "fence"};
+enum class mode { after_park, before_park, checkpoint, close, later_first, seal_on_jc, cancel, fence, refill };
+const char* const mode_names[] = {"after-park", "before-park", "checkpoint", "close", "later-first", "seal-on-jc", "cancel", "fence", "refill"};
 
 bool inline_drive = false;
 
 void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 	const bool before_park = m == mode::before_park;
 	const bool sealed = m == mode::checkpoint || m == mode::close;
-	const bool waiting = m >= mode::later_first;  // the seal's own build blocks or waits (item 2's states)
+	const bool waiting = m >= mode::later_first && m <= mode::fence;  // the seal's own build blocks or waits (item 2's states)
+	const bool refill = m == mode::refill;
 	context = std::string(inline_drive ? "inline " : "") + mode_names[int(m)] + (gate_delay_ms ? " slow-gate" : "") + (later_delay_ms ? " slow-later-" + std::to_string(later_delay_ms) : "");
 	fl::filesystem host_disk, dir;
 	fl::io dir_io{dir};
@@ -357,7 +378,42 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 	// posted build has run, its notifier too; after-park only counts it.
 	std::atomic<int> waits{0}, seal_waits{0}, rewakes{0};
 	sg::seal_wait_hook = [&](int at) { (at == 0 ? seal_waits : at == 1 ? rewakes : waits).fetch_add(at == 2 ? 0 : 1); };
-	if (waiting) { io.armed.store(false); }
+	if (waiting || refill) { io.armed.store(false); }
+
+	// The group's one transaction: each fill's allocations (new counted on the chore), and each
+	// writing entry's first fill encoded, which a retry must refill to.
+	struct {
+		std::mutex mu;
+		const void* tx = nullptr;
+		bool one = true;
+		std::size_t fills = 0, refills = 0, refill_news = 0, retries = 0, retries_same = 0;
+		std::map<std::uint64_t, std::string> first;
+	} fills;
+	std::atomic<bool> hold{false};  // refill: the chore waits at a write while set
+	app.before_write = [&](const sg::entry&) {
+		while (hold.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+		counted = 0;
+		counting = true;
+	};
+	app.wrote = [&](const sg::entry& e, const blob::transaction& t, bool writes, bool refilled) {
+		counting = false;
+		const std::size_t news = counted;
+		if (!writes) { return; }
+		std::string bytes = strata::command::encode(t);
+		const std::lock_guard l(fills.mu);
+		if (fills.tx && fills.tx != &t) { fills.one = false; }
+		fills.tx = &t;
+		++fills.fills;
+		if (refilled) {
+			++fills.refills;
+			fills.refill_news += news;
+		}
+		const auto [it, fresh] = fills.first.try_emplace(e.index, std::move(bytes));
+		if (!fresh) {
+			++fills.retries;
+			fills.retries_same += it->second == strata::command::encode(t);
+		}
+	};
 	sg::before_park = [&] {
 		if (waits.fetch_add(1) != 0 || !before_park) { return; }
 		io.release();
@@ -383,12 +439,12 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 		write();
 		check(until([&] { return writes.back()->done.load(); }), "a write before the seal answers");
 	}
-	while (!waiting && !io.blocked.load() && n < 4000) {
+	while (!waiting && !refill && !io.blocked.load() && n < 4000) {
 		write();
 		// The worker may claim its build and stall before the gate: a write parked behind it answers at the release.
 		if (!check(until([&] { return writes.back()->done.load() || io.blocked.load(); }), "write " + std::to_string(n) + " answers or the build blocks")) { break; }
 	}
-	check(waiting || io.blocked.load(), "a worker's build blocks inside its segment's create after " + std::to_string(n) + " writes");
+	check(waiting || refill || io.blocked.load(), "a worker's build blocks inside its segment's create after " + std::to_string(n) + " writes");
 	const int first_burst = n;
 	std::shared_ptr<started<bool>> closing;
 	const auto all_done = [&](std::size_t from) {
@@ -399,6 +455,17 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 			return true;
 		});
 	};
+	if (refill) {
+		// Each wave queues behind the held chore, then applies in one run.
+		for (int wave = 0; wave < 4; ++wave) {
+			const std::size_t from = writes.size();
+			hold.store(true);
+			for (int i = 0; i < 20; ++i) { write(); }
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			hold.store(false);
+			check(all_done(from), "wave " + std::to_string(wave) + "'s 20 writes answer");
+		}
+	}
 	if (waiting) {
 		// The seal's own build blocks on a worker (paused: stays queued); the checkpoint waits off
 		// the chore, item 2 not queued.
@@ -486,7 +553,7 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 		check(io.other_segments.load() == off_worker, "the worker built the seal's buffers: " + std::to_string(io.other_segments.load() - off_worker) + " built elsewhere");
 	}
 	// In waves under admission's limit on calls in flight, until an item answers build_wait.
-	for (int wave = 0; wave < 40 && !sealed && !waiting && waits.load() == 0; ++wave) {
+	for (int wave = 0; wave < 40 && !sealed && !waiting && !refill && waits.load() == 0; ++wave) {
 		const std::size_t from = writes.size();
 		for (int i = 0; i < 20; ++i) { write(); }
 		until([&] {
@@ -497,7 +564,7 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 			return true;
 		});
 	}
-	check(waiting || sealed || waits.load() > 0, "an item answers build_wait (the worker's build runs past the stall)");
+	check(waiting || sealed || refill || waits.load() > 0, "an item answers build_wait (the worker's build runs past the stall)");
 	if (m == mode::after_park) {
 		// Parked: nothing applies while the build runs.
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -531,6 +598,17 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 		}
 	}
 	std::fprintf(stderr, "  builds posted %llu, ran %llu\n", (unsigned long long)builds.posted.load(), (unsigned long long)builds.ran.load());
+	{
+		const std::lock_guard l(fills.mu);
+		check(fills.one, "every fill is the group's one transaction");
+		check(fills.refill_news == 0, "a refill allocates nothing: " + std::to_string(fills.refill_news) + " news in " + std::to_string(fills.refills) + " refills");
+		check(fills.retries_same == fills.retries, "a retried entry refills to the same contents: " + std::to_string(fills.retries_same) + " of " + std::to_string(fills.retries));
+		if (refill) {
+			check(fills.refills * 2 >= fills.fills, "most fills are refills: " + std::to_string(fills.refills) + " of " + std::to_string(fills.fills));
+			check(fills.retries > 0, "an entry is retried (a rotation's flush_owed)");
+		}
+		std::printf("%s: %zu fills, %zu refills (%zu news), %zu retries (%zu the same)\n", context.c_str(), fills.fills, fills.refills, fills.refill_news, fills.retries, fills.retries_same);
+	}
 	if (all && closing) {
 		// The close covered every write: the reopened index holds each key at its last version.
 		check(until([&] { return closing->done.load(); }) && closing->error.empty(), "close while the build ran: " + closing->error);
@@ -579,6 +657,8 @@ void run(mode m, int gate_delay_ms = 0, int later_delay_ms = 0) {
 		chore_t.end();
 	}
 	pump = nullptr;
+	app.before_write = nullptr;
+	app.wrote = nullptr;
 	sg::before_park = nullptr;
 	sg::seal_wait_hook = nullptr;
 	g.reset();
@@ -604,6 +684,7 @@ int main(int argc, char** argv) {
 	for (int k = int(mode::later_first); k <= int(mode::fence); ++k) {
 		if (which.empty() || which == mode_names[k]) { run(mode(k)); }
 	}
+	if (!inline_drive && (which.empty() || which == "refill")) { run(mode::refill); }  // the hold blocks the chore's thread
 	if (which.empty() || which == "later-first-slow") {  // the later build's create takes 3 ms, 30 ms
 		run(mode::later_first, 0, 3);
 		run(mode::later_first, 0, 30);

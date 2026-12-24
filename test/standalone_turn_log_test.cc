@@ -9,7 +9,7 @@
 // checkpointing writer and a reader (the TSan case), a writer outrunning slow barriers (lag: D4's
 // window), room a drop or a join's retry frees waking the bound's waiters (wake, wake_retry), and
 // another build's record failing the open (t9o).
-// Usage: standalone_turn_log_test [--seeds N] [codec|t9o|t11|t12|t4|t1|t1r|t2|t3|t5|t5d|t5b|t6|t6w|t7|t7b|t8|t10|m1|served|lag|wake|wake_retry]...;
+// Usage: standalone_turn_log_test [--seeds N] [codec|t9o|t11|t12|t4|t1|t1r|t2|t3|t5|t5d|t5b|t6|t6w|t7|t7b|t8|t10|m1|served|lag|wake|wake_retry|views]...;
 // none runs every case. --seeds sets T1's power-loss seeds per crash point (default 8).
 #include "kv_test.hh"
 #include "strata/core/command.hh"
@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <thread>
 
@@ -139,6 +140,13 @@ operation set_doc_by_docid(std::uint64_t docid, const std::string& body) {
 
 // --- T9: the codec --------------------------------------------------------------------------
 
+// `bytes` decoded: its views point into `bytes`, which outlives it.
+transaction decoded(std::string_view bytes) {
+	transaction t;
+	command::decode(bytes, t);
+	return t;
+}
+
 void codec() {
 	const transaction kv1 = tx({add("alpha", "one")});
 	const transaction kv2 = tx({replace("alpha", "two", 1), erase("beta")});
@@ -158,9 +166,9 @@ void codec() {
 	all.fields.push_back({"title", field_role::indexed, field_postings::positions, true});
 	all.expected_fields = field_mark{2, 0xdeadbeef};
 
-	const auto batch_of = [](const std::vector<transaction>& ts) {
+	const auto batch_of = [](std::initializer_list<const transaction*> ts) {
 		std::string body;
-		for (const auto& t : ts) { command::add_transaction(body, command::encode(t)); }
+		for (const auto* t : ts) { command::add_transaction(body, command::encode(*t)); }
 		return command::batch_payload(ts.size(), body);
 	};
 	command::checkpoint_record cp;
@@ -169,7 +177,7 @@ void codec() {
 	cp.generation = 9;
 	cp.at = {12, 3};
 	const std::string kv_bytes = command::encode(kv1);
-	const std::vector<std::pair<std::string, std::string>> files = {{"batch-kv.bin", batch_of({kv1, kv2})}, {"batch-all.bin", batch_of({all})},
+	const std::vector<std::pair<std::string, std::string>> files = {{"batch-kv.bin", batch_of({&kv1, &kv2})}, {"batch-all.bin", batch_of({&all})},
 		{"checkpoint.bin", command::encode_checkpoint(cp)}, {"chunk.bin", command::chunk_payload(command::chunk_place::middle, kv_bytes)}};
 	const std::filesystem::path dir = std::filesystem::path(STRATA_FIXTURES) / "command";
 	if (std::getenv("STRATA_WRITE_FIXTURES")) {
@@ -196,11 +204,11 @@ void codec() {
 		std::string body;
 		const auto ts = command::decode_batch(bytes);
 		for (const auto t : ts) {
-			command::add_transaction(body, command::encode(command::decode<document_layout>(t)));
+			command::add_transaction(body, command::encode(decoded(t)));
 		}
 		CHECK(command::batch_payload(ts.size(), body) == bytes);
 	}
-	const transaction back = command::decode<document_layout>(command::decode_batch(files[1].second)[0]);
+	const transaction back = decoded(command::decode_batch(files[1].second)[0]);
 	CHECK(back.ops.size() == all.ops.size() && back.expected_schema == 3 && back.set_schema == 4 && back.fields == all.fields &&
 		back.expected_fields == all.expected_fields);
 	CHECK(back.ops[3].type == operation::replace_docid && back.ops[3].docid == 5 && back.ops[3].doc.stored == "z" && back.ops[3].doc.key.empty());
@@ -239,7 +247,7 @@ void codec() {
 				(void)command::decode_checkpoint(b);
 				return;
 			}
-			for (const auto t : command::decode_batch(b)) { (void)command::decode<document_layout>(t); }
+			for (const auto t : command::decode_batch(b)) { (void)decoded(t); }
 		};
 		for (std::size_t n = 0; n < bytes.size(); ++n) { CHECK(throws_as<corrupt_index>([&] { decodes(bytes.substr(0, n)); })); }
 		CHECK(throws_as<corrupt_index>([&] { decodes(bytes + '\0'); }));
@@ -248,15 +256,15 @@ void codec() {
 	overlong.replace(2, 1, "\x82\x00", 2);  // the count 2 in two bytes
 	CHECK(throws_as<corrupt_index>([&] { (void)command::decode_batch(overlong); }));
 	std::string one = command::encode(kv1);
-	CHECK(command::encode(command::decode<document_layout>(one)) == one);
+	CHECK(command::encode(decoded(one)) == one);
 	one[1] = 7;  // an op kind past delete_meta
-	CHECK(throws_as<corrupt_index>([&] { (void)command::decode<document_layout>(one); }));
+	CHECK(throws_as<corrupt_index>([&] { (void)decoded(one); }));
 	std::string masked = command::encode(kv1);
 	masked.back() = char(16);  // a mask bit no member names
-	CHECK(throws_as<corrupt_index>([&] { (void)command::decode<document_layout>(masked); }));
+	CHECK(throws_as<corrupt_index>([&] { (void)decoded(masked); }));
 	std::string flagged = command::encode(kv1);
 	flagged[2] = 2;  // an op flag past expected_version
-	CHECK(throws_as<corrupt_index>([&] { (void)command::decode<document_layout>(flagged); }));
+	CHECK(throws_as<corrupt_index>([&] { (void)decoded(flagged); }));
 	CHECK(throws_as<corrupt_index>([&] { (void)command::decode_batch(command::batch_payload(0, "")); }));
 	operation bad;
 	bad.type = operation::kind(9);
@@ -392,7 +400,7 @@ void t12() {
 		kv_index fresh = kv_index::create(io2, plain, uuid_of("t12"));
 		for (const auto& rec : recs) {
 			const auto ts = command::decode_batch(rec.payload);
-			for (std::size_t i = 0; i < ts.size(); ++i) { CHECK(fresh.apply(command::decode<document_layout>(ts[i]), {rec.sequence, i + 1}).result == verdict::accepted); }
+			for (std::size_t i = 0; i < ts.size(); ++i) { CHECK(fresh.apply(decoded(ts[i]), {rec.sequence, i + 1}).result == verdict::accepted); }
 		}
 		fresh.commit();
 		CHECK(fresh.applied() == applied && contents(fresh) == before && fresh.metadata() == meta);
@@ -404,6 +412,88 @@ void t12() {
 		CHECK(ix.applied() == applied && contents(ix) == before);
 		CHECK(ix.apply(tx({replace("d", "5")}), {}).result == verdict::accepted && ix.applied() == (files::position{4, 1}));
 	}
+}
+
+// --- views: replay's documents borrow the decoded entry (doc-views-strata A2) ----------------
+
+// Bytes lent to one apply: overwritten and freed as it returns (ASan reports a later read).
+class lent {
+public:
+	std::string_view put(std::string_view s) { return *held_.emplace_back(std::make_unique<std::string>(s)); }
+	void spoil() {
+		for (auto& b : held_) { b->assign(b->size(), 'Z'); }
+		held_.clear();
+	}
+
+private:
+	std::vector<std::unique_ptr<std::string>> held_;
+};
+
+void views() {
+	// A decode's bytes are views of its input.
+	{
+		const std::string bytes = command::encode(tx({replace("k", "v"), set_meta("m", "x"), erase("e")}));
+		transaction t;
+		command::decode(bytes, t);
+		const auto within = [&](std::string_view v) { return v.data() >= bytes.data() && v.data() + v.size() <= bytes.data() + bytes.size(); };
+		CHECK(t.ops.size() == 3 && within(t.ops[0].key) && within(t.ops[0].doc.key) && within(t.ops[0].doc.stored) && within(t.ops[1].meta_key) &&
+			within(t.ops[1].meta_value) && within(t.ops[2].key));
+	}
+	// A logged index's documents, their bytes spoiled after each apply: inline and whole records,
+	// one past the command limit (a chunk run), a checkpoint midway; replay after reopen rebuilds
+	// them from the decoded entries alone.
+	static constexpr std::size_t sizes[] = {0, 5, 900, 3000, small_command + 5000};
+	fl::filesystem fs;
+	fl::io io(fs);
+	std::uint64_t digest = 0;
+	contents_t before;
+	std::map<std::string, std::string> meta;
+	files::position applied;
+	{
+		host h(io);
+		kv_index ix = kv_index::create(io, logged_options(h.sealer), uuid_of("views"));
+		CHECK(h.sealer.turn());
+		for (int i = 0; i < 30; ++i) {
+			lent bytes;
+			transaction t;
+			for (int k = 0; k < 3; ++k) {
+				const std::string key = "Q" + std::to_string((i * 3 + k) % 40);
+				std::string body = "v" + std::to_string(i) + "/" + std::to_string(k);
+				body.resize(body.size() + sizes[std::size_t(i + k) % std::size(sizes)], char('a' + (i + k) % 26));
+				operation o;
+				o.type = operation::replace_key;
+				o.key = o.doc.key = bytes.put(key);
+				o.doc.stored = bytes.put(body);
+				t.ops.push_back(o);
+			}
+			if (i % 4 == 3) {
+				operation m;
+				m.type = operation::set_meta;
+				m.meta_key = bytes.put("m" + std::to_string(i % 3));
+				m.meta_value = bytes.put(std::to_string(i));
+				t.ops.push_back(m);
+				operation e;
+				e.type = operation::delete_key;
+				e.key = bytes.put("Q" + std::to_string(i % 40));
+				t.ops.push_back(e);
+			}
+			CHECK(ix.apply(t, {}).result == verdict::accepted);
+			bytes.spoil();
+			h.sealer.turn();
+			if (i == 12) { ix.commit(); }
+		}
+		while (h.sealer.turn()) {}
+		applied = ix.applied();
+		digest = ix.digest();
+		meta = ix.metadata();
+		ix.refresh();  // contents() reads segments: every document flushed, uncommitted
+		before = contents(ix);
+	}
+	host h(io);
+	kv_index ix = reopen(io, h, logged_options(h.sealer));
+	CHECK(ix.applied() == applied && ix.digest() == digest && ix.metadata() == meta);
+	ix.refresh();  // the replayed records flush to the same documents
+	CHECK(contents(ix) == before && !before.empty());
 }
 
 // --- T4: a read and a refresh() between apply and its barrier --------------------------------
@@ -483,9 +573,9 @@ using state_t = std::map<std::string, std::string>;
 void apply_to(state_t& s, const transaction& t) {
 	for (const auto& o : t.ops) {
 		if (o.type == operation::delete_key) {
-			s.erase(o.key);
+			s.erase(std::string(o.key));
 		} else {
-			s[o.key] = o.doc.stored;
+			s[std::string(o.key)] = o.doc.stored;
 		}
 	}
 }
@@ -1736,7 +1826,7 @@ void m1() {
 
 int main(int argc, char** argv) {
 	const std::vector<std::pair<std::string, void (*)()>> cases = {{"codec", codec}, {"t11", t11}, {"t12", t12}, {"t4", t4}, {"t1", t1}, {"t1r", t1r},
-		{"t2", t2}, {"t3", t3}, {"t5", t5}, {"t5d", t5d}, {"t5b", t5b}, {"t7", t7}, {"t7b", t7b}, {"t6", t6}, {"t6w", t6w}, {"t8", t8}, {"t10", t10}, {"m1", m1}, {"served", served}, {"rival", rival}, {"lag", lag}, {"wake", wake}, {"wake_retry", wake_retry}, {"t9o", t9o}};
+		{"t2", t2}, {"t3", t3}, {"t5", t5}, {"t5d", t5d}, {"t5b", t5b}, {"t7", t7}, {"t7b", t7b}, {"t6", t6}, {"t6w", t6w}, {"t8", t8}, {"t10", t10}, {"m1", m1}, {"served", served}, {"rival", rival}, {"lag", lag}, {"wake", wake}, {"wake_retry", wake_retry}, {"t9o", t9o}, {"views", views}};
 	std::vector<std::string> wanted;
 	for (int i = 1; i < argc; ++i) {
 		if (std::string(argv[i]) == "--seeds" && i + 1 < argc) {

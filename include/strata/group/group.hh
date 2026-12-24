@@ -1052,11 +1052,15 @@ private:
 			work_queue left;  // a fence kept the running item, or the close tore down: they go now
 			idle_awaiter* idle = nullptr;
 			bool closed = false;
+			transaction spent;  // a stopping chore's transaction, freed outside the lock
 			{
 				std::lock_guard lock(mu_);
 				closed = closed_ && !fenced_.load();
 				if (fenced_.load() || closed_) { left = queue_.take(false); }
 				if (queue_.empty() || stalled_ || build_parked_ || hold_.load() || installing_.load()) {
+					// An idle or closed group holds no transaction: its blocks and op capacity go
+					// before another chore may start (millions of open groups per host).
+					spent = std::exchange(tx_, {});
 					running_ = false;
 					if (!tasks_) { idle = std::exchange(idle_, nullptr); }
 				} else {
@@ -2290,7 +2294,7 @@ private:
 	file_set files_;
 	App* app_;
 	task::scheduler_ref chore_;
-	transaction tx_;  // the chore's: each entry's strata write, refilled (document-views.md)
+	transaction tx_;  // the running chore's: each entry's strata write, refilled; empty while idle (document-views.md)
 
 	// The chore's alone; the index is borrowed (D169).
 	index_type* ix_;

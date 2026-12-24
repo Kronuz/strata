@@ -6,6 +6,7 @@
 #include "strata/core/owner.hh"
 #include "strata/core/work_pool_executor.hh"
 #include "strata/core/write_buffer.hh"
+#include "whole_records.hh"
 
 #include <atomic>
 #include <bit>
@@ -920,6 +921,7 @@ int main(int argc, char** argv) {
 		{"inline_records", inline_records},
 		{"chunk_limit_sized_transactions", chunk_limit_sized_transactions},
 		{"long_key_records", long_key_records},
+		{"whole_records_keep_their_bytes", whole_records::whole_records_keep_their_bytes},
 	};
 	int ran = 0;
 	for (const auto& [name, run] : tests) {
