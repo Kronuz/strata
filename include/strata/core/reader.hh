@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <bit>
 #include <concepts>
 #include <cstdint>
@@ -52,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -93,9 +95,80 @@ private:
 	std::string rec_;
 };
 
-// The core's fields of a document (L10): its key, empty for none (F8).
+// Bytes and arrays a document's views point into (docs/mechanisms/document-views.md): blocks that
+// never move, so what take() returns stays valid until a truncate() or clear() below it. Both
+// keep the blocks for later takes; nothing is allocated before the first take.
+class view_storage {
+public:
+	struct mark {
+		std::size_t block = 0, used = 0;
+		std::uint64_t taken = 0;
+	};
+	view_storage() noexcept = default;
+	explicit view_storage(std::size_t block) noexcept : block_(block) {}
+	view_storage(view_storage&&) noexcept = default;
+	view_storage& operator=(view_storage&&) noexcept = default;
+
+	// `n` bytes aligned to `align`, a power of two no larger than new's own alignment.
+	void* take(std::size_t n, std::size_t align = 1) {
+		assert(align && align <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ && !(align & (align - 1)));
+		for (;;) {
+			while (at_ < blocks_.size()) {
+				const block& b = blocks_[at_];
+				const std::size_t from = (used_ + align - 1) & ~(align - 1);
+				if (from <= b.size && n <= b.size - from) {
+					taken_ += from + n - used_;
+					used_ = from + n;
+					return b.bytes.get() + from;
+				}
+				taken_ += b.size - used_;  // a block's tail it moves past counts as taken
+				++at_;
+				used_ = 0;
+			}
+			const std::size_t size = std::max(block_, n);
+			blocks_.push_back({std::make_unique_for_overwrite<std::byte[]>(size), size});
+			held_ += size;
+		}
+	}
+	template <class T>
+		requires std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>
+	std::span<T> take(std::size_t n) {
+		if (n == 0) { return {}; }
+		if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) { throw std::length_error("strata: view storage"); }
+		return {::new (take(n * sizeof(T), alignof(T))) T[n](), n};
+	}
+	std::string_view copy(std::string_view s) {
+		if (s.empty()) { return {}; }
+		char* at = static_cast<char*>(take(s.size()));
+		std::memcpy(at, s.data(), s.size());
+		return {at, s.size()};
+	}
+	mark tell() const noexcept { return {at_, used_, taken_}; }
+	// Forgets what was taken after `m`.
+	void truncate(mark m) noexcept {
+		at_ = m.block;
+		used_ = m.used;
+		taken_ = m.taken;
+	}
+	void clear() noexcept { truncate({}); }
+	std::uint64_t taken() const noexcept { return taken_; }  // alignment and the tails moved past included
+	std::uint64_t held() const noexcept { return held_; }    // every block's bytes
+
+private:
+	struct block {
+		std::unique_ptr<std::byte[]> bytes;
+		std::size_t size;
+	};
+	std::vector<block> blocks_;
+	std::size_t at_ = 0, used_ = 0;  // the block taken from, and its bytes taken
+	std::size_t block_ = 4096;
+	std::uint64_t taken_ = 0, held_ = 0;
+};
+
+// The core's fields of a document (L10): its key, empty for none (F8). Every byte of a document
+// is borrowed until index::apply returns; strata copies what it keeps (document-views.md).
 struct core_part {
-	std::string key;
+	std::string_view key;
 };
 
 template <class... Entries>
@@ -399,7 +472,7 @@ struct stored_plugin {
 	static constexpr std::string_view id = "stored";
 
 	struct part {
-		std::string stored;
+		std::string_view stored;
 	};
 	static bool validate(const validate_context&, const part& p) { return p.stored.size() <= format::max_stored_record; }
 	// The writer's checks before it takes a record: within the limit, and a segment without
@@ -413,7 +486,7 @@ struct stored_plugin {
 	static std::uint64_t disk_estimate(const part& p) { return p.stored.size() + p.stored.size() / 16; }
 	// The command codec's hook (standalone-turn-log D3): the record as its length and bytes.
 	static void encode_part(std::string& out, const part& p) { files::detail::put_bytes(out, p.stored); }
-	static void decode_part(files::detail::reader& in, part& p) { p.stored = std::string(in.sized()); }
+	static void decode_part(files::detail::reader& in, part& p, view_storage&) { p.stored = in.sized(); }
 	static constexpr format::owner owner = format::owner::stored;
 	static constexpr format::structure_bits structure = format::bit::stored;
 	static constexpr format::structure_bits structures = format::bit::stored;

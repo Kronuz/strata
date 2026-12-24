@@ -1722,8 +1722,6 @@ private:
 	static bool inline_parts(const document& d) noexcept;
 	// Whether a plugin rewrites a part on its way into the buffer.
 	static constexpr bool has_buffer_hooks() noexcept;
-	static constexpr std::uint64_t doc_overhead = 96;  // a document's allocations beyond its object and parts
-	static std::uint64_t doc_bytes(const document& d) { return sizeof(document) + doc_overhead + d.part_bytes(); }
 	// The buffers' maps, position indexes, and scan runs: every buffer's, and one buffer's.
 	std::uint64_t map_bytes() const;
 	static std::uint64_t map_bytes_of(const buffer& b) noexcept;
@@ -2023,12 +2021,12 @@ private:
 			const body b = lengths();
 			return {b.at + b.key, b.stored};
 		}
-		// The document the record holds, whole: a copy of its own, or one built from the inline bytes.
+		// The document the record holds, its views into the buffer: whole, or built from the inline bytes.
 		document materialize() const {
 			if (flags & whole_flag) { return whole(); }
 			document d;
-			d.key.assign(key());
-			if constexpr (kept_stored) { static_cast<stored_part&>(d).stored.assign(stored()); }
+			d.key = key();
+			if constexpr (kept_stored) { static_cast<stored_part&>(d).stored = stored(); }
 			return d;
 		}
 		bool is_whole() const noexcept { return flags & whole_flag; }
@@ -2062,7 +2060,7 @@ private:
 			if (!k.empty()) { std::memcpy(at, k.data(), k.size()); }
 			if (!s.empty()) { std::memcpy(at + k.size(), s.data(), s.size()); }
 		}
-		// The record of a whole document: `f` has whole_flag.
+		// The record of a whole document, its views into the buffer's kept bytes: `f` has whole_flag.
 		record(std::uint64_t d, std::uint64_t v, std::uint32_t pos, wbuf::ref_t p, std::uint8_t f, wbuf::ref_t dprev, std::uint32_t ord, document dc)
 			: docid(d), version(v), position(pos), prev(p), flags(f) {
 			put_fields(dprev, ord);
@@ -2102,8 +2100,7 @@ private:
 	};
 	static_assert(offsetof(record, flags) == record::flags_at && offsetof(record, first_field) == record::fields_at && sizeof(record) == 32);
 	static_assert(alignof(document) <= 8 && record::whole_stride(record::widest_flags) <= wbuf::min_chunk);
-	// A whole record's stride is within its doc_bytes, so the charge beyond the lane cannot wrap.
-	static_assert(record::whole_stride(record::widest_flags) <= sizeof(document) + doc_overhead);
+	static constexpr std::size_t kept_block = std::size_t(16) << 10;  // a buffer's first block of kept bytes
 	// A buffer: active while it takes writes, then frozen (D8) until its flush installs. Its
 	// records sit in one lane (one writer, D14's mode of D3); the key map and the docid map name
 	// each key's and docid's newest record; the position index lists accepted records in order.
@@ -2122,7 +2119,10 @@ private:
 		std::atomic<std::uint64_t> first_docid_only{none};
 		std::uint32_t transactions = 0;          // accepted, the last one's position
 		std::size_t docs = 0;                    // records that are not tombstones
-		std::uint64_t bytes = 0;                 // what whole records hold beyond the lane (doc_bytes less their stride)
+		std::uint64_t bytes = 0;                 // what whole records hold beyond the lane: `kept`'s bytes taken
+		// Whole records' documents, encoded (command::encode_document), and the arrays their decoded
+		// views need: a document is borrowed until apply returns, so the buffer keeps a copy (L5).
+		view_storage kept{kept_block};
 		std::vector<std::pair<std::uint64_t, ordinal_t>> pending;  // segment copies removed, applied at the freeze (D6)
 		pending_set pending_keys;
 		std::unique_ptr<active_buffer> inv;  // an inverting layout's documents
@@ -2780,6 +2780,7 @@ private:
 		std::size_t records = 0, docs = 0;
 		std::uint64_t bytes = 0;
 		wbuf::lane<record>::mark lane;
+		view_storage::mark kept;
 	};
 
 	void rollback();
@@ -2791,6 +2792,9 @@ private:
 	// Appends a record and points its key's slot, and its docid's when that map exists, at it:
 	// the record is complete before either store (WB-9). A tombstone carries only its key.
 	wbuf::ref_t push_record(buffer& b, std::uint64_t docid, std::uint64_t version, const document* doc, std::string_view key, bool tomb, bool by_docid = false);
+	// A whole record's document: `d` encoded into the buffer's kept bytes and decoded from them, so
+	// its views outlive the transaction's (document-views.md).
+	document keep_whole(buffer& b, const document& d);
 
 	// Room for `n` more undo steps, grown geometrically: a push after it cannot throw.
 	void reserve_undo(std::size_t n);
@@ -3152,6 +3156,7 @@ private:
 	bool join_owed_ = false;  // the join's first record waits for the attribute's edit (D7)  // a logged index's open record and V (standalone-turn-log D3)
 	bool replaying_ = false;  // a logged index's open replays its log (D6.5)
 	std::vector<pending_doc> pending_docs_;  // the transaction's documents, inverted once it is accepted
+	std::string kept_encoding_;              // a whole record's document as encode_document writes it, before its copy
 	std::vector<std::uint32_t> pending_declared_;  // their transaction's field resolution (fields-and-keys D2)
 	std::uint64_t pending_known_ = 0;
 	std::optional<std::uint32_t> pending_key_field_;

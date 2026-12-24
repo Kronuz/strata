@@ -239,6 +239,7 @@ void basic_index<Layout>::rollback() {
 		const bool keep = pub_ && live_reads();
 		if (!keep) {
 			b->lane.truncate(mark_.lane);  // the rejected records and their document copies
+			b->kept.truncate(mark_.kept);
 			b->bytes = mark_.bytes;
 		}
 		b->order.rewind(mark_.records);
@@ -295,14 +296,16 @@ wbuf::ref_t basic_index<Layout>::push_record(buffer& b, std::uint64_t docid, std
 		ordinal = std::uint32_t((b.inv ? b.inv->buf.doc_count() : 0) + pending_docs_.size());
 	}
 	// The record keeps the key and the stored bytes in itself; a document with a part the segment
-	// writer reads beyond them, or one past a chunk, is held whole (the record's fallback).
+	// writer reads beyond them, or one past a chunk, is held whole (the record's fallback), its
+	// bytes copied into the buffer's kept bytes.
 	const std::uint32_t pos = b.transactions + 1;
+	const std::uint64_t kept_before = b.kept.taken();
 	const wbuf::ref_t r = [&] {
 		if (tomb || inverting()) {
 			return record::emplace(b.lane, docid, version, pos, prev, flags, dprev, ordinal, true, key, {}, [&] {
 				document d;
-				d.key.assign(key);
-				return d;
+				d.key = key;
+				return keep_whole(b, d);
 			});
 		}
 		std::optional<document> buffered;  // the document as the buffer keeps it, when a hook rewrites a part
@@ -317,7 +320,7 @@ wbuf::ref_t basic_index<Layout>::push_record(buffer& b, std::uint64_t docid, std
 			});
 		}
 		const document& src = buffered ? *buffered : *doc;
-		return record::emplace(b.lane, docid, version, pos, prev, flags, dprev, ordinal, inline_parts(src), src.key, stored_bytes(src), [&] { return buffered ? std::move(*buffered) : document(*doc); });
+		return record::emplace(b.lane, docid, version, pos, prev, flags, dprev, ordinal, inline_parts(src), src.key, stored_bytes(src), [&] { return keep_whole(b, src); });
 	}();
 	reserve_undo(2);  // so logging the slots below cannot throw after a store
 	if (!key.empty()) {
@@ -327,12 +330,22 @@ wbuf::ref_t basic_index<Layout>::push_record(buffer& b, std::uint64_t docid, std
 	if (b.docids.built()) { undo_.push_back({undo_step::docid_slot, store_docid(b, r)}); }
 	b.order.push_back(wbuf::make_entry(b.lane.at(r).key(), r));
 	if (!tomb) { ++b.docs; }
-	const record& x = b.lane.at(r);
-	if (x.is_whole()) {  // what a whole record holds beyond the lane
-		assert(doc_bytes(x.whole_document()) >= x.stride());
-		b.bytes += doc_bytes(x.whole_document()) - x.stride();
-	}
+	b.bytes += b.kept.taken() - kept_before;  // what a whole record holds beyond the lane
 	return r;
+}
+
+template <class Layout>
+auto basic_index<Layout>::keep_whole(buffer& b, const document& d) -> document {
+	static_assert(command::loggable<Layout>, "strata: every part needs encode_part and decode_part: a whole record keeps its document encoded");
+	kept_encoding_.clear();
+	command::encode_document(kept_encoding_, d);
+	const std::string_view bytes = b.kept.copy(kept_encoding_);
+	if (kept_encoding_.capacity() > (std::size_t(256) << 10)) { std::string().swap(kept_encoding_); }
+	files::detail::reader in(bytes, "strata whole record");
+	document kept;
+	command::decode_document(in, kept, b.kept);
+	in.finish();
+	return kept;
 }
 
 template <class Layout>
@@ -359,7 +372,7 @@ template <class Layout>
 auto basic_index<Layout>::writable_buffer(const transaction& t) -> buffer& {
 	if (!wb_) { wb_ = std::make_shared<buffer>(visible_, opts_.lane_chunks_cap); }
 	buffer& b = *wb_;
-	mark_ = {b.order.size(), b.docs, b.bytes, b.lane.tell()};  // before anything that can throw: a rollback restores it
+	mark_ = {b.order.size(), b.docs, b.bytes, b.lane.tell(), b.kept.tell()};  // before anything that can throw: a rollback restores it
 	bool docids = false;
 	for (const auto& o : t.ops) {
 		const bool writes = o.type == operation::add || o.type == operation::replace_key || o.type == operation::replace_docid;
@@ -437,15 +450,15 @@ verdict basic_index<Layout>::evaluate(const transaction& t) {
 			if (o.meta_key.starts_with(files::reserved_meta_prefix)) { return reject(verdict::invalid); }  // the engine's (F20)
 			undo_step u{undo_step::meta};
 			u.key = o.meta_key;
-			if (const auto d = meta_since_.find(o.meta_key); d != meta_since_.end()) { u.prev_tag = d->second; }
-			if (auto it = meta_.find(o.meta_key); it != meta_.end()) { u.prev_meta = it->second; }
-			undo_.push_back(std::move(u));
+			if (const auto d = meta_since_.find(u.key); d != meta_since_.end()) { u.prev_tag = d->second; }
+			if (auto it = meta_.find(u.key); it != meta_.end()) { u.prev_meta = it->second; }
+			const std::string& meta_key = undo_.emplace_back(std::move(u)).key;
 			if (o.type == operation::set_meta) {
-				meta_[o.meta_key] = o.meta_value;
+				meta_[meta_key] = o.meta_value;
 			} else {
-				meta_.erase(o.meta_key);
+				meta_.erase(meta_key);
 			}
-			meta_since_[o.meta_key] = freezes_ + 1;  // the change list's key (D3), tagged with the active buffer's freeze to come
+			meta_since_[meta_key] = freezes_ + 1;  // the change list's key (D3), tagged with the active buffer's freeze to come
 			continue;
 		}
 		default:

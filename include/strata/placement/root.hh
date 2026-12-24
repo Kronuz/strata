@@ -43,31 +43,30 @@ struct root {
 	// A command that fails decode_command is a transaction strata refuses as invalid (an
 	// operation without a key): it writes nothing and its proposer hears `invalid`. One this
 	// build cannot read (unsupported_record) is thrown on: the group fences at its entry, which
-	// stays unapplied for a build that reads it (compatibility.md F8), never a no-op.
-	std::optional<index_type::transaction> transaction(const state&, const group::entry& e) const {
-		if (e.kind != kronuz::consensus::EntryKind::Command) { return std::nullopt; }
-		index_type::transaction t;
-		command c;
+	// stays unapplied for a build that reads it (compatibility.md F8), never a no-op. The
+	// operations' views borrow the decoded command, kept until the next entry's.
+	bool transaction(const state&, const group::entry& e, index_type::transaction& t) const {
+		if (e.kind != kronuz::consensus::EntryKind::Command) { return false; }
 		try {
-			c = decode_command(e.command);
+			decoded_ = decode_command(e.command);
 		} catch (const corrupt_record&) {
 			index_type::operation o;
 			o.type = index_type::operation::delete_key;
 			t.ops.push_back(std::move(o));
-			return t;
+			return true;
 		}
-		for (auto& w : c.writes) {
+		for (const auto& w : decoded_.writes) {
 			index_type::operation o;
 			o.type = w.kind == write::put ? index_type::operation::replace_key : index_type::operation::delete_key;
 			o.key = w.key;
 			o.expected_version = w.expected;
 			if (w.kind == write::put) {
-				o.doc.key = std::move(w.key);
-				o.doc.stored = std::move(w.value);
+				o.doc.key = w.key;
+				o.doc.stored = w.value;
 			}
 			t.ops.push_back(std::move(o));
 		}
-		return t;
+		return true;
 	}
 
 	void advance(state&, const group::entry&) const {}
@@ -77,6 +76,9 @@ struct root {
 		if (!record_window.reads(std::uint8_t(bytes[0]))) { record_window.refuse<unsupported_record>("root state format " + std::to_string(std::uint8_t(bytes[0]))); }
 		return {};
 	}
+
+private:
+	mutable command decoded_;  // the group's chore's: the entry its transaction views
 };
 static_assert(group::application<root>);
 

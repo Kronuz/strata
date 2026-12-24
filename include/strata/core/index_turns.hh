@@ -151,6 +151,7 @@ void basic_index<Layout>::replay_log(const std::vector<kronuz::journal::TurnReco
 	} ended{replaying_};
 	std::optional<files::position> run;  // the last chunk read of an open run
 	std::string bytes;                   // its chunks above the head
+	transaction t;                       // each command decoded in turn: views into its record's bytes
 	const auto drop_run = [&] {
 		if (run && *run > cur_.applied) {
 			cur_.applied = *run;
@@ -180,12 +181,18 @@ void basic_index<Layout>::replay_log(const std::vector<kronuz::journal::TurnReco
 			const std::string whole = std::move(bytes);
 			run.reset();
 			bytes.clear();
-			if (at > cur_.applied) { replay_one(command::decode<Layout>(whole), at); }
+			if (at > cur_.applied) {
+				command::decode(whole, t);  // `whole` outlives the apply of its views
+				replay_one(t, at);
+			}
 			continue;
 		}
 		drop_run();
 		const std::vector<std::string_view> commands = command::decode_batch(r.payload);
-		for (std::size_t i = 0; i < commands.size(); ++i) { replay_one(command::decode<Layout>(commands[i]), {r.sequence, i + 1}); }
+		for (std::size_t i = 0; i < commands.size(); ++i) {
+			command::decode(commands[i], t);  // views into r.payload, which the records outlive
+			replay_one(t, {r.sequence, i + 1});
+		}
 	}
 	drop_run();
 }

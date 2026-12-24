@@ -25,11 +25,11 @@ template <class Layout>
 struct basic_operation {
 	enum kind : std::uint8_t { add, replace_key, delete_key, replace_docid, delete_docid, set_meta, delete_meta };
 	kind type = add;
-	std::uint64_t docid = 0;                       // replace_docid, delete_docid
-	std::string key;                               // replace_key, delete_key: the key term
+	std::uint64_t docid = 0;                        // replace_docid, delete_docid
+	std::string_view key;                           // replace_key, delete_key: the key term
 	std::optional<std::uint64_t> expected_version;  // 0: must be absent
-	basic_document<Layout> doc;                    // add, replace_*
-	std::string meta_key, meta_value;              // set_meta, delete_meta
+	basic_document<Layout> doc;                     // add, replace_*
+	std::string_view meta_key, meta_value;          // set_meta, delete_meta
 };
 
 template <class Layout>
@@ -42,6 +42,19 @@ struct basic_transaction {
 	std::vector<field_declaration> fields;
 	// The table its `field_ref::id(n)` references were read from; required by any `id` reference.
 	std::optional<field_mark> expected_fields;
+	// Bytes and arrays its documents' views may point into, for a builder or a decode to fill
+	// (document-views.md); views into the builder's own storage need none.
+	view_storage storage;
+
+	// Empties it for a refill, keeping the operations' and the storage's capacity.
+	void clear() noexcept {
+		ops.clear();
+		expected_schema.reset();
+		set_schema.reset();
+		fields.clear();
+		expected_fields.reset();
+		storage.clear();
+	}
 };
 
 namespace command {
@@ -61,9 +74,9 @@ enum : std::uint8_t { has_expected_version = 1 };
 template <class E>
 constexpr bool has_part_codec() {
 	if constexpr (requires { typename E::part; }) {
-		return requires(std::string& out, const typename E::part& p, files::detail::reader& in, typename E::part& q) {
+		return requires(std::string& out, const typename E::part& p, files::detail::reader& in, typename E::part& q, view_storage& s) {
 			E::encode_part(out, p);
-			E::decode_part(in, q);
+			E::decode_part(in, q, s);
 		};
 	} else {
 		return true;
@@ -105,12 +118,14 @@ void encode_document(std::string& out, const basic_document<Layout>& d) {
 		if constexpr (requires { typename E::part; }) { E::encode_part(out, static_cast<const typename E::part&>(d)); }
 	});
 }
+// Its inverse: the document's bytes are views of the input, and the arrays a part's views need
+// come from `storage`.
 template <class Layout>
-void decode_document(files::detail::reader& in, basic_document<Layout>& d) {
-	d.key = std::string(in.sized());
+void decode_document(files::detail::reader& in, basic_document<Layout>& d, view_storage& storage) {
+	d.key = in.sized();
 	for_each_entry<Layout>([&](auto e) {
 		using E = typename decltype(e)::type;
-		if constexpr (requires { typename E::part; }) { E::decode_part(in, static_cast<typename E::part&>(d)); }
+		if constexpr (requires { typename E::part; }) { E::decode_part(in, static_cast<typename E::part&>(d), storage); }
 	});
 }
 
@@ -156,29 +171,31 @@ std::string encode(const basic_transaction<Layout>& t) {
 	return out;
 }
 
-// The inverse of encode(); bytes no encoding produces throw corrupt_index.
+// The inverse of encode(), into `t`, cleared first: its documents' bytes are views of `bytes`,
+// which the caller keeps alive while it uses `t`, and their arrays are in `t.storage`. Bytes no
+// encoding produces throw corrupt_index.
 template <class Layout>
-basic_transaction<Layout> decode(std::string_view bytes) {
+void decode(std::string_view bytes, basic_transaction<Layout>& t) {
 	static_assert(loggable<Layout>, "strata: a logged layout's parts need encode_part and decode_part");
 	using op = basic_operation<Layout>;
 	files::detail::reader in(bytes, "strata command");
-	basic_transaction<Layout> t;
+	t.clear();
 	for (std::uint64_t n = in.count(2); n; --n) {
 		op& o = t.ops.emplace_back();
 		const std::uint8_t kind = detail::get_u8(in);
 		if (kind > op::delete_meta) { in.bad("operation kind"); }
 		o.type = static_cast<typename op::kind>(kind);
 		if (o.type == op::set_meta || o.type == op::delete_meta) {
-			o.meta_key = std::string(in.sized());
-			if (o.type == op::set_meta) { o.meta_value = std::string(in.sized()); }
+			o.meta_key = in.sized();
+			if (o.type == op::set_meta) { o.meta_value = in.sized(); }
 			continue;
 		}
 		const std::uint8_t flags = detail::get_u8(in);
 		if (flags & ~detail::has_expected_version) { in.bad("operation flags"); }
 		if (flags) { o.expected_version = in.get(); }
-		if (o.type == op::replace_key || o.type == op::delete_key) { o.key = std::string(in.sized()); }
+		if (o.type == op::replace_key || o.type == op::delete_key) { o.key = in.sized(); }
 		if (o.type == op::replace_docid || o.type == op::delete_docid) { o.docid = in.get(); }
-		if (o.type == op::add || o.type == op::replace_key || o.type == op::replace_docid) { decode_document(in, o.doc); }
+		if (o.type == op::add || o.type == op::replace_key || o.type == op::replace_docid) { decode_document(in, o.doc, t.storage); }
 	}
 	const std::uint8_t mask = detail::get_u8(in);
 	if (mask & ~detail::mask_bits) { in.bad("transaction mask"); }
@@ -196,7 +213,6 @@ basic_transaction<Layout> decode(std::string_view bytes) {
 		t.expected_fields = m;
 	}
 	in.finish();
-	return t;
 }
 
 // A payload's kind: batch or checkpoint. An unknown kind or version is another build's log

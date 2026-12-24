@@ -61,14 +61,18 @@ struct entry {
 
 // The application (Xapiand's command, D3): every function of the entry's starting state, so a
 // replica, a replay and a retry agree. `effects` writes the file set positionally (ENOSPC
-// throws std::system_error and the entry retries from its start); `transaction` is the strata
-// write, if any; `advance` moves the state whatever strata answered. `decode` is a function of
-// its bytes alone, called on the loop too; a state it cannot read throws strata::unsupported.
+// throws std::system_error and the entry retries from its start); `transaction` fills the strata
+// write into the group's one transaction, emptied with its capacity kept, false for an entry with
+// none: its views borrow the entry's bytes and the application's own until apply returns, and a
+// retry fills it again (docs/mechanisms/document-views.md); `advance` moves the state whatever
+// strata answered. `decode` is a function of its bytes alone, called on the loop too; a state it
+// cannot read throws strata::unsupported.
 template <class A>
-concept application = requires(A& a, const typename A::state& s, typename A::state& m, const entry& e, file_set& f, std::string_view bytes) {
+concept application = requires(A& a, const typename A::state& s, typename A::state& m, const entry& e, file_set& f, std::string_view bytes,
+	typename basic_index<typename A::layout>::transaction& t) {
 	typename A::layout;
 	a.effects(s, e, f);
-	{ a.transaction(s, e) } -> std::same_as<std::optional<typename basic_index<typename A::layout>::transaction>>;
+	{ a.transaction(s, e, t) } -> std::same_as<bool>;
 	a.advance(m, e);
 	{ a.encode(s) } -> std::same_as<std::string>;
 	{ a.decode(bytes) } -> std::same_as<typename A::state>;
@@ -1126,9 +1130,10 @@ private:
 		}
 		verdict v;
 		if (phase_ == phase::strata) {
-			// 2. The strata write: a retryable answer repeats only this.
-			if (auto t = app_->transaction(state_, view)) {
-				const auto r = write(*t, e.index, e.term, v);
+			// 2. The strata write: a retryable answer repeats only this, filling the transaction again.
+			tx_.clear();
+			if (app_->transaction(state_, view, tx_)) {
+				const auto r = write(tx_, e.index, e.term, v);
 				if (r != step::done) { return r; }
 			}
 			phase_ = phase::effects;
@@ -2285,6 +2290,7 @@ private:
 	file_set files_;
 	App* app_;
 	task::scheduler_ref chore_;
+	transaction tx_;  // the chore's: each entry's strata write, refilled (document-views.md)
 
 	// The chore's alone; the index is borrowed (D169).
 	index_type* ix_;
