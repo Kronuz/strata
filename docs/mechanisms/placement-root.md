@@ -18,6 +18,7 @@ One strata index holds every record. A key is a tag byte and the record's name:
 
 | Key | Record | Value |
 |---|---|---|
+| `A` + alias, 1 to `max_alias` B | an alias: the application's key for a node (Xapiand's pin and name index) | the node id |
 | `D` | the directory | next node id, the application's attributes |
 | `G` | the group counter | next group id |
 | `L` + id, 8 B big-endian | a node's load | groups (memberships, witnesses included), preferred leaderships |
@@ -31,6 +32,13 @@ One strata index holds every record. A key is a tag byte and the record's name:
   each `/` as byte 0: `twitter` and `twitter/user` are `Ptwitter` and `Ptwitter\0user`, two
   records. Names starting with `.` are records like any other; whether a listing shows them is the
   scan's rule.
+- **Aliases.** An alias is 1 to `max_alias` bytes (the key limit less the tag) the application
+  chooses, and the application keeps them: it writes, moves and erases its aliases in the
+  commands that change the records they name; no strata command (`add_node`, `update_node`,
+  `remove_node`, `drain`) writes one. `view::alias(a)` is one key read, so an application finds a
+  node by its key in O(log N) instead of scanning `[nodes_begin(), nodes_end())`. Every alias is
+  in `[aliases_begin(), aliases_end())` = `["A", "B")`. Xapiand's use:
+  `docs/mechanisms/root-pin-index.md` in its repository.
 - **Order.** Keys sort as bytes and names hold no NUL, so namespace keys sort in path order, name
   by name: `twitter` < `twitter/user` < `twitter/user/a` < `twitter-a`. Every one is in
   `[namespaces_begin(), namespaces_end())` = `["P", "Q")`, and the subtree under `p` (its

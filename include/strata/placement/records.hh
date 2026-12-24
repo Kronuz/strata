@@ -2,6 +2,7 @@
 // cluster-membership M1 and M5; docs/mechanisms/placement-root.md). One strata index of the
 // document layout holds them, each a key and a stored value:
 //
+//   "A" + bytes          an alias: the application's key for a node, its node id
 //   "D"                  directory: the next node id, the application's attributes
 //   "G"                  the next group id
 //   "L" + id (8 B, BE)   a node's load: groups and preferred leaderships
@@ -56,6 +57,7 @@ static_assert(record_window.ordered());
 // --- keys --------------------------------------------------------------------------------
 
 namespace tag {
+inline constexpr char alias = 'A';
 inline constexpr char directory = 'D';
 inline constexpr char groups = 'G';
 inline constexpr char load = 'L';
@@ -109,6 +111,15 @@ inline std::string load_key(node_id id) { return detail::id_key(tag::load, id); 
 inline std::optional<node_id> node_of(std::string_view key) { return detail::id_of(tag::node, key); }
 inline std::optional<node_id> load_of(std::string_view key) { return detail::id_of(tag::load, key); }
 
+// An alias's key: the tag, then 1 to max_alias bytes the application chooses (a node's pin or
+// name, say); the application writes and erases its aliases, none of strata's commands does.
+inline constexpr std::size_t max_alias = format::max_term_bytes - 1;
+inline std::string alias_key(std::string_view alias) { return std::string(1, tag::alias).append(alias); }
+inline std::optional<std::string_view> alias_of(std::string_view key) {
+	if (key.size() < 2 || key.size() > 1 + max_alias || key[0] != tag::alias) { return std::nullopt; }
+	return key.substr(1);
+}
+
 // A namespace's key: the tag, then the path with each `/` stored as byte 0. Names hold no NUL,
 // so keys sort in path order, name by name (`twitter` < `twitter/user` < `twitter-a`), and the
 // subtree under `p` is the range [subtree_begin(p), subtree_end(p)) right after `p`'s own key.
@@ -152,6 +163,8 @@ inline std::string subtree_end(std::string_view path) { return namespace_key(pat
 // Every namespace key is in [namespaces_begin, namespaces_end).
 inline std::string namespaces_begin() { return std::string(1, tag::path); }
 inline std::string namespaces_end() { return std::string(1, char(tag::path + 1)); }
+inline std::string aliases_begin() { return std::string(1, tag::alias); }
+inline std::string aliases_end() { return std::string(1, char(tag::alias + 1)); }
 inline std::string nodes_begin() { return std::string(1, tag::node); }
 inline std::string nodes_end() { return std::string(1, char(tag::node + 1)); }
 inline std::string loads_begin() { return std::string(1, tag::load); }
@@ -197,6 +210,12 @@ struct leave_record {
 	std::uint64_t incarnation = 1;
 	std::string path;
 	bool operator==(const leave_record&) const = default;
+};
+
+// An alias: the node its key names, nonzero.
+struct alias_record {
+	node_id node = 0;
+	bool operator==(const alias_record&) const = default;
 };
 
 // The fixed bytes of a command holding one leave row's put, at their widest: format, count, the
@@ -443,6 +462,21 @@ inline namespace_record decode_namespace(std::string_view in) {
 	return ns;
 }
 
+inline std::string encode(const alias_record& a) {
+	std::string out(1, char(record_format));
+	codec::put(out, a.node);
+	return out;
+}
+inline alias_record decode_alias(std::string_view in) {
+	codec::reader r{in, "alias record"};
+	r.format();
+	alias_record a;
+	a.node = r.number();
+	if (a.node == 0) { r.fail("node 0"); }
+	r.end();
+	return a;
+}
+
 inline std::string encode(const leave_record& l) {
 	std::string out(1, char(record_format));
 	out.push_back(char(l.kind));
@@ -482,6 +516,8 @@ inline bool valid_record(std::string_view key, std::string_view value) {
 			decode_namespace(value);
 		} else if (leave_of(key)) {
 			decode_leave(value);
+		} else if (alias_of(key)) {
+			decode_alias(value);
 		} else {
 			return false;
 		}
@@ -518,7 +554,7 @@ static_assert(command_window.ordered());
 // Whether a key's first byte names a record family this build knows; another family is a later
 // release's (unsupported), never a malformed key.
 inline bool known_family(std::string_view key) {
-	constexpr char families[] = {tag::directory, tag::groups, tag::load, tag::node, tag::path, tag::settings, tag::leave};
+	constexpr char families[] = {tag::alias, tag::directory, tag::groups, tag::load, tag::node, tag::path, tag::settings, tag::leave};
 	return !key.empty() && std::string_view(families, sizeof families).find(key[0]) != std::string_view::npos;
 }
 
@@ -578,7 +614,7 @@ inline command decode_command(std::string_view in) {
 		if (w.kind == write::put) {
 			w.value = r.bytes();
 			if (!valid_record(w.key, w.value)) { r.fail("a record its key does not accept"); }
-		} else if (!(node_of(w.key) || load_of(w.key) || path_of(w.key) || leave_of(w.key))) {
+		} else if (!(node_of(w.key) || load_of(w.key) || path_of(w.key) || leave_of(w.key) || alias_of(w.key))) {
 			r.fail("an erase of a counter or not a root key");  // ids are never reused (M1)
 		}
 	}
