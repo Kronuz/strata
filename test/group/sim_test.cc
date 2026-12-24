@@ -86,6 +86,7 @@ timeline states_of(const std::map<std::uint64_t, blob::app::seen_entry>& log, st
 	auto ix = blob::index_type::create(io, o, {'s', 'i', 'm'});
 	blob::app app;
 	blob::state s;
+	blob::transaction t;
 	mem_files files;
 	timeline out;
 	for (const auto& k : keys) { out[key_id(k)].push_back({0, reading{}}); }
@@ -93,7 +94,7 @@ timeline states_of(const std::map<std::uint64_t, blob::app::seen_entry>& log, st
 		const auto& e = log.at(i);
 		const sg::entry view{i, e.term, e.kind, e.command};
 		app.effects(s, view, files);
-		if (auto t = app.transaction(s, view)) { ix.apply(*t, strata::files::position{i, 1}); }
+		if (t.clear(); app.transaction(s, view, t)) { ix.apply(t, strata::files::position{i, 1}); }
 		app.advance(s, view);
 		if (e.kind != cs::EntryKind::Command) { continue; }
 		const auto f = blob::fields(e.command);

@@ -41,6 +41,7 @@ struct root {
 	fl::filesystem fs;
 	fl::io io{fs};
 	sp::index_type ix = make(io);
+	sp::root app;
 	std::uint64_t at = 0;
 	static sp::index_type make(fl::io& io) {
 		strata::basic_index_options<strata::document_layout> o;
@@ -49,8 +50,9 @@ struct root {
 	}
 	strata::verdict::outcome apply(const std::string& command) {
 		++at;
-		const auto t = sp::root{}.transaction({}, sg::entry{at, 1, cs::EntryKind::Command, command});
-		return ix.apply(*t, strata::files::position{at, 1}).result;
+		sp::index_type::transaction t;
+		(void)app.transaction({}, sg::entry{at, 1, cs::EntryKind::Command, command}, t);
+		return ix.apply(t, strata::files::position{at, 1}).result;
 	}
 	void run(const sg::prepared& p, const char* what) {
 		require(!p.refused, what);

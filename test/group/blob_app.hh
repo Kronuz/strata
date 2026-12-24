@@ -10,11 +10,15 @@
 #include "strata/group/group.hh"
 #include "strata/group/submit.hh"
 
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,8 +43,18 @@ struct state {
 
 inline std::string volume_name(std::uint64_t n) { return "vol-" + std::to_string(n); }
 inline std::string staging_name(std::uint64_t id) { return "up-" + std::to_string(id); }
+// A record's locator, "volume:offset:length", into `out`; its length. Writing one allocates nothing.
+using locator_chars = std::array<char, 3 * 20 + 2>;
+inline std::size_t put_locator(locator_chars& out, std::uint64_t volume, std::uint64_t offset, std::uint64_t length) {
+	char* at = std::to_chars(out.data(), out.data() + out.size(), volume).ptr;
+	*at++ = ':';
+	at = std::to_chars(at, out.data() + out.size(), offset).ptr;
+	*at++ = ':';
+	return std::size_t(std::to_chars(at, out.data() + out.size(), length).ptr - out.data());
+}
 inline std::string locator(std::uint64_t volume, std::uint64_t offset, std::uint64_t length) {
-	return std::to_string(volume) + ":" + std::to_string(offset) + ":" + std::to_string(length);
+	locator_chars c;
+	return std::string(c.data(), put_locator(c, volume, offset, length));
 }
 
 // Commands: fields joined by '|' (values never hold one).
@@ -53,16 +67,28 @@ inline std::string locator(std::uint64_t volume, std::uint64_t offset, std::uint
 //   I|key                a document strata finds invalid (its key differs from the operation's)
 // Requests the leader prepares (`prepare`), never in the log:
 //   M|key|value          merge: a put at the version the leader predicts (its expectation)
-inline std::vector<std::string_view> fields(std::string_view c) {
-	std::vector<std::string_view> out;
-	for (std::size_t at = 0;;) {
-		const auto bar = c.find('|', at);
-		out.push_back(c.substr(at, bar == std::string_view::npos ? std::string_view::npos : bar - at));
+// A command's fields, views of it: at most four, the ones it lacks empty. Splitting allocates nothing.
+struct field_list {
+	std::array<std::string_view, 4> at{};
+	std::size_t n = 0;
+	std::size_t size() const noexcept { return n; }
+	std::string_view operator[](std::size_t i) const noexcept { return at[i]; }
+};
+inline field_list fields(std::string_view c) {
+	field_list out;
+	for (std::size_t from = 0;;) {
+		if (out.n == out.at.size()) { throw std::invalid_argument("blob: a command of more than four fields"); }
+		const auto bar = c.find('|', from);
+		out.at[out.n++] = c.substr(from, bar == std::string_view::npos ? std::string_view::npos : bar - from);
 		if (bar == std::string_view::npos) { return out; }
-		at = bar + 1;
+		from = bar + 1;
 	}
 }
-inline std::uint64_t number(std::string_view s) { return std::stoull(std::string(s)); }
+inline std::uint64_t number(std::string_view s) {
+	std::uint64_t v = 0;
+	if (const auto r = std::from_chars(s.data(), s.data() + s.size(), v); r.ec != std::errc{} || r.ptr != s.data() + s.size()) { throw std::invalid_argument("blob: a number"); }
+	return v;
+}
 
 struct app {
 	using layout = strata::document_layout;
@@ -81,6 +107,8 @@ struct app {
 	std::function<void(const strata::group::entry&)> after_effects;
 	// Called as apply asks for an entry's strata write, at each attempt: a test holds apply there.
 	std::function<void(const strata::group::entry&)> before_write;
+	// Called once the write is filled, at each attempt: the transaction, and whether it writes.
+	std::function<void(const strata::group::entry&, const blob::transaction&, bool)> wrote;
 
 	// The bytes a put or final pushes, from the starting state.
 	template <class Files>
@@ -122,43 +150,54 @@ struct app {
 		if (after_effects) { after_effects(e); }
 	}
 
-	// Qualified: the member's own name would change the unqualified one's meaning (GCC).
-	std::optional<blob::transaction> transaction(const state& s, const strata::group::entry& e) const {
+	// Qualified: the member's own name would change the unqualified one's meaning (GCC). Its views
+	// are the entry's bytes, and the bytes it makes are in the transaction's storage.
+	bool transaction(const state& s, const strata::group::entry& e, blob::transaction& t) const {
 		if (before_write) { before_write(e); }
-		if (e.kind != kronuz::consensus::EntryKind::Command) { return std::nullopt; }
+		const bool writes = fill(s, e, t);
+		if (wrote) { wrote(e, t, writes); }
+		return writes;
+	}
+	// The write itself, allocating nothing beyond what `t` grows.
+	bool fill(const state& s, const strata::group::entry& e, blob::transaction& t) const {
+		if (e.kind != kronuz::consensus::EntryKind::Command) { return false; }
 		auto f = fields(e.command);
 		operation o;
 		if (f[0] == "P" || f[0] == "C" || f[0] == "F") {
 			std::uint64_t length = 0;
-			std::string key;
+			std::string_view key;
 			if (f[0] == "F") {
 				auto it = s.uploads.find(number(f[1]));
-				if (it == s.uploads.end() || it->second.term < e.term) { return std::nullopt; }
+				if (it == s.uploads.end() || it->second.term < e.term) { return false; }
 				length = it->second.length;
-				key = std::string(f[2]);
+				key = f[2];
 			} else {
 				length = f[2].size();
-				key = std::string(f[1]);
+				key = f[1];
 			}
 			o.type = operation::replace_key;
 			o.key = key;
 			o.doc.key = key;
-			o.doc.stored = locator(s.volume, s.length, length);
+			locator_chars c;
+			o.doc.stored = t.storage.copy({c.data(), put_locator(c, s.volume, s.length, length)});
 			if (f[0] == "C") { o.expected_version = number(f[3]); }
 		} else if (f[0] == "D") {
 			o.type = operation::delete_key;
-			o.key = std::string(f[1]);
+			o.key = f[1];
 		} else if (f[0] == "I") {
 			o.type = operation::replace_key;
-			o.key = std::string(f[1]);
-			o.doc.key = std::string(f[1]) + "!";
+			o.key = f[1];
+			const std::string_view k = f[1];
+			char* at = static_cast<char*>(t.storage.take(k.size() + 1));
+			std::copy(k.begin(), k.end(), at);
+			at[k.size()] = '!';
+			o.doc.key = {at, k.size() + 1};
 			o.doc.stored = "-";
 		} else {
-			return std::nullopt;
+			return false;
 		}
-		index_type::transaction t;
 		t.ops.push_back(std::move(o));
-		return t;
+		return true;
 	}
 
 	// The state moves whatever strata answered (D3): the next locator depends on it.

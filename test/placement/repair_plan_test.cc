@@ -232,6 +232,7 @@ struct root_index {
 	fl::filesystem fs;
 	fl::io io{fs};
 	sp::index_type ix = make(io);
+	sp::root app;
 	std::uint64_t at = 0;
 	static sp::index_type make(fl::io& io) {
 		strata::basic_index_options<strata::document_layout> o;
@@ -242,8 +243,8 @@ struct root_index {
 		if (p.refused) { return false; }
 		++at;
 		const sg::entry e{at, 1, cs::EntryKind::Command, p.command};
-		auto t = sp::root{}.transaction({}, e);
-		return t && ix.apply(*t, strata::files::position{at, 1}).result == strata::verdict::accepted;
+		sp::index_type::transaction t;
+		return app.transaction({}, e, t) && ix.apply(t, strata::files::position{at, 1}).result == strata::verdict::accepted;
 	}
 };
 void setting_from_root() {

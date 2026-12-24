@@ -78,13 +78,14 @@ inline digest replay(const std::map<std::uint64_t, blob::app::seen_entry>& log, 
 	auto ix = blob::index_type::create(io, o, {'r', 'e', 'f'});
 	blob::app app;
 	blob::state s;
+	blob::transaction t;
 	mem_files files;
 	for (std::uint64_t i = 1; i <= through; ++i) {
 		const auto& e = log.at(i);
 		const sg::entry view{i, e.term, e.kind, e.command};
 		app.effects(s, view, files);
-		if (auto t = app.transaction(s, view)) {
-			const auto v = ix.apply(*t, strata::files::position{i, 1});
+		if (t.clear(); app.transaction(s, view, t)) {
+			const auto v = ix.apply(t, strata::files::position{i, 1});
 			if (verdicts) { (*verdicts)[i] = v.result; }
 		}
 		app.advance(s, view);

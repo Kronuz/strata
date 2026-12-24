@@ -418,9 +418,10 @@ struct replica {
 	bool apply(const std::string& command) {
 		++at;
 		const sg::entry e{at, 1, kronuz::consensus::EntryKind::Command, command};
-		const auto t = app.transaction(state, e);
+		sp::index_type::transaction t;
+		const bool writes = app.transaction(state, e, t);
 		app.advance(state, e);
-		return t && ix->apply(*t, strata::files::position{at, 1}).result == strata::verdict::accepted;
+		return writes && ix->apply(t, strata::files::position{at, 1}).result == strata::verdict::accepted;
 	}
 	// The bundle's two halves, the index's commit and the state's bytes, and a start from them.
 	void snapshot() {

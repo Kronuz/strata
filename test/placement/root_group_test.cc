@@ -36,11 +36,12 @@ std::map<std::string, std::pair<std::uint64_t, std::string>> replay(const std::m
 	o.keyed = true;
 	auto ix = sp::index_type::create(io, o, {'r', 'e', 'f'});
 	sp::root app;
+	sp::index_type::transaction t;
 	sp::root::state s;
 	for (std::uint64_t i = 1; i <= through; ++i) {
 		const auto& e = log.at(i);
 		const sg::entry view{i, e.term, e.kind, e.command};
-		if (auto t = app.transaction(s, view)) { ix.apply(*t, strata::files::position{i, 1}); }
+		if (t.clear(); app.transaction(s, view, t)) { ix.apply(t, strata::files::position{i, 1}); }
 	}
 	return records(ix);
 }

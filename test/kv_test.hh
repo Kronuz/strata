@@ -12,8 +12,10 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,37 +40,45 @@ inline std::array<char, 16> uuid_of(const char* name) {
 	return id;
 }
 
-inline document doc(const std::string& key, const std::string& body) {
+// The helpers' bytes, kept for the process: an operation's views are borrowed until apply returns,
+// and these outlive every transaction a test builds from them.
+inline std::string_view kept(std::string_view s) {
+	static std::mutex mu;
+	static view_storage bytes(std::size_t(1) << 20);
+	const std::lock_guard lock(mu);
+	return bytes.copy(s);
+}
+inline document doc(std::string_view key, std::string_view body) {
 	document d;
-	d.key = key;
-	d.stored = body;
+	d.key = kept(key);
+	d.stored = kept(body);
 	return d;
 }
-inline operation add(const std::string& key, const std::string& body) {
+inline operation add(std::string_view key, std::string_view body) {
 	operation o;
 	o.type = operation::add;
 	o.doc = doc(key, body);
 	return o;
 }
-inline operation replace(const std::string& key, const std::string& body, std::optional<std::uint64_t> expected = std::nullopt) {
+inline operation replace(std::string_view key, std::string_view body, std::optional<std::uint64_t> expected = std::nullopt) {
 	operation o;
 	o.type = operation::replace_key;
-	o.key = key;
 	o.doc = doc(key, body);
+	o.key = o.doc.key;
 	o.expected_version = expected;
 	return o;
 }
-inline operation erase(const std::string& key) {
+inline operation erase(std::string_view key) {
 	operation o;
 	o.type = operation::delete_key;
-	o.key = key;
+	o.key = kept(key);
 	return o;
 }
-inline operation set_meta(const std::string& key, const std::string& value) {
+inline operation set_meta(std::string_view key, std::string_view value) {
 	operation o;
 	o.type = operation::set_meta;
-	o.meta_key = key;
-	o.meta_value = value;
+	o.meta_key = kept(key);
+	o.meta_value = kept(value);
 	return o;
 }
 inline transaction tx(std::vector<operation> ops) {

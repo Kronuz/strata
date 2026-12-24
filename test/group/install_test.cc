@@ -78,6 +78,7 @@ struct replica {
 	std::optional<sg::file_set> files;
 	blob::app app;
 	blob::state s;
+	blob::transaction t;
 	std::uint64_t applied = 0;
 	strata::files::position head{};
 
@@ -90,7 +91,7 @@ struct replica {
 			const auto& e = the_log.at(i);
 			const sg::entry view{i, e.term, e.kind, e.command};
 			app.effects(s, view, *files);
-			if (auto t = app.transaction(s, view)) { ix->apply(*t, strata::files::position{i, 1}); }
+			if (t.clear(); app.transaction(s, view, t)) { ix->apply(t, strata::files::position{i, 1}); }
 			app.advance(s, view);
 			applied = i;
 		}

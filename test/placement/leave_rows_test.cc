@@ -65,6 +65,7 @@ struct direct {
 	fl::filesystem fs;
 	fl::io io{fs};
 	sp::index_type ix = make(io);
+	sp::root app;
 	std::uint64_t at = 0;
 	static sp::index_type make(fl::io& io) {
 		strata::basic_index_options<strata::document_layout> o;
@@ -75,8 +76,9 @@ struct direct {
 		if (p.refused) { return {false, p.refused->result, p.refused->current_version, 0}; }
 		++at;
 		const sg::entry e{at, 1, cs::EntryKind::Command, p.command};
-		const auto t = sp::root{}.transaction({}, e);
-		const auto v = ix.apply(*t, strata::files::position{at, 1});
+		sp::index_type::transaction t;
+		(void)app.transaction({}, e, t);
+		const auto v = ix.apply(t, strata::files::position{at, 1});
 		return {true, v.result, v.current_version, p.command.size()};
 	}
 	template <class F>

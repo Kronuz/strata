@@ -87,8 +87,8 @@ static std::uint64_t build(fl::io& io, const std::vector<std::vector<std::uint32
 		for (std::uint32_t id : ids) {
 			index_t::operation o;
 			o.type = index_t::operation::add;
-			o.doc.key = "k" + std::to_string(n++);
-			o.doc.stored = id_bytes(id);
+			o.doc.key = t.storage.copy("k" + std::to_string(n++));
+			o.doc.stored = t.storage.copy(id_bytes(id));
 			t.ops.push_back(std::move(o));
 		}
 		CHECK(ix.apply(t, {}).result == verdict::accepted);
@@ -168,8 +168,8 @@ static void own_segments() {
 	index_t::operation o;
 	o.type = index_t::operation::add;
 	o.doc.key = "k";
-	o.doc.stored = id_bytes(0);
-	t.ops = {o};
+	o.doc.stored = t.storage.copy(id_bytes(0));
+	t.ops.push_back(o);
 	CHECK(ix.apply(t, {}).result == verdict::accepted);
 	ix.refresh();
 	ix.commit();
@@ -300,8 +300,8 @@ static void install_refused(bool eager) {
 		index_t::operation o;
 		o.type = index_t::operation::add;
 		o.doc.key = "mine";
-		o.doc.stored = id_bytes(0);
-		t.ops = {o};
+		o.doc.stored = t.storage.copy(id_bytes(0));
+		t.ops.push_back(o);
 		CHECK(ix.apply(t, {}).result == verdict::accepted);
 		ix.refresh();
 		ix.commit();
