@@ -3,7 +3,7 @@
 set(placement_root_dir "${CMAKE_CURRENT_SOURCE_DIR}/test/placement")
 add_executable(placement_root_records_test "${placement_root_dir}/root_records_test.cc")
 target_link_libraries(placement_root_records_test PRIVATE strata::placement)
-add_test(NAME placement_root_records COMMAND placement_root_records_test)
+add_test(NAME placement_root_records COMMAND placement_root_records_test "${placement_root_dir}/root_corpus")
 add_executable(placement_root_placement_test "${placement_root_dir}/root_placement_test.cc")
 target_link_libraries(placement_root_placement_test PRIVATE strata::placement)
 add_test(NAME placement_root_placement COMMAND placement_root_placement_test)

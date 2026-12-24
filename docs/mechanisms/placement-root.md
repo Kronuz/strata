@@ -98,8 +98,10 @@ empty alias, one past `max_alias` and an alias put whose value is not an alias r
 first byte is none of the eight families above is a later release's (`unsupported_record`), so the
 group fences at it rather than skip it (compatibility.md F8). Tests:
 `test/placement/root_records_test.cc` (the alias command's bytes, the corpus seeds
-`command-put-alias` and `command-erase-alias`, the refusals, and node and alias commands applied,
-snapshotted and replayed to the same records).
+`command-put-alias` and `command-erase-alias`, read from the corpus directory its ctest passes, the
+refusals, and node and alias commands applied, snapshotted and replayed to the same records). The
+`max_alias` boundary is checked on keys of 2^32-1 and 2^32 bytes viewed over a private anonymous
+mapping whose first page alone is written, so the test never allocates them.
 
 ## Placement
 

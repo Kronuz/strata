@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include <sys/mman.h>
+
 namespace {
 
 namespace sp = strata::placement;
@@ -49,6 +51,32 @@ std::string hex(std::string_view s) {
 	}
 	return out;
 }
+// A key of `size` bytes, the alias tag then zeros, over a private anonymous mapping whose first
+// page alone is written: the max_alias boundary checked without allocating 4 GiB.
+class sparse_alias {
+public:
+	explicit sparse_alias(std::size_t size) : size_(size) {
+		int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+		flags |= MAP_NORESERVE;
+#endif
+		void* p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+		if (p == MAP_FAILED) { return; }
+		data_ = static_cast<char*>(p);
+		data_[0] = sp::tag::alias;
+	}
+	~sparse_alias() {
+		if (data_) { ::munmap(data_, size_); }
+	}
+	sparse_alias(const sparse_alias&) = delete;
+	sparse_alias& operator=(const sparse_alias&) = delete;
+	explicit operator bool() const { return data_ != nullptr; }
+	std::string_view view() const { return {data_, size_}; }
+
+private:
+	char* data_ = nullptr;
+	std::size_t size_;
+};
 template <class F>
 bool refuses(F decode, std::string_view in) {
 	try {
@@ -124,19 +152,16 @@ void fixtures() {
 	check(sp::valid_record(lk, sp::encode(sp::leave_record{})) == false && sp::valid_record(lk, sp::encode(sp::leave_record{sp::leave_kind::dropped, 1, "a"})), "a leave key takes a leave record");
 	fixture("alias", sp::alias_record{300}, bytes({1, 0xac, 0x02}), sp::decode_alias);
 	check(sp::alias_key("pk") == "Apk" && sp::alias_of("Apk") == std::optional<std::string_view>("pk"), "an alias key is the tag and the application's bytes");
-	check(!sp::alias_of("A") && !sp::alias_of(sp::node_key(1)) && sp::alias_of(sp::alias_key(std::string(sp::max_alias, 'x'))) &&
-			  !sp::alias_of(sp::alias_key(std::string(sp::max_alias + 1, 'x'))),
-		"alias_of refuses an empty alias, another tag and one past max_alias");
-	check(sp::aliases_begin() <= sp::alias_key(std::string(1, '\0')) && sp::alias_key(std::string(sp::max_alias, '\xff')) < sp::aliases_end(), "every alias is in [aliases_begin, aliases_end)");
+	check(!sp::alias_of("A") && !sp::alias_of(sp::node_key(1)), "alias_of refuses an empty alias and another tag");
+	check(sp::aliases_begin() <= sp::alias_key(std::string(1, '\0')) && sp::alias_key(std::string(1 << 16, '\xff')) < sp::aliases_end(), "every alias is in [aliases_begin, aliases_end)");
 	check(sp::valid_record(sp::alias_key("n"), sp::encode(sp::alias_record{7})) && !sp::valid_record(sp::alias_key("n"), sp::encode(sp::load_record{})), "an alias key takes an alias record");
 	sp::command ac{{{sp::write::put, sp::alias_key("pk"), 0, sp::encode(sp::alias_record{7})}, {sp::write::erase, sp::alias_key("n"), 2, ""}}};
 	fixture("alias command", ac, bytes({1, 2, 1, 3, 'A', 'p', 'k', 1, 0, 2, 1, 7, 2, 2, 'A', 'n', 1, 2}), sp::decode_command);
 }
 
-// A seed of root_fuzz.cc's corpus: its first byte picks the decoder. The corpus is beside this
-// source (__FILE__ is relative to the build directory, ctest's working directory, when relative)
-// or the directory `root_records_test CORPUS` names.
-std::filesystem::path corpus_dir = std::filesystem::path(__FILE__).parent_path() / "root_corpus";
+// A seed of root_fuzz.cc's corpus, in the directory `root_records_test CORPUS` names: its first
+// byte picks the decoder.
+std::filesystem::path corpus_dir;
 std::string seed(const char* name) {
 	std::ifstream in(corpus_dir / name, std::ios::binary);
 	check(bool(in), "corpus seed " + (corpus_dir / name).string() + " opens");
@@ -310,11 +335,19 @@ void rules() {
 	check(refuses(cmd, bytes({1, 1, 2, 4, 'A', 'p', 'k'})), "an alias key cut short of its length");
 	check(refuses(cmd, bytes({1, 1, 1, 3, 'A', 'p', 'k', 0, 2, 1})), "an alias record cut short of its length");
 	const auto alias1 = sp::encode(sp::alias_record{1});
-	const auto longest = sp::alias_key(std::string(sp::max_alias, 'x')), past = sp::alias_key(std::string(sp::max_alias + 1, 'x'));
-	check(longest.size() == strata::format::max_term_bytes, "the longest alias key is the term limit");
-	check(!refuses(cmd, sp::encode(sp::command{{put(longest, alias1)}})) && !refuses(cmd, sp::encode(sp::command{{erase(longest)}})), "an alias of max_alias bytes is put and erased");
-	check(refuses(cmd, sp::encode(sp::command{{put(past, alias1)}})), "a put of an alias past max_alias");
-	check(refuses(cmd, sp::encode(sp::command{{erase(past)}})), "an erase of an alias past max_alias");
+	// The max_alias boundary, on keys never materialized: the decoder's own checks, valid_record
+	// for a put and alias_of for an erase, over keys of max_term_bytes and one byte more.
+	check(1 + sp::max_alias == strata::format::max_term_bytes, "the longest alias key is the term limit");
+	const sparse_alias longest(1 + sp::max_alias), past(2 + sp::max_alias);
+	if (check(longest && past, "the boundary keys map")) {
+		const auto lk = longest.view(), pk = past.view();
+		const auto a = sp::alias_of(lk);
+		check(sp::known_family(lk) && sp::known_family(pk), "both boundary keys are of the alias family");
+		check(a && a->data() == lk.data() + 1 && a->size() == sp::max_alias, "alias_of keeps an alias of max_alias bytes (an erase)");
+		check(sp::valid_record(lk, alias1), "an alias of max_alias bytes takes its record (a put)");
+		check(!sp::alias_of(pk), "alias_of refuses an alias past max_alias (an erase)");
+		check(!sp::valid_record(pk, alias1), "an alias past max_alias takes no record (a put)");
+	}
 	// Every first byte but the eight families is a later release's: unsupported, put or erase.
 	std::size_t unknown = 0;
 	for (int b = 0; b < 256; ++b) {
@@ -555,7 +588,11 @@ void paths() {
 }  // namespace
 
 int main(int argc, char** argv) {
-	if (argc > 1) { corpus_dir = argv[1]; }
+	if (argc != 2) {
+		std::fprintf(stderr, "FAIL: usage: %s CORPUS_DIR (test/placement/root_corpus)\n", argv[0]);
+		return 2;
+	}
+	corpus_dir = argv[1];
 	fixtures();
 	attributes();
 	attributes_corruption();
