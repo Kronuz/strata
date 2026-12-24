@@ -55,15 +55,17 @@ inputs build(const shape& sh, std::size_t per_segment, std::uint64_t seed) {
 		for (std::size_t i = 0; i < per_segment; ++i) {
 			char k[24];
 			std::snprintf(k, sizeof k, "Q%07zu", i * 3 + std::size_t(s));  // interleaved across the segments
+			const std::string v = value_of(r, sh.sizes[(i + std::size_t(s)) % sh.sizes.size()], sh.random);
 			document d;
-			d.stored = value_of(r, sh.sizes[(i + std::size_t(s)) % sh.sizes.size()], sh.random);
+			d.stored = v;
 			in.stored_bytes += d.stored.size();
 			w.add({docid++, std::uint64_t(s) + 1, k}, d, false);
 			if (r() % 9 == 0) { dead.push_back(i); }
 		}
 		for (int j = 0; j < 5; ++j) {
+			const std::string v = value_of(r, 100 + std::size_t(j), sh.random);
 			document d;
-			d.stored = value_of(r, 100 + std::size_t(j), sh.random);
+			d.stored = v;
 			w.add({docid++, 0, {}}, d, false);
 		}
 		in.files.push_back(w.flush({}));
@@ -172,8 +174,9 @@ static void flush_twice() {
 	for (std::uint64_t i = 0; i < 300; ++i) {
 		char k[24];
 		std::snprintf(k, sizeof k, "Q%07llu", static_cast<unsigned long long>(i));
+		const std::string v = value_of(r, 100 + std::size_t(i % 7) * 900, false);
 		document d;
-		d.stored = value_of(r, 100 + std::size_t(i % 7) * 900, false);
+		d.stored = v;
 		w.add({i + 1, 1, k}, d, false);
 	}
 	const std::string a = w.flush({});

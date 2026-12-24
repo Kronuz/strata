@@ -111,9 +111,9 @@ static std::vector<doc_t> records(std::uint64_t seed, std::size_t n) {
 		doc_t d;
 		char k[16];
 		std::snprintf(k, sizeof k, "Q%05u", unsigned(i * 2));
-		d.key = k;
+		d.key = kept(k);
 		static constexpr std::size_t sizes[] = {0, 1, 7, 15, 16, 23, 40, 300, 4096, 9000};
-		d.stored = value_of(r, i % 5 == 0 ? sizes[r() % std::size(sizes)] : r() % 200);
+		d.stored = kept(value_of(r, i % 5 == 0 ? sizes[r() % std::size(sizes)] : r() % 200));
 		out.push_back(std::move(d));
 	}
 	return out;

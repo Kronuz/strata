@@ -26,7 +26,8 @@ using kv_transaction = kv_index::transaction;
 
 static const std::array<char, 16> uuid = {'c', 'o', 'r', 'e', '-', 'k', 'v', '-', 't', 'e', 's', 't', '-', 'u', 'u', 'i'};
 
-static kv_operation put(const std::string& key, const std::string& value, std::optional<std::uint64_t> expected = std::nullopt) {
+// Their operations view the arguments: every caller applies them within its full-expression.
+static kv_operation put(std::string_view key, std::string_view value, std::optional<std::uint64_t> expected = std::nullopt) {
 	kv_operation o;
 	o.type = kv_operation::replace_key;
 	o.key = key;
@@ -35,7 +36,7 @@ static kv_operation put(const std::string& key, const std::string& value, std::o
 	o.expected_version = expected;
 	return o;
 }
-static kv_operation erase(const std::string& key) {
+static kv_operation erase(std::string_view key) {
 	kv_operation o;
 	o.type = kv_operation::delete_key;
 	o.key = key;

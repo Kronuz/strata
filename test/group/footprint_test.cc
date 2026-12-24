@@ -419,7 +419,7 @@ int main(int argc, char** argv) {
 			blob::operation op;
 			op.type = blob::operation::replace_key;
 			op.key = op.doc.key = "a";
-			op.doc.stored = blob::locator(0, 0, 5);
+			op.doc.stored = t.storage.copy(blob::locator(0, 0, 5));
 			t.ops.push_back(op);
 			bare[i].second->apply(t, strata::files::position{1, 1});
 		}

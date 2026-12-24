@@ -77,9 +77,10 @@ static void fill(kv_index& ix, int segments, int docs, std::size_t bytes, std::u
 	int n = first;
 	for (int s = 0; s < segments; ++s) {
 		for (int d = 0; d < docs; ++d) {
+			std::string stored(bytes, '\0');
+			for (auto& c : stored) { c = char(r()); }
 			operation o = replace("Q" + std::to_string(n++), "body");
-			o.doc.stored.resize(bytes);
-			for (auto& c : o.doc.stored) { c = char(r()); }
+			o.doc.stored = stored;
 			CHECK(ix.apply(tx({o}), {}).result == verdict::accepted);
 		}
 		ix.refresh();
@@ -597,9 +598,10 @@ static std::size_t pressure_segments(std::optional<std::uint64_t> divisor, std::
 	CHECK(memory.pressure());
 	std::mt19937_64 r(41);
 	for (int n = 0; n < applies; ++n) {
+		std::string stored(body, '\0');
+		for (auto& c : stored) { c = char(r()); }
 		operation op = replace("Q" + std::to_string(n), "body");
-		op.doc.stored.resize(body);
-		for (auto& c : op.doc.stored) { c = char(r()); }
+		op.doc.stored = stored;
 		CHECK(ix.apply(tx({op}), {}).result == verdict::accepted);
 	}
 	const std::size_t segments = ix.segments().size();
@@ -770,9 +772,10 @@ static void build_cancellation() {
 	std::mt19937_64 r(3);
 	for (int s = 0; s < 2; ++s) {
 		for (int d = 0; d < 200; ++d) {
+			std::string stored(2000, '\0');
+			for (auto& c : stored) { c = char(r()); }  // incompressible: the stored frames dominate the segment
 			operation op = replace("Q" + std::to_string(s * 200 + d), "");
-			op.doc.stored.resize(2000);
-			for (auto& c : op.doc.stored) { c = char(r()); }  // incompressible: the stored frames dominate the segment
+			op.doc.stored = stored;
 			CHECK(ix.apply(tx({op}), {}).result == verdict::accepted);
 		}
 		ix.refresh();

@@ -19,6 +19,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace strata {
@@ -52,20 +53,28 @@ int failures = 0;
 
 constexpr std::array<char, 16> uuid{'p', 'i'};
 
-prospect::operation put(const std::string& key, const std::string& value) {
+// The operations' bytes, kept for the process: an operation's views are borrowed until apply
+// returns, and the transactions built from them are applied later.
+std::string_view kept(std::string_view s) {
+	static std::mutex mu;
+	static strata::view_storage bytes(std::size_t(1) << 20);
+	const std::lock_guard lock(mu);
+	return bytes.copy(s);
+}
+prospect::operation put(std::string_view key, std::string_view value) {
 	prospect::operation op;
 	op.type = prospect::operation::replace_key;
-	op.key = key;
-	op.doc.key = key;
-	op.doc.field().text = value + " w" + std::to_string(value.size() % 7) + " common";
+	op.key = kept(key);
+	op.doc.key = op.key;
+	op.doc.field().text = std::string(value) + " w" + std::to_string(value.size() % 7) + " common";
 	op.doc.field().split_text = true;
-	op.doc.stored = value;
+	op.doc.stored = kept(value);
 	return op;
 }
-prospect::operation erase(const std::string& key) {
+prospect::operation erase(std::string_view key) {
 	prospect::operation op;
 	op.type = prospect::operation::delete_key;
-	op.key = key;
+	op.key = kept(key);
 	return op;
 }
 prospect::transaction tx(std::vector<prospect::operation> ops) {
@@ -256,7 +265,7 @@ void threaded(std::uint64_t seed) {
 		{
 			std::lock_guard l(mu);
 			for (const auto& op : t.ops) {
-				if (!op.doc.key.empty()) { written.insert({op.doc.key, op.doc.stored}); }
+				if (!op.doc.key.empty()) { written.emplace(op.doc.key, op.doc.stored); }
 			}
 		}
 		const strata::verdict a = apply(serial, t, none);

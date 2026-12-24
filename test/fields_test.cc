@@ -58,6 +58,26 @@ struct probe_plugin : stored_plugin {
 	}
 	static std::uint64_t bytes(const part& p) { return p.stored.size(); }
 	static std::uint64_t disk_estimate(const part& p) { return p.stored.size() + p.stored.size() / 16; }
+	static void encode_part(std::string& out, const part& p) {
+		stored_plugin::encode_part(out, p);
+		files::detail::put(out, p.uses.size());
+		for (const auto& u : p.uses) {
+			files::detail::put(out, u.ref.type);
+			files::detail::put(out, u.ref.n);
+			files::detail::put_bytes(out, u.term);
+			files::detail::put_bytes(out, u.intent);
+		}
+	}
+	static void decode_part(files::detail::reader& in, part& p, view_storage& s) {
+		stored_plugin::decode_part(in, p, s);
+		p.uses.resize(in.count(4));
+		for (auto& u : p.uses) {
+			u.ref.type = field_ref::by(in.get());
+			u.ref.n = std::uint32_t(in.get());
+			u.term = in.sized();
+			u.intent = in.sized();
+		}
+	}
 };
 using probe_layout = layout<keys_plugin, probe_plugin>;
 using index_t = basic_index<probe_layout>;
@@ -70,7 +90,7 @@ static const std::array<char, 16> uuid = {'f', 'i', 'e', 'l', 'd', '-', 't', 'a'
 static field_declaration decl(std::string name, field_postings p = field_postings::freqs, bool norms = false, field_role role = field_role::indexed) {
 	return {std::move(name), role, p, norms};
 }
-static operation add_doc(std::vector<probe_plugin::use> uses, const std::string& stored = "x") {
+static operation add_doc(std::vector<probe_plugin::use> uses, std::string_view stored = "x") {
 	operation o;
 	o.type = operation::add;
 	o.doc.stored = stored;
@@ -306,7 +326,7 @@ static void rules() {
 	fl::filesystem fs;
 	fl::io io{fs};
 	auto ix = index_t::create(io, opts(), uuid);
-	auto verdict_of = [&](transaction t) { return run(ix, t).result; };
+	auto verdict_of = [&](const transaction& t) { return run(ix, t).result; };
 	auto with_fields = [](std::vector<field_declaration> f, std::vector<operation> ops = {}) {
 		transaction t;
 		t.fields = std::move(f);
@@ -383,7 +403,7 @@ static void file_and_replicas() {
 		transaction t;
 		t.fields = {decl("f" + std::to_string(i)), decl("f" + std::to_string(i / 2))};
 		t.ops = {add_doc({ref_declared(0, t.fields[0].name)})};
-		log.push_back(t);
+		log.push_back(std::move(t));
 	}
 	std::vector<std::uint64_t> checkpoints;
 	std::vector<std::size_t> sizes;
@@ -584,6 +604,14 @@ struct extra_plugin : stored_plugin {
 	struct part : stored_plugin::part {
 		std::string extra;
 	};
+	static void encode_part(std::string& out, const part& p) {
+		stored_plugin::encode_part(out, p);
+		files::detail::put_bytes(out, p.extra);
+	}
+	static void decode_part(files::detail::reader& in, part& p, view_storage& s) {
+		stored_plugin::decode_part(in, p, s);
+		p.extra = in.sized();
+	}
 	struct builder : stored_builder {
 		static inline std::vector<std::string> seen;
 		void add(ordinal_t o, const doc_fields& f, const part& p) {
@@ -604,7 +632,7 @@ static void own_builder_parts() {
 		extra_index::transaction t;
 		extra_index::operation op;
 		op.type = extra_index::operation::add;
-		op.doc.key = "k" + std::to_string(i);
+		op.doc.key = t.storage.copy("k" + std::to_string(i));
 		op.doc.stored = "v";
 		op.doc.extra = "extra" + std::to_string(i);
 		t.ops.push_back(std::move(op));

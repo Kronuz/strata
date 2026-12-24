@@ -82,8 +82,8 @@ blob::transaction put(std::uint64_t i) {
 	blob::transaction t;
 	blob::operation op;
 	op.type = blob::operation::replace_key;
-	op.key = op.doc.key = "k" + std::to_string(i);
-	op.doc.stored = blob::locator(0, i, 1);
+	op.key = op.doc.key = t.storage.copy("k" + std::to_string(i));
+	op.doc.stored = t.storage.copy(blob::locator(0, i, 1));
 	t.ops.push_back(op);
 	return t;
 }

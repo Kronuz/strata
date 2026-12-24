@@ -26,10 +26,10 @@ struct step {
 	std::size_t merge_to = 0;
 };
 
-static document make_doc(std::mt19937_64& r, const std::string& key) {
+static document make_doc(std::mt19937_64& r, std::string_view key, view_storage& bytes) {
 	document d;
-	d.key = key;
-	d.stored = "doc " + std::to_string(r() % 1000) + std::string(200 + r() % 400, 'x');  // larger than one reclaim step
+	d.key = bytes.copy(key);
+	d.stored = bytes.copy("doc " + std::to_string(r() % 1000) + std::string(200 + r() % 400, 'x'));  // larger than one reclaim step
 	return d;
 }
 
@@ -55,12 +55,13 @@ static std::vector<step> workload(std::uint64_t seed, std::size_t steps) {
 			const std::size_t ops = 1 + r() % 3;
 			for (std::size_t k = 0; k < ops; ++k) {
 				operation o;
+				view_storage& bytes = s.t.storage;
 				switch (r() % 6) {
-				case 0: o.type = operation::add; o.doc = make_doc(r, key()); break;
+				case 0: o.type = operation::add; o.doc = make_doc(r, key(), bytes); break;
 				case 1:
-				case 2: o.type = operation::replace_key; o.key = key(); o.doc = make_doc(r, o.key); break;
-				case 3: o.type = operation::delete_key; o.key = key(); break;
-				case 4: o.type = operation::set_meta; o.meta_key = "m" + std::to_string(r() % 4); o.meta_value = std::string(300, 'v') + std::to_string(r()); break;
+				case 2: o.type = operation::replace_key; o.key = bytes.copy(key()); o.doc = make_doc(r, o.key, bytes); break;
+				case 3: o.type = operation::delete_key; o.key = bytes.copy(key()); break;
+				case 4: o.type = operation::set_meta; o.meta_key = bytes.copy("m" + std::to_string(r() % 4)); o.meta_value = bytes.copy(std::string(300, 'v') + std::to_string(r())); break;
 				default: o.type = operation::delete_docid; o.docid = 1 + r() % 40; break;
 				}
 				s.t.ops.push_back(std::move(o));

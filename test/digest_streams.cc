@@ -60,32 +60,32 @@ static std::string line(std::uint64_t seed, bool keyed) {
 				for (std::size_t k = 1 + r() % 3; k-- > 0;) {
 					operation op;
 					switch (r() % 8) {
-					case 0: op.type = operation::add; op.doc.key = key(); op.doc.stored = body(); break;
+					case 0: op.type = operation::add; op.doc.key = t.storage.copy(key()); op.doc.stored = t.storage.copy(body()); break;
 					case 1:
 					case 2:
 						if (keyed) {
 							op.type = operation::replace_key;
-							op.key = key();
+							op.key = t.storage.copy(key());
 							op.doc.key = op.key;
 						} else {
 							op.type = operation::replace_docid;
 							op.docid = 1 + r() % 60;
 						}
-						op.doc.stored = body();
+						op.doc.stored = t.storage.copy(body());
 						break;
 					case 3:
 						if (keyed) {
 							op.type = operation::delete_key;
-							op.key = key();
+							op.key = t.storage.copy(key());
 						} else {
 							op.type = operation::delete_docid;
 							op.docid = 1 + r() % 60;
 						}
 						break;
 					case 4: op.type = operation::delete_docid; op.docid = 1 + r() % 60; break;
-					case 5: op.type = operation::set_meta; op.meta_key = "m" + std::to_string(r() % 5); op.meta_value = std::to_string(r() % 1000); break;
-					case 6: op.type = operation::delete_meta; op.meta_key = "m" + std::to_string(r() % 5); break;
-					default: op.type = operation::add; op.doc.stored = body(); break;
+					case 5: op.type = operation::set_meta; op.meta_key = t.storage.copy("m" + std::to_string(r() % 5)); op.meta_value = t.storage.copy(std::to_string(r() % 1000)); break;
+					case 6: op.type = operation::delete_meta; op.meta_key = t.storage.copy("m" + std::to_string(r() % 5)); break;
+					default: op.type = operation::add; op.doc.stored = t.storage.copy(body()); break;
 					}
 					t.ops.push_back(std::move(op));
 				}

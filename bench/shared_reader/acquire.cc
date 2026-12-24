@@ -94,11 +94,11 @@ int main(int argc, char** argv) {
 	std::mt19937_64 r(1);
 	for (std::size_t s = 0; s < 3; ++s) {
 		for (std::size_t i = s; i < n; i += 3) {
+			const std::string key = key_of(i), stored(100, char('a' + r() % 26));
 			kv_index::operation op;
 			op.type = kv_index::operation::replace_key;
-			op.key = key_of(i);
-			op.doc.key = op.key;
-			op.doc.stored = std::string(100, char('a' + r() % 26));
+			op.key = op.doc.key = key;
+			op.doc.stored = stored;
 			kv_index::transaction t;
 			t.ops.push_back(std::move(op));
 			ix.apply(t, {});

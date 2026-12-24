@@ -44,14 +44,12 @@ static kv_index::options keyed() {
 	return o;
 }
 
-static transaction one_doc(const std::string& key) {
-	operation o;
-	o.type = operation::replace_key;
-	o.key = key;
-	o.doc.key = key;
-	o.doc.stored = "s";
+static transaction one_doc(std::string_view key) {
 	transaction t;
-	t.ops.push_back(o);
+	operation& o = t.ops.emplace_back();
+	o.type = operation::replace_key;
+	o.key = o.doc.key = t.storage.copy(key);
+	o.doc.stored = "s";
 	return t;
 }
 

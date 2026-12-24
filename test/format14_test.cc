@@ -343,8 +343,9 @@ static void blocks_and_codecs() {
 		for (int i = 0; i < 2000; ++i) {
 			char k[16];
 			std::snprintf(k, sizeof k, "Q%05d", i);
+			const std::string v = value(i);
 			document d;
-			d.stored = value(i);
+			d.stored = v;
 			w.add({std::uint64_t(i + 1), 1, k}, d, false);
 		}
 		return w.flush({});
@@ -471,8 +472,9 @@ static void empty_records() {
 			writer w;
 			w.stored_block = block;
 			w.stored_codec = {format::codec::raw, 0};
+			const std::string body(width, 'x');
 			document d;
-			d.stored.assign(width, 'x');
+			d.stored = body;
 			for (std::size_t i = 0; i < n; ++i) {
 				char k[24];
 				std::snprintf(k, sizeof k, "Q%010zu", i);

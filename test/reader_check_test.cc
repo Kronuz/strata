@@ -75,8 +75,9 @@ static void check_frames(const char* what, std::uint64_t docs, Size&& size) {
 	for (std::uint64_t i = 0; i < docs; ++i) {
 		char k[16];
 		std::snprintf(k, sizeof k, "Q%06llu", static_cast<unsigned long long>(i));
+		const std::string v(size(i), 'v');
 		document d;
-		d.stored = std::string(size(i), 'v');
+		d.stored = v;
 		bytes += d.stored.size();
 		w.add({i + 1, 1, k}, d, false);
 	}
@@ -154,9 +155,10 @@ static std::string overlap_segment_source() {
 	for (int i = 0; i < 40; ++i) {
 		char k[16];
 		std::snprintf(k, sizeof k, "Q%06d", i);
+		const std::string v = "record-" + std::to_string(i) + std::string(40, char('a' + i % 26));
 		basic_document<document_layout> d;
 		d.key = k;
-		d.stored = "record-" + std::to_string(i) + std::string(40, char('a' + i % 26));
+		d.stored = v;
 		w.add({std::uint64_t(i + 1), 1, k}, d, false);
 	}
 	return w.flush({});

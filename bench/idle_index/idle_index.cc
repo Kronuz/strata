@@ -123,9 +123,9 @@ int build(const fs::path& root, std::uint64_t count, std::uint64_t docs, std::ui
 		tx.ops[0].type = kv_index::operation::replace_key;
 		for (std::uint64_t d = 0; d < docs; ++d) {
 			auto& op = tx.ops[0];
-			op.key = key_of(d);
-			op.doc.key = op.key;
-			op.doc.stored.assign(value_of(d, 100));
+			const std::string key = key_of(d), value = value_of(d, 100);
+			op.key = op.doc.key = key;
+			op.doc.stored = value;
 			if (ix.apply(tx, {}).result != verdict::accepted) { std::abort(); }
 			if ((d + 1) % per == 0 && d + 1 < docs) { ix.commit(); }
 		}
@@ -222,7 +222,8 @@ int open_many(const fs::path& root, std::uint64_t count, bool shared, bool query
 		tx.ops.resize(1);
 		tx.ops[0].type = kv_index::operation::set_meta;
 		tx.ops[0].meta_key = "idle_index";
-		tx.ops[0].meta_value = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+		const std::string now = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+		tx.ops[0].meta_value = now;
 		for (std::uint64_t i = 0; i < opened; ++i) {
 			const auto a = clk::now();
 			if (slots[i].ix->apply(tx, {}).result != verdict::accepted) { std::abort(); }

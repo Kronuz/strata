@@ -17,6 +17,13 @@ using kv = std::pair<std::uint64_t, std::uint64_t>;
 
 static const auto uuid = uuid_of("core-index-test");
 
+// `n` random bytes (incompressible), kept for the process.
+static std::string_view random_bytes(std::mt19937_64& r, std::size_t n) {
+	std::string s(n, '\0');
+	for (auto& c : s) { c = char(r()); }
+	return kept(s);
+}
+
 // faultfs's io, but the n-th later open_existing of one name fails once with `error`.
 class flaky_io final : public kronuz::journal::IO {
 public:
@@ -1222,8 +1229,7 @@ int main(int argc, char** argv) {
 		auto ix = kv_index::create(io, keyed, uuid);
 		operation big = add("Qa", "a");
 		std::mt19937_64 r(9);
-		big.doc.stored.resize(20000);
-		for (auto& c : big.doc.stored) { c = char(r()); }  // incompressible
+		big.doc.stored = random_bytes(r, 20000);  // incompressible
 		CHECK(ix.apply(tx({big}), {}).result == verdict::accepted);
 		fs.set_capacity(fs.used() + 100);
 		bool space = false;
@@ -1247,8 +1253,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(10);
 		for (const char* key : {"Qa", "Qb"}) {
 			operation big = add(key, key + 1);  // the body term without the key prefix
-			big.doc.stored.resize(20000);
-			for (auto& c : big.doc.stored) { c = char(r()); }  // incompressible
+			big.doc.stored = random_bytes(r, 20000);  // incompressible
 			CHECK(ix.apply(tx({big}), {}).result == verdict::accepted);
 		}
 		fs.set_capacity(fs.used() + 30000);  // room for one run's segment, not two
@@ -1274,8 +1279,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(10);
 		for (int i = 0; i < 4; ++i) {
 			operation o = add("Q" + std::to_string(i), "body");
-			o.doc.stored.resize(5000);
-			for (auto& c : o.doc.stored) { c = char(r()); }
+			o.doc.stored = random_bytes(r, 5000);
 			CHECK(ix.apply(tx({o}), {}).result == verdict::accepted);
 			if (i != 0) { ix.refresh(); }  // Q0 and Q1 share a segment, so the delete leaves it
 		}
@@ -1402,8 +1406,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(21);
 		auto doc_of = [&](const std::string& key) {
 			operation op = add(key, "body");
-			op.doc.stored.resize(3000);
-			for (auto& c : op.doc.stored) { c = char(r()); }
+			op.doc.stored = random_bytes(r, 3000);
 			return op;
 		};
 		auto other = kv_index::create(other_io, o, uuid);
@@ -1500,8 +1503,7 @@ int main(int argc, char** argv) {
 				operation big;
 				big.type = operation::replace_docid;
 				big.docid = 1ull << 50;
-				big.doc.stored.resize(queued);
-				for (auto& c : big.doc.stored) { c = char(r()); }
+				big.doc.stored = random_bytes(r, queued);
 				ix.apply(tx({big}), {});
 				ix.commit();
 				operation gone;
@@ -1564,8 +1566,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(35);
 		auto record = [&](const std::string& key, std::size_t bytes) {
 			operation op = add(key, "x");
-			op.doc.stored.resize(bytes);
-			for (auto& c : op.doc.stored) { c = char(r()); }
+			op.doc.stored = random_bytes(r, bytes);
 			return op;
 		};
 		auto ix = kv_index::create(io, o, uuid);
@@ -1601,8 +1602,7 @@ int main(int argc, char** argv) {
 			std::mt19937_64 r(43);
 			auto big = [&](const std::string& key, std::size_t bytes) {
 				operation op = add(key, "x");
-				op.doc.stored.resize(bytes);
-				for (auto& c : op.doc.stored) { c = char(r()); }
+				op.doc.stored = random_bytes(r, bytes);
 				return op;
 			};
 			auto ix = kv_index::create(io, o, uuid);
@@ -1630,8 +1630,7 @@ int main(int argc, char** argv) {
 		fs.short_writes(97);
 		std::mt19937_64 r(44);
 		operation op = add("Qa", "x");
-		op.doc.stored.resize(10000);
-		for (auto& c : op.doc.stored) { c = char(r()); }
+		op.doc.stored = random_bytes(r, 10000);
 		CHECK(ix.apply(tx({op}), {}).result == verdict::accepted);
 		std::uint64_t capacity = fs.used() + 3000;
 		int attempts = 0;
@@ -1664,8 +1663,7 @@ int main(int argc, char** argv) {
 		auto ix = kv_index::create(io, keyed, uuid);
 		operation big = add("Qb", "b");
 		std::mt19937_64 r(room);
-		big.doc.stored.resize(2500);
-		for (auto& c : big.doc.stored) { c = char(r()); }  // incompressible
+		big.doc.stored = random_bytes(r, 2500);  // incompressible
 		ix.apply(tx({big, add("Qc", "c")}), {});
 		fs.set_capacity(fs.used() + room);
 		try {
@@ -1694,12 +1692,12 @@ int main(int argc, char** argv) {
 			ix.apply(tx({add("Qa", "a"), add("Qb", "b"), add("Qc", "c")}), {});
 			ix.commit();
 			operation big = add("Qd", "d");
-			big.doc.stored.assign(1500, 'd');
+			big.doc.stored = kept(std::string(1500, 'd'));
 			transaction t = tx({erase("Qa"), replace("Qb", "b2"), big});
 			operation meta;
 			meta.type = operation::set_meta;
 			meta.meta_key = "m";
-			meta.meta_value = std::string(1500, 'm');
+			meta.meta_value = kept(std::string(1500, 'm'));
 			t.ops.push_back(meta);
 			CHECK(ix.apply(t, {}).result == verdict::accepted);
 			bool failed = false;
@@ -1875,8 +1873,8 @@ int main(int argc, char** argv) {
 		for (int k = 0; k < 32; ++k) {
 			operation m;
 			m.type = operation::set_meta;
-			m.meta_key = "schema" + std::to_string(k);
-			m.meta_value = std::string(1024, char('a' + k % 26));
+			m.meta_key = kept("schema" + std::to_string(k));
+			m.meta_value = kept(std::string(1024, char('a' + k % 26)));
 			source.apply(tx({m}), {});
 		}
 		const std::uint64_t cp = source.checkpoint();
@@ -2056,9 +2054,9 @@ int main(int argc, char** argv) {
 	// an unbudgeted index writes for the same input.
 	{
 		auto rich = [](int i) {
-			operation o = replace("Q" + std::to_string(i), "body " + std::to_string(i * 7919));
-			for (int j = 0; j < 100; ++j) { o.doc.stored += " field" + std::to_string((i + 37 * j) % 1000); }
-			return o;
+			std::string body = "body " + std::to_string(i * 7919);
+			for (int j = 0; j < 100; ++j) { body += " field" + std::to_string((i + 37 * j) % 1000); }
+			return replace("Q" + std::to_string(i), body);
 		};
 		auto seg_files = [](const fl::filesystem& fs) {
 			std::map<std::string, std::string> out;
@@ -2227,8 +2225,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(11);
 		auto big = [&](const std::string& key) {
 			operation op = add(key, "body");
-			op.doc.stored.resize(40000);
-			for (auto& c : op.doc.stored) { c = char(r()); }
+			op.doc.stored = random_bytes(r, 40000);
 			return op;
 		};
 		auto ids = [](const kv_index& ix) {
@@ -2510,8 +2507,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(14);
 		auto ix = kv_index::create(io, o, uuid);
 		operation big = add("Qold", "x");
-		big.doc.stored.resize(40000);
-		for (auto& c : big.doc.stored) { c = char(r()); }
+		big.doc.stored = random_bytes(r, 40000);
 		ix.apply(tx({big}), {});
 		ix.commit();
 		ix.apply(tx({erase("Qold")}), {});
@@ -2553,8 +2549,7 @@ int main(int argc, char** argv) {
 		std::mt19937_64 r(15);
 		auto ix = kv_index::create(io, o, uuid);
 		operation big = add("Qold", "x");
-		big.doc.stored.resize(40000);
-		for (auto& c : big.doc.stored) { c = char(r()); }
+		big.doc.stored = random_bytes(r, 40000);
 		ix.apply(tx({big}), {});
 		ix.commit();
 		const auto gone = strata::index_detail::segment_name(ix.segments().at(0).id);

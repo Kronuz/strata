@@ -249,10 +249,9 @@ static void drain_waits() {
 	o.retained_predecessors = 0;
 	std::mt19937_64 r(35);
 	auto record = [&](const std::string& key, std::size_t bytes) {
-		operation op = add(key, "x");
-		op.doc.stored.resize(bytes);
-		for (auto& c : op.doc.stored) { c = char(r()); }
-		return op;
+		std::string body(bytes, '\0');
+		for (auto& c : body) { c = char(r()); }
+		return add(key, body);
 	};
 	std::optional<byte_budget> tight_budget;
 	{
@@ -496,10 +495,9 @@ static void drain_posted() {
 	o.retained_predecessors = 0;
 	std::mt19937_64 r(35);
 	auto record = [&](const std::string& key, std::size_t bytes) {
-		operation op = add(key, "x");
-		op.doc.stored.resize(bytes);
-		for (auto& c : op.doc.stored) { c = char(r()); }
-		return op;
+		std::string body(bytes, '\0');
+		for (auto& c : body) { c = char(r()); }
+		return add(key, body);
 	};
 	std::optional<byte_budget> tight_budget;
 	{

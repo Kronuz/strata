@@ -124,9 +124,8 @@ public:
 		shard& s = route(t, key);
 		auto& op = next_op(s);
 		op.type = kv_index::operation::replace_key;
-		op.key.assign(key);
-		op.doc.key.assign(key);
-		op.doc.stored.assign(value);
+		op.key = op.doc.key = s.tx.storage.copy(key);
+		op.doc.stored = s.tx.storage.copy(value);
 		if (!batching_) { apply(s); }
 	}
 	bool get(unsigned t, std::string_view key, std::string& value) {
@@ -136,7 +135,7 @@ public:
 		shard& s = route(t, key);
 		auto& op = next_op(s);
 		op.type = kv_index::operation::delete_key;
-		op.key.assign(key);
+		op.key = s.tx.storage.copy(key);
 		if (!batching_) { apply(s); }
 	}
 	template <class F>
@@ -264,7 +263,7 @@ private:
 	struct shard {
 		std::shared_ptr<kronuz::journal::IO> io;
 		std::unique_ptr<kv_index> ix;
-		kv_index::transaction tx;  // the batch: its first n ops
+		kv_index::transaction tx;  // the batch: its first n ops, their bytes in its storage
 		std::size_t n = 0;
 		std::string got;  // multiget's copy target
 		strata::files::position last;  // the last write's position, which durable() awaits
@@ -283,6 +282,7 @@ private:
 			std::fprintf(stderr, "rejected: verdict %d at op %zu\n", int(v.result), std::size_t(v.op));
 			std::exit(1);
 		}
+		s.tx.storage.clear();  // its blocks stay for the next batch
 		s.last = s.ix->applied();
 	}
 	bool logged() const noexcept { return c_.dur != kvbench::durability::none; }

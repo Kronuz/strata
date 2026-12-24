@@ -122,17 +122,40 @@ std::string value(const std::string& key, int writer, std::size_t n) {
 	v.resize(std::max(n, v.size()), char('a' + writer % 26));
 	return v;
 }
+// A replace of `key` by `body`, its bytes in the transaction's own storage.
+void put(transaction& t, const std::string& key, const std::string& body) {
+	operation& o = t.ops.emplace_back();
+	o.type = operation::replace_key;
+	o.key = o.doc.key = t.storage.copy(key);
+	o.doc.stored = t.storage.copy(body);
+}
 // `docs` documents of `bytes` each under `stem`, with an erase of `gone`: one transaction.
 transaction large(const std::string& stem, int writer, int docs, std::size_t bytes, const std::string& gone = {}) {
-	std::vector<operation> ops;
+	transaction t;
 	for (int i = 0; i < docs; ++i) {
 		const std::string k = stem + std::to_string(i);
-		ops.push_back(replace(k, value(k, writer, bytes)));
+		put(t, k, value(k, writer, bytes));
 	}
-	if (!gone.empty()) { ops.push_back(erase(gone)); }
-	return tx(std::move(ops));
+	if (!gone.empty()) {
+		operation& o = t.ops.emplace_back();
+		o.type = operation::delete_key;
+		o.key = t.storage.copy(gone);
+	}
+	return t;
 }
-transaction small(const std::string& key, int writer) { return tx({replace(key, value(key, writer, 16))}); }
+transaction small(const std::string& key, int writer) {
+	transaction t;
+	put(t, key, value(key, writer, 16));
+	return t;
+}
+// Transactions are move-only: a list of them, moved in.
+template <class... T>
+std::vector<transaction> list(T&&... ts) {
+	std::vector<transaction> v;
+	v.reserve(sizeof...(ts));
+	(v.push_back(std::move(ts)), ...);
+	return v;
+}
 
 // What an index holds of the keys a run names, each value as its hash (the large ones are MiBs).
 using state_t = std::map<std::string, std::uint64_t>;
@@ -140,16 +163,18 @@ std::uint64_t hash_of(std::string_view v) { return std::hash<std::string_view>{}
 void apply_to(state_t& s, const transaction& t) {
 	for (const auto& o : t.ops) {
 		if (o.type == operation::delete_key) {
-			s.erase(o.key);
+			s.erase(std::string(o.key));
 		} else {
-			s[o.key] = hash_of(o.doc.stored);
+			s[std::string(o.key)] = hash_of(o.doc.stored);
 		}
 	}
 }
-std::vector<std::string> keys_of(const std::vector<transaction>& ts) {
+std::vector<std::string> keys_of(const std::vector<transaction>& ts, const std::vector<transaction>& more) {
 	std::vector<std::string> keys;
-	for (const auto& t : ts) {
-		for (const auto& o : t.ops) { keys.push_back(o.key); }
+	for (const auto* run : {&ts, &more}) {
+		for (const auto& t : *run) {
+			for (const auto& o : t.ops) { keys.emplace_back(o.key); }
+		}
 	}
 	std::sort(keys.begin(), keys.end());
 	keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -172,9 +197,7 @@ struct run_plan {
 	std::vector<std::string> keys;
 	std::vector<state_t> prefixes;  // prefixes[i]: the state after the first i transactions
 	void seal() {
-		std::vector<transaction> all = txs;
-		all.insert(all.end(), more.begin(), more.end());
-		keys = keys_of(all);
+		keys = keys_of(txs, more);
 		prefixes.assign(1, {});
 		for (const auto& t : txs) {
 			prefixes.push_back(prefixes.back());
@@ -368,10 +391,10 @@ void admit() {
 void sweep() {
 	run_plan p;
 	p.s = small_chunks();
-	p.txs = {small("a", 1), large("b", 2, 9, 4500, "a"), small("c", 3), large("kv", 4, 24, 2000), small("a", 5)};
+	p.txs = list(small("a", 1), large("b", 2, 9, 4500, "a"), small("c", 3), large("kv", 4, 24, 2000), small("a", 5));
 	p.seal();
 	p.commit_after[2] = true;
-	p.more = {small("c", 6), small("b0", 7)};
+	p.more = list(small("c", 6), small("b0", 7));
 	std::uint64_t records = 0;
 	const std::uint64_t total = measure(p, records);
 	CHECK(records >= 20);  // about 10 and 12 chunks, three batches, a checkpoint
@@ -388,10 +411,10 @@ void sweep() {
 void big() {
 	run_plan p;
 	p.s = kv_chunks();
-	p.txs = {small("a", 1), large("kv", 2, 16, 100 << 10), small("b", 3), large("h", 4, 66, 1 << 20, "a"), small("c", 5)};
+	p.txs = list(small("a", 1), large("kv", 2, 16, 100 << 10), small("b", 3), large("h", 4, 66, 1 << 20, "a"), small("c", 5));
 	p.seal();
 	p.commit_after[2] = true;
-	p.more = {small("c", 6), small("h0", 7)};
+	p.more = list(small("c", 6), small("h0", 7));
 	std::uint64_t records = 0;
 	const std::uint64_t total = measure(p, records);
 	CHECK(records >= 2 + 66 + 3);

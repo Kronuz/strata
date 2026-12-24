@@ -35,15 +35,18 @@ std::string valid(std::uint64_t seed) {
 		std::uint64_t docid, version;
 		bool keyed;
 	};
+	view_storage kept;  // the documents' bytes: they borrow them
 	borrowable_vector<basic_document<document_layout>> held;
 	std::vector<fields> meta;
 	for (std::uint32_t i = 0; i < docs + keyless; ++i) {
 		char k[16];
 		std::snprintf(k, sizeof k, "Q%05u", unsigned(i * 3 + r() % 3));
 		basic_document<document_layout> d;
-		d.key = i < docs ? k : "";
+		if (i < docs) { d.key = kept.copy(k); }
 		const std::size_t size = r() % 16 == 0 ? 300 + r() % 6000 : r() % 120;
-		for (std::size_t j = 0; j < size; ++j) { d.stored.push_back(j % 3 ? char('a' + (j + i) % 5) : char(r())); }
+		std::string stored;
+		for (std::size_t j = 0; j < size; ++j) { stored.push_back(j % 3 ? char('a' + (j + i) % 5) : char(r())); }
+		d.stored = kept.copy(stored);
 		docid += 1 + r() % 50;
 		meta.push_back({docid, i < docs ? 1 + r() % 3 : 0, i < docs});
 		held.push_back(std::move(d));

@@ -20,6 +20,7 @@ void require(bool ok) {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
 	namespace command = strata::command;
 	const std::string_view in(reinterpret_cast<const char*>(data), size);
+	strata::basic_transaction<strata::document_layout> t;  // refilled by each decode, as replay does
 	try {
 		const std::uint8_t kind = command::kind_of(in);
 		if (kind == command::checkpoint) {
@@ -30,17 +31,19 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
 			const command::chunk_record c = command::decode_chunk(in);
 			require(command::chunk_payload(c.place, c.bytes) == in);
 			try {
-				require(command::encode(command::decode<strata::document_layout>(c.bytes)) == c.bytes);
+				command::decode(c.bytes, t);
+				require(command::encode(t) == c.bytes);
 			} catch (const strata::corrupt_index&) {
 			}
 			return 0;
 		}
 		const auto transactions = command::decode_batch(in);
 		std::string body;
-		for (const std::string_view t : transactions) {
-			command::add_transaction(body, t);
+		for (const std::string_view bytes : transactions) {
+			command::add_transaction(body, bytes);
 			try {
-				require(command::encode(command::decode<strata::document_layout>(t)) == t);
+				command::decode(bytes, t);
+				require(command::encode(t) == bytes);
 			} catch (const strata::corrupt_index&) {
 			}
 		}

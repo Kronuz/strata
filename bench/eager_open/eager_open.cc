@@ -126,11 +126,11 @@ field_part keyword(std::uint32_t f, std::vector<std::string> ts) {
 	return fp;
 }
 
-prospect::operation document(std::uint64_t d, bool corrupt, std::mt19937_64& g) {
+// Its key and stored bytes in `bytes`, the transaction's storage.
+prospect::operation document(std::uint64_t d, bool corrupt, std::mt19937_64& g, strata::view_storage& bytes) {
 	prospect::operation o;
 	o.type = prospect::operation::replace_key;
-	o.key = key_of(d);
-	o.doc.key = o.key;
+	o.key = o.doc.key = bytes.copy(key_of(d));
 	auto& f = o.doc.fields;
 	f.push_back(text(0, 6, g));
 	f.push_back(text(1, 40, g));
@@ -146,7 +146,7 @@ prospect::operation document(std::uint64_t d, bool corrupt, std::mt19937_64& g) 
 	o.doc.length = length;
 	std::string stored(200, '\0');
 	for (auto& c : stored) { c = char('a' + g() % 26); }
-	o.doc.stored = std::move(stored);
+	o.doc.stored = bytes.copy(stored);
 	o.doc.values.push_back({0, std::to_string(g() % 100000)});
 	o.doc.values.push_back({1, std::to_string(d)});
 	return o;
@@ -199,10 +199,11 @@ int build(const fs::path& root, std::uint64_t count, std::uint64_t docs, std::ui
 		prospect::transaction tx;
 		tx.fields = declarations(corrupt);
 		for (std::uint64_t d = 0; d < docs; ++d) {
-			tx.ops.push_back(document(d, corrupt, g));
+			tx.ops.push_back(document(d, corrupt, g, tx.storage));
 			if (tx.ops.size() == 100 || (d + 1) % per == 0 || d + 1 == docs) {
 				if (ix.apply(tx, {}).result != strata::verdict::accepted) { std::fprintf(stderr, "refused at %llu\n", (unsigned long long)d); std::abort(); }
 				tx.ops.clear();
+				tx.storage.clear();
 			}
 			if ((d + 1) % per == 0 || d + 1 == docs) { ix.commit(); }
 		}

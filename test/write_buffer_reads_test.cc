@@ -48,7 +48,6 @@ struct index_test_access {
 		const auto m = ix.wb_->lane.tell();
 		return {m.chunks, m.used};
 	}
-	static std::uint64_t doc_bytes(const kv_index::document& d) { return kv_index::doc_bytes(d); }
 	static bool docids_built(const kv_index& ix) { return ix.wb_ && ix.wb_->docids.built(); }
 	static void set_run_cap(kv_index& ix, std::size_t cap) { ix.run_cap_ = cap; }
 	// A merge of every segment that leaves the pending deletes pending, as a background merge
@@ -193,6 +192,7 @@ void record_layout() {
 // ASan sees a wrong stride as an overflow or a double free, and a missed delete as a leak).
 void record_strides() {
 	using record = access::record;
+	view_storage kept;  // the whole records' bytes, as a buffer keeps them: outlives the lane
 	wbuf::lane<record> l;
 	const std::string big(200, 'x');
 	const std::uint8_t shapes[] = {0, record::docid_prev_flag, record::ordinal_flag, std::uint8_t(record::docid_prev_flag | record::ordinal_flag), record::tombstone_flag};
@@ -204,8 +204,8 @@ void record_strides() {
 		const std::string k = i % 50 == 49 ? key + std::string(wbuf::min_chunk, 'z') : key;
 		return record::emplace(l, i + 1, i + 2, i + 3, 10 + i, f, 1000 + i, 2000 + i, i % 4 != 3, k, stored, [&] {
 			document d;
-			d.key = k;
-			d.stored = stored;
+			d.key = kept.copy(k);
+			d.stored = kept.copy(stored);
 			return d;
 		});
 	};
@@ -462,7 +462,7 @@ struct model {
 	// The sequential semantics (the model's `reference`): whether the operation applies.
 	bool apply(const operation& o) {
 		const bool writes = o.type == operation::add || o.type == operation::replace_key || o.type == operation::replace_docid;
-		std::string key = o.type == operation::delete_key ? o.key : writes ? o.doc.key : std::string();
+		std::string key(o.type == operation::delete_key ? o.key : writes ? o.doc.key : std::string_view());
 		std::optional<std::uint64_t> by_key, by_docid;
 		if (!key.empty() && keys.count(key)) { by_key = keys[key]; }
 		if (o.type == operation::replace_docid || o.type == operation::delete_docid) {
@@ -941,12 +941,9 @@ void scan_schedule(unsigned seed, std::size_t steps, unsigned readers, scan_tota
 }
 
 // D3: the buffer's charge is the lane's chunks as they are taken, plus what whole records hold
-// beyond the lane (doc_bytes less their stride, never negative: the smallest whole document of the
-// widest shape still costs its stride).
+// beyond the lane: their documents encoded in the buffer's kept bytes.
 void lane_charged() {
 	using record = access::record;
-	const kv_index::document empty;
-	for (const std::uint8_t f : {std::uint8_t(0), std::uint8_t(record::widest_flags), record::tombstone_flag}) { CHECK(record::whole_stride(f) <= access::doc_bytes(empty)); }
 	fl::filesystem fs;
 	fl::io io(fs);
 	byte_budget memory(1 << 30);
@@ -961,8 +958,10 @@ void lane_charged() {
 	CHECK(ok(ix.apply(tx({add("kwhole", std::string(2 * wbuf::min_chunk, 'w'))}), {})));
 	const record& x = access::newest_record(ix, "kwhole");
 	CHECK(x.is_whole());
-	const std::uint64_t beyond = access::doc_bytes(x.whole_document()) - x.stride();
-	CHECK(beyond < (1u << 20) && access::buffered_bytes(ix) == access::lane_bytes(ix) + beyond);
+	std::string encoded;
+	command::encode_document(encoded, x.whole_document());
+	const std::uint64_t beyond = encoded.size();  // the first kept bytes: no block tail skipped
+	CHECK(beyond > 2 * wbuf::min_chunk && access::buffered_bytes(ix) == access::lane_bytes(ix) + beyond);
 	std::printf("lane charged: %llu lane bytes for 10 inline records, a whole one %llu beyond\n", (unsigned long long)lane, (unsigned long long)beyond);
 }
 

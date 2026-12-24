@@ -59,6 +59,14 @@ struct carry_plugin : strata::stored_plugin {
 		std::string extra;
 	};
 	static bool inline_part(const part& p) { return p.extra.empty(); }
+	static void encode_part(std::string& out, const part& p) {
+		strata::stored_plugin::encode_part(out, p);
+		strata::files::detail::put_bytes(out, p.extra);
+	}
+	static void decode_part(strata::files::detail::reader& in, part& p, strata::view_storage& s) {
+		strata::stored_plugin::decode_part(in, p, s);
+		p.extra = in.sized();
+	}
 };
 using carry_layout = strata::layout<strata::keys_plugin, carry_plugin>;
 
@@ -90,9 +98,9 @@ int measure(std::string dir, std::uint64_t value_size, bool extra) {
 		kvbench::values gen(1);
 		auto put = [&](std::uint64_t id) {
 			auto& op = tx.ops[0];
-			op.key = kvbench::key_of(id);
-			op.doc.key = op.key;
-			op.doc.stored.assign(gen.next(value_size));
+			const std::string key = kvbench::key_of(id);
+			op.key = op.doc.key = key;
+			op.doc.stored = gen.next(value_size);  // a view of the generator's pool
 			set_extra<Layout>(op, extra);
 			if (ix->apply(tx, {}).result != strata::verdict::accepted) { std::abort(); }
 		};

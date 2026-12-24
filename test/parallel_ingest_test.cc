@@ -207,10 +207,10 @@ struct side {
 };
 
 static transaction random_entry(std::mt19937_64& r, bool keyed) {
-	auto key = [&] { return keyed ? "Q" + std::to_string(r() % 20) : std::string(); };
-	auto body = [&] { return "doc " + std::to_string(r() % 1000) + std::string(r() % 120, 'x'); };
 	transaction t;
-	const std::string repeated = key();
+	auto key = [&] { return t.storage.copy(keyed ? "Q" + std::to_string(r() % 20) : std::string()); };
+	auto body = [&] { return t.storage.copy("doc " + std::to_string(r() % 1000) + std::string(r() % 120, 'x')); };
+	const std::string_view repeated = key();
 	for (std::size_t k = 1 + r() % 4; k-- > 0;) {
 		operation op;
 		switch (r() % 8) {
@@ -239,8 +239,8 @@ static transaction random_entry(std::mt19937_64& r, bool keyed) {
 		case 4: op.type = operation::delete_docid; op.docid = 1 + r() % 50; break;
 		case 5:
 			op.type = r() % 3 ? operation::set_meta : operation::delete_meta;
-			op.meta_key = "m" + std::to_string(r() % 4);
-			op.meta_value = std::to_string(r() % 100);
+			op.meta_key = t.storage.copy("m" + std::to_string(r() % 4));
+			op.meta_value = t.storage.copy(std::to_string(r() % 100));
 			break;
 		default: op.type = operation::add; op.doc.stored = body(); break;
 		}
@@ -1131,7 +1131,7 @@ static void threaded_sealed(std::uint64_t seed) {
 		{
 			std::lock_guard l(mu);
 			for (const auto& op : t.ops) {
-				if (!op.doc.key.empty()) { written.insert({op.doc.key, op.doc.stored}); }
+				if (!op.doc.key.empty()) { written.emplace(op.doc.key, op.doc.stored); }
 			}
 		}
 		const verdict a = serial.apply(t);

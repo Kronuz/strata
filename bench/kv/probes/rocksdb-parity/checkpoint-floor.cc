@@ -172,8 +172,7 @@ int main(int argc, char** argv) {
 			auto one = [&](std::size_t i) {
 				char key[24];
 				std::snprintf(key, sizeof key, "%016" PRIx64, splitmix(rng));
-				op.key.assign(key);
-				op.doc.key.assign(key);
+				op.key = op.doc.key = key;
 				std::memcpy(body.data(), key, std::min<std::size_t>(16, body.size()));
 				op.doc.stored = body;
 				const std::size_t before = ixs[i]->buffered_count();

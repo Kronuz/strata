@@ -87,15 +87,11 @@ int load(const fs::path& root, std::uint64_t n, const char* vecs) {
 		tx.ops[0].type = kv_index::operation::replace_key;
 		for (std::size_t d = 0; d < per; ++d) {
 			auto& op = tx.ops[0];
-			op.key = key_of(d);
-			op.doc.key = op.key;
+			const std::string key = key_of(d);
+			op.key = op.doc.key = key;
 			const float* v = rows.data() + d * dim;
-			if (i8) {
-				const std::string code = quantize(v);
-				op.doc.stored.assign(code);
-			} else {
-				op.doc.stored.assign(std::string_view(reinterpret_cast<const char*>(v), dim * sizeof(float)));
-			}
+			const std::string code = i8 ? quantize(v) : std::string();
+			op.doc.stored = i8 ? std::string_view(code) : std::string_view(reinterpret_cast<const char*>(v), dim * sizeof(float));
 			if (ix.apply(tx, {}).result != verdict::accepted) { throw std::runtime_error("apply refused"); }
 		}
 		ix.commit();

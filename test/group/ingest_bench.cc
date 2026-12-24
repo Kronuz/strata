@@ -160,12 +160,12 @@ struct app {
 	const corpus* c = nullptr;
 
 	void effects(const state&, const sg::entry&, sg::file_set&) {}
-	std::optional<prospect::transaction> transaction(const state&, const sg::entry& e) const {
-		if (e.kind != cs::EntryKind::Command || e.command.size() < 2 || e.command[0] != 'D') { return std::nullopt; }
+	// Fills `t` (cleared, its capacity kept); its views are the corpus's bytes, alive for the run.
+	bool transaction(const state&, const sg::entry& e, prospect::transaction& t) const {
+		if (e.kind != cs::EntryKind::Command || e.command.size() < 2 || e.command[0] != 'D') { return false; }
 		const std::string cmd(e.command);
 		const auto bar = cmd.find('|', 2);
 		const std::size_t first = std::stoull(cmd.substr(2, bar - 2)), count = std::stoull(cmd.substr(bar + 1));
-		prospect::transaction t;
 		t.fields = c->fields;
 		t.ops.reserve(count);
 		for (std::size_t n = first; n < first + count; ++n) {
@@ -184,7 +184,7 @@ struct app {
 			op.doc.stored = d.stored;
 			t.ops.push_back(std::move(op));
 		}
-		return t;
+		return true;
 	}
 	void advance(state&, const sg::entry&) {}
 	std::string encode(const state&) { return {}; }
