@@ -375,7 +375,7 @@ void retention_read_owed(bool defer) {
 	o.readers = &reg;
 	o.retained_predecessors = 1;
 	// A pinned checkpoint in an older log (a torn tail made the reopen roll over), whose log fails
-	// its first read: the open reads only the newest log, so the first commit's retention meets it.
+	// its first two reads: the open's retention round meets one, the first commit's the other.
 	std::uint64_t pinned = 0;
 	std::string pinned_log;
 	{
@@ -397,9 +397,9 @@ void retention_read_owed(bool defer) {
 		CHECK(index_detail::manifest_name(*index_detail::log_holding(io)) != pinned_log);
 		second.close();
 	}
-	fs.add_media_fault(pinned_log, fl::media::read_error, 0, ~std::uint64_t(0), 1);
+	fs.add_media_fault(pinned_log, fl::media::read_error, 0, ~std::uint64_t(0), 2);
 	auto ix = kv_index::open(io, o);
-	CHECK(!ix.retention_blocked());  // the open runs no retention (manifest-log D6.6)
+	CHECK(ix.retention_blocked() == pinned);  // the open's round stays owed, the open whole
 	CHECK(accepted(ix.apply(tx({replace("p", "1")}), {})));
 	ix.commit();
 	CHECK(ix.retention_blocked() == pinned);

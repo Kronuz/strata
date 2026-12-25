@@ -1,7 +1,8 @@
-# Sync at first commit: an open never syncs
+# Sync at first commit: an open syncs only to remove
 
 Status: built, under review (quest sync-at-first-commit, ruling D60c of the Xapiand campaign). An open takes the
-exclusive directory lock as today and issues no `fsync` or `F_FULLFSYNC`. The state it inherited
+exclusive directory lock as today and issues no `fsync` or `F_FULLFSYNC` unless it finds a file its
+head does not name, which it removes after one inherited sync (D4). The state it inherited
 from an earlier process becomes durable inside the handle's first commit, before that commit
 returns, through the commit's own ordering point and log sync. This replaces manifest-log D6.6's
 "the open syncs the log and the directory".
@@ -34,8 +35,11 @@ leaves two unsynced edits. None of these generations was acknowledged by any `co
 
 Everything it does today except the sync: the scan with sizes, the replay, the segments by name and
 size, counters above every name on disk, the appender at the replayed end (or a rollover owed), the
-`.tmp` orphans unlinked, the open's retention round owed. It records that the inherited state is
-owed a sync, and the segment id below which every segment was on disk at open.
+`.tmp` orphans unlinked. It records that the inherited state is owed a sync, and the segment id below
+which every segment was on disk at open. When a file on record is one the head does not name, the
+open runs a retention round and reclaims what it queues (`docs/mechanisms/merges-settle-at-stop.md`),
+so D4's gate runs inside the open; an open whose head names the whole directory issues no sync and
+reads no log.
 
 An open at `to` below the newest generation still commits at open (manifest-log D6.8): that is an
 explicit rollover commit, with its own syncs, and it leaves nothing owed.
@@ -83,7 +87,7 @@ edit's write truncates back and leaves the sync owed for the next commit.
 
 Retention removes files no kept generation names, and it judges that against the observed head. If
 that head is not durable, a power loss returns to an older head that may name what was removed: an
-inherited edit that dropped segment S, then `reclaim()` unlinking S, then a power loss reverting the
+inherited edit that dropped segment S, then the open's retention unlinking S, then a power loss reverting the
 edit, leaves a head naming a missing file. So while the sync is owed, `retain()` queues a `manifest-*`
 file, or a segment whose id is below the open's mark, only after the **inherited sync**:
 `sync_files_and_directory({log})`, opening the log by name when a demotion closed its descriptor.
@@ -104,7 +108,9 @@ The writer is the only place a directory sync runs, so none races the first comm
 A failed inherited sync fences, as a commit's does: after an `fsync` error, a retry proves nothing.
 
 The removal gate's sync runs only when a handle finds inherited garbage, typically a crash's leftovers or a
-previous handle's unfinished reclaim queue; it then removes the garbage, so the next open finds none.
+previous handle's unfinished reclaim queue. The open finds it and pays the gate, then removes the
+garbage, so the next open finds none. A failed gate fences the open: it removes nothing, and the next
+open pays the gate again.
 The open's unlinked `.tmp` orphans keep today's rule: never named by a head, durable at the next
 directory sync, which the drain runs to return their space; while owed, that is the inherited sync.
 
@@ -114,7 +120,7 @@ Crash model: faultfs, a power loss after any mutation (`power_off_after`, then `
 
 | Crash after | After a reopen | Acknowledged lost? |
 |---|---|---|
-| the open, any reads, reclaims that removed nothing | whatever the earlier crash left: inherited generations kept or lost | none existed |
+| an open that removed nothing, any reads | whatever the earlier crash left: inherited generations kept or lost | none existed |
 | the inherited sync (D4) | the observed head, durable | no |
 | D4's unlinks | the observed head; the unlinked files gone or back | no |
 | the first commit's ordering point | inherited state ordered (macOS) or durable (Linux), new segments too | no: not returned |
@@ -132,8 +138,9 @@ crash at each step, with each inherited state.
 1. **A search may return an unacknowledged commit** a crashed writer left, which a later power loss
    erases. Before, the open made it durable; now nothing does until a commit.
 2. **EIO surfaces late.** A writeback that failed earlier fences the first commit, or the first
-   inherited sync before it (a removal of inherited files, a drain's or a cleanup's directory sync),
-   instead of failing the open. Reads go on until then.
+   inherited sync before it (the open's removal of inherited files, a drain's or a cleanup's
+   directory sync). An open over a directory its head names whole does not see it; reads go on
+   until then.
 3. **The first write pays.** On macOS the first commit costs one device flush, as every commit does,
    plus its ordering point: 2.0 ms more at the median under an fsync load (about 9%), while the open
    drops from about 23 ms to 0.15 ms (`docs/perf/open-sync.md`, jobs 261112-090447-4e4f75 and
@@ -166,14 +173,16 @@ file), and that every outcome they allow occurs.
 - A2: `index_test` counts faultfs syncs across an open, a reader, a read and `reclaim()` (which runs
   `retain(true)`, a freed view's pass) over a clean index and an unsynced tail, each with a `.tmp`
   orphan: zero. Over inherited garbage (a segment the unsynced head dropped; case 10's predecessor
-  log): zero across the open and reads, then one inherited sync (two faultfs syncs: the log's and the
-  directory's) at the first `reclaim()`, and none at the next. Mutant: the open's sync kept.
+  log): one inherited sync (two faultfs syncs: the log's and the directory's) in the open, and none
+  at the reclaims after it. An open whose head names the whole directory opens the head's log no
+  more often with two retained predecessors than with none. Mutant: the open's sync kept.
 - A3: cases 9 (a 9000-byte tail edit, across sector boundaries) and 10, with the first commit
   appending no file, appending a segment, and rolling over; `power_off_after` at every mutation of
   that commit, 128 seeds each (a torn tail under a whole edit shows at about 1 seed in 16): no reopen
   fails, and an acknowledged commit survives with the inherited state. An unsynced head that dropped
-  a segment, a power loss at every mutation of `reclaim()`, 128 seeds: every reopen reads. The
-  removal gate's sync failing fences and queues nothing (review F4); the drain's directory sync after
+  a segment, a power loss at every mutation of the open that removes it, 128 seeds: every reopen
+  reads. The open's removal gate failing fences the open and removes nothing; the failed sync lost
+  the head that dropped the segment, and the next open needs it (review F4); the drain's directory sync after
   a `.tmp` orphan, and a failed flush's cleanup, under a directory sync failure, leave the next commit
   fenced (review F1). A merge the first commit schedules (an executor that runs it at once), its
   output under ENOSPC and a directory sync failing once: the commit fences (review B1). Mutants

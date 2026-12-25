@@ -38,7 +38,8 @@ round blocked by a kept generation it cannot read removes nothing and stays owed
 - The open removes only what no kept generation names. A file that only an earlier generation names
   leaves after the head's ordering point (`sync_inherited`, D4), so a power loss cannot bring back a
   generation that names a removed file. An open over a directory the head names whole still issues
-  no sync (D60c); an open that has a file to remove pays one ordering point.
+  no sync (D60c); an open that has a file to remove pays one ordering point. A failed ordering point
+  fences the open, which removes nothing; the next open pays it again.
 
 ## Tests
 
@@ -47,4 +48,7 @@ destructor remove a finished merge's output; an open, reads and a close remove w
 left; files that the head, a pin or a retained predecessor names survive; a running merge is
 cancelled (stepping executor, and WorkPool threads under TSan); power cuts at each mutation of the
 shutdown, and of the open's reclaim after a kill at each mutation of the merge's commit, reopen to a
-head whose files all exist and read every document.
+head whose files all exist and read every document. `test/index_test.cc` and
+`test/defer_io_test.cc` place the inherited sync, its power cuts and its fault, a pinned log's read
+error, and a failed removal in the open, and check that an open whose head names the whole directory
+issues no sync and opens the head's log no more often with retained predecessors than without.

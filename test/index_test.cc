@@ -35,11 +35,18 @@ public:
 		times_ = times;
 	}
 	bool fired() const { return left_ == 0; }
+	void watch(std::string name) {  // count its opens, fail none
+		name_ = std::move(name);
+		left_ = 0;
+		opens_ = 0;
+	}
+	std::size_t opens() const { return opens_; }
 	std::unique_ptr<kronuz::journal::OwnerLock> acquire_owner(bool create) override { return inner_->acquire_owner(create); }
 	std::unique_ptr<kronuz::journal::OwnerLock> acquire_directory_owner() override { return inner_->acquire_directory_owner(); }
 	kronuz::journal::FilesystemClass directory_filesystem() const override { return inner_->directory_filesystem(); }
 	kronuz::journal::DirectoryTrust directory_trust() const override { return inner_->directory_trust(); }
 	std::unique_ptr<kronuz::journal::File> open_existing(std::string_view name) override {
+		opens_ += name == name_;
 		if (left_ && name == name_ && --left_ == 0) {
 			if (--times_ > 0) { left_ = 1; }  // the next open of it fails too
 			throw std::system_error(error_, std::generic_category(), "flaky open");
@@ -61,6 +68,7 @@ private:
 	fl::io* inner_;
 	std::string name_;
 	int left_ = 0, error_ = 0, times_ = 1;
+	std::size_t opens_ = 0;
 };
 
 // A torn tail on a log: a block of zeros past its last record, so the next open owes a rollover.
@@ -691,8 +699,8 @@ int main(int argc, char** argv) {
 	}
 	// sync-at-first-commit A2: an open syncs nothing, nor do reads and a reclaim() with nothing
 	// inherited to remove, over a clean index, an unsynced tail and a `.tmp` orphan. Over inherited
-	// garbage (a segment the unsynced head dropped, and case 10's predecessor log) the first removal
-	// pays one sync of the log and the directory (D4), and the next reclaim() none.
+	// garbage (a segment the unsynced head dropped, and case 10's predecessor log) the open's
+	// removal pays one sync of the log and the directory (D4), and a reclaim() after it none.
 	for (int state = 0; state < 4; ++state) {
 		fl::filesystem fs;
 		fl::io io(fs);
@@ -720,11 +728,39 @@ int main(int argc, char** argv) {
 			auto r = ix.reader();
 			(void)ix.get(state == 2 || state == 3 ? "Qa" : "Qk");
 		}
-		CHECK(fs.syncs() == before);
-		ix.reclaim();
 		CHECK(fs.syncs() - before == (state >= 2 ? 2u : 0u));
 		ix.reclaim();
 		CHECK(fs.syncs() - before == (state >= 2 ? 2u : 0u));
+		ix.reclaim();
+		CHECK(fs.syncs() - before == (state >= 2 ? 2u : 0u));
+	}
+	// merges-settle-at-stop A2: an open whose head names the whole directory issues no sync and
+	// reads no log for retention: keeping two predecessors opens the head's log no more often.
+	{
+		std::size_t opens[2] = {};
+		for (int keep = 0; keep < 2; ++keep) {
+			fl::filesystem fs;
+			fl::io io(fs);
+			kv_index::options o = keyed;
+			o.auto_merge = false;
+			o.retained_predecessors = keep ? 2 : 0;
+			{
+				auto ix = kv_index::create(io, o, uuid);
+				for (int i = 0; i < 4; ++i) {
+					ix.apply(tx({add("Q" + std::to_string(i), "v")}), {});
+					ix.commit();
+				}
+			}
+			const auto files = fs.list();
+			flaky_io f(io);
+			f.watch(index_detail::manifest_name(*index_detail::log_holding(io)));
+			const std::uint64_t before = fs.syncs();
+			auto ix = kv_index::open(f, o);
+			(void)ix.get("Q0");
+			opens[keep] = f.opens();
+			CHECK(fs.syncs() == before && fs.list() == files && !ix.retention_blocked() && ix.segments().size() + 1 == files.size());
+		}
+		CHECK(opens[0] > 0 && opens[1] == opens[0]);
 	}
 	// A3: a power loss at each mutation of the first commit after an open, at 128 seeds each, over
 	// an unsynced tail and an unsynced rename, with the commit appending no file, appending a
@@ -777,7 +813,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	// A3, D4: a removal waits for the inherited sync. The unsynced head dropped Qb's segment; a
-	// power loss at each mutation of reclaim(), at 128 seeds each, until one removes the segment:
+	// power loss at each mutation of the open, at 128 seeds each, until one removes the segment:
 	// every reopen reads.
 	{
 		kv_index::options o = keyed;
@@ -791,11 +827,12 @@ int main(int argc, char** argv) {
 				fl::io io(fs);
 				dropped_segment(fs, io, o);
 				{
-					auto ix = kv_index::open(io, o);
-					CHECK(!ix.get("Qb"));
 					const std::size_t files = fs.list().size();
 					fs.power_off_after(n);
-					(void)throws([&] { ix.reclaim(); });
+					(void)throws([&] {
+						auto ix = kv_index::open(io, o);
+						CHECK(!ix.get("Qb"));
+					});
 					removed = fs.list().size() < files;
 				}
 				fs.crash(seed);
@@ -811,7 +848,9 @@ int main(int argc, char** argv) {
 		}
 		CHECK(removed);
 	}
-	// A3, review F4: the removal gate's sync failing fences the handle and queues nothing.
+	// A3, review F4: the open's removal gate, its sync failing, fences the open and removes
+	// nothing. The failed sync lost the unsynced head that dropped Qb, so the next open needs
+	// Qb's segment, and its head names every file.
 	{
 		fl::filesystem fs;
 		fl::io io(fs);
@@ -819,12 +858,14 @@ int main(int argc, char** argv) {
 		o.auto_merge = false;
 		o.identity_seed = 7;
 		dropped_segment(fs, io, o);
-		auto ix = kv_index::open(io, o);
+		const std::size_t files = fs.list().size();
 		fs.add_fault({fl::op::sync, 1, EIO});
-		CHECK(fenced_by([&] { ix.reclaim(); }));
+		CHECK(fenced_by([&] { (void)kv_index::open(io, o); }));
 		fs.clear_faults();
-		CHECK(ix.reclaim_pending() == 0);
-		CHECK(fenced_by([&] { ix.commit(); }));
+		CHECK(fs.list().size() == files);
+		auto ix = kv_index::open(io, o);
+		CHECK(ix.reclaim_pending() == 0 && fs.list().size() == files && ix.segments().size() + 1 == files);
+		CHECK(ix.get("Qa") && ix.get("Qb"));
 	}
 	// A3, review F1: no directory sync outside a commit takes a writeback error while the inherited
 	// sync is owed: the drain after the open removed a `.tmp` orphan, and a failed flush's cleanup,
@@ -2332,8 +2373,8 @@ int main(int argc, char** argv) {
 		std::printf("  reclamation: %llu crash points\n", (unsigned long long)points);
 	}
 	// Retention removes nothing in a round where a kept generation's log cannot be read: a
-	// transient EIO or EMFILE on a pinned checkpoint's log during a commit leaves the checkpoint
-	// whole, and a later round reclaims what is obsolete. The open runs no retention (D6.6).
+	// transient EIO or EMFILE on a pinned checkpoint's log during the open's round leaves the
+	// checkpoint whole and the open whole, and a later round reclaims what is obsolete.
 	for (int error : {EIO, EMFILE}) {
 		fl::filesystem fs;
 		fl::io io(fs);
@@ -2353,12 +2394,12 @@ int main(int argc, char** argv) {
 			return std::find(names.begin(), names.end(), name) != names.end();
 		};
 		flaky_io f(io);
+		f.arm(name, 4, error);  // the open's retention read of the pinned generation, after its size, replay and log handle
 		auto ix = kv_index::open(f, keyed);
 		CHECK(ix.manifest().pins == std::vector<std::uint64_t>{pinned});
-		f.arm(name, 1, error);  // retention's read of the pinned generation
+		CHECK(f.fired() && on_disk() && ix.retention_blocked() == pinned);
 		ix.apply(tx({add("Qd", "d")}), {});
 		ix.commit();
-		CHECK(f.fired() && on_disk() && ix.retention_blocked() == pinned);
 		ix.apply(tx({add("Qe", "e")}), {});
 		ix.commit();  // reads it, and reclaims what no kept generation names
 		ix.reclaim(UINT64_MAX);
@@ -2525,8 +2566,11 @@ int main(int argc, char** argv) {
 		byte_budget tight(storage.used() + 1000);  // the merge needs the drain
 		ix.close();
 		o.storage = &tight;
-		ix = kv_index::open(io, o);
 		fs.add_fault({kind, 1, EIO, false});
+		ix = kv_index::open(io, o);
+		fs.clear_faults();
+		CHECK(ix.reclaim_pending() == 1);  // the open's failed removal stays queued
+		fs.add_fault({kind, 1, EIO, false});  // and the merge's drain fails it again
 		try {
 			ix.merge(ids);
 		} catch (const std::system_error& e) {

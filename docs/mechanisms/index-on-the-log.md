@@ -60,11 +60,14 @@ while a rollover is owed (C5).
 4. With `to` below the newest generation the open commits at once (a rollover), and `fallback()`
    reports `to`, `newest` (the newest generation the logs hold whole, or the first damaged one) and
    `discarded = newest - to`.
-5. Otherwise the directory is synced, then the log is opened for appending and `sync_data`'d once:
-   the open's only syncs. The directory sync makes a rollover's rename durable when a fault or a
-   process kill stopped it before its own directory sync, so a later commit that writes no file
-   never follows a head a power loss can revert.
-   The open removes leftover `.tmp` files and runs no retention (D6.6).
+5. Otherwise the log is opened for appending at the replayed end, with no sync: the inherited head
+   is owed one, which the first commit or the first removal of a file that head dropped pays
+   (`docs/design/sync-at-first-commit.md`, D1 and D4).
+   The open removes leftover `.tmp` files. When a file on record is one the head does not name, it
+   runs a retention round and reclaims the whole queue, paying the inherited sync first when the
+   queue holds a file an earlier generation may name; a blocked round stays owed. An open whose head
+   names the whole directory issues no sync and reads no log (D6.6 as amended by D60c;
+   `merges-settle-at-stop.md`).
 
 ## Retention: `retain`
 
