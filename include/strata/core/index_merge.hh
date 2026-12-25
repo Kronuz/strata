@@ -412,7 +412,18 @@ void basic_index<Layout>::end_merges() noexcept {
 	runs_group_.reset();
 	group_.reset();
 	end_deletes();
-	for (const auto& job : pending_) { const job_drop drop{*job}; }
+	for (const auto& job : pending_) {
+		const job_drop drop{*job};
+		// A finished, unpublished merge's output leaves as a cancelled one's partial file does: no
+		// generation names it. A failure leaves it to the next open.
+		if (job->done.load(std::memory_order_acquire) && job->output) {
+			job->output.reset();
+			try {
+				remove_file(index_detail::segment_name(job->id));
+			} catch (...) {
+			}
+		}
+	}
 	pending_.clear();
 }
 

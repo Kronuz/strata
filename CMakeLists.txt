@@ -409,6 +409,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(background_merge_test test/background_merge_test.cc)
   target_link_libraries(background_merge_test PRIVATE strata::core)
   add_test(NAME background_merge COMMAND background_merge_test)
+  # A close settles its merges and an open reclaims what no kept generation names
+  # (docs/mechanisms/merges-settle-at-stop.md), with power cuts across both.
+  add_executable(merges_settle_test test/merges_settle_test.cc)
+  target_link_libraries(merges_settle_test PRIVATE strata::core)
+  add_test(NAME merges_settle COMMAND merges_settle_test)
   # options::defer_io (docs/mechanisms/defer-io.md): apply() makes no device call; owed flushes,
   # drains and chores run later as the host's chores. And the WorkPool executor binding.
   add_executable(defer_io_test test/defer_io_test.cc)

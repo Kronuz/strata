@@ -489,6 +489,7 @@ void catalog<Index, H>::run_close(std::uint32_t idx, slot_state prior, close_mod
 	const close_depth in_chore;
 	const bool bound = mode == close_mode::bound, down = mode == close_mode::shutdown;
 	bool ready = false, commit_failed = false, reclaimed = false, fenced = false;
+	if (down) { s.index->check_in(); }  // publishes the merges that finished, as the demotion's does (F6)
 	{
 		const chore_scope chore{s.index->lease()};
 		if (!chore && down) {  // a chore pin's caller holds the lease at {0, ...}: try again shortly
@@ -515,6 +516,7 @@ void catalog<Index, H>::run_close(std::uint32_t idx, slot_state prior, close_mod
 							result_.uncommitted.push_back(s.key);
 						}
 					}
+					commit_merge_output(s);  // a published merge's output, as the sweep's close commits it (C25)
 				} else if (!bound || s.failures.load(std::memory_order_relaxed) >= h_.wake_bound) {  // an exchange after a reset re-checks the bound
 					commit_merge_output(s);
 					ready = s.index->close_ready();
