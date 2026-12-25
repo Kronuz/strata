@@ -392,21 +392,11 @@ void basic_index<Layout>::recover(std::optional<std::uint64_t> to) {
 		appender_.emplace(*log_, m_.uuid, log_g_, log_end_);
 	}
 	kept_files_[m_.generation] = names_of(m_, log_g_);
+	retain_owed_ = true;
 	// Orphans leave only after a successful open, under the owner lock; their removal is durable
 	// at the next directory sync (D8).
 	for (const auto& n : names) {
 		if (auto p = index_detail::parse_name(n); p && p->type == index_detail::parsed_name::manifest_tmp) { remove_file(n); }
-	}
-	// The open's retention, when a file on record is one the head does not name: what no kept
-	// generation names leaves now, so a process that only reads frees it too. A file the head
-	// dropped waits for the head's ordering point, as at any round (D4).
-	std::vector<std::string> head = kept_files_[m_.generation];
-	std::sort(head.begin(), head.end());
-	const auto& on_record = ledger_.files();
-	if (std::any_of(on_record.begin(), on_record.end(), [&](const auto& f) { return !std::binary_search(head.begin(), head.end(), f.first); })) {
-		retain();
-		retain_owed_ = retention_blocked_.has_value();  // a blocked round is retried by reclaim() or a drain
-		reclaim_files(std::numeric_limits<std::uint64_t>::max());
 	}
 	settle_storage();  // the permit holds the files on record and the commit allowance
 }
