@@ -55,6 +55,15 @@ transaction and its own state.
   replica applies the placement, with apply's verdict (Q10's lead default, `answer.hh`). A proposal
   whose placement is not yet known registers late, so apply keeps the outcomes of entries above the
   oldest unregistered proposal's starting point, and drops them once none is outstanding.
+- **A linearizable read** (`read_applied(fn, token)`, D4) waits twice, both by its token: the
+  Driver's quorum probe for a read index, then this replica's apply up to it. The apply wait
+  parks an `applied_waiter` in `readers_` under the group's mutex, with a callback on the token
+  registered before it parks. Its `readers_` entry is the claim: whoever takes it out under the
+  mutex (apply's wake, a fence's or close's refusal, the token's cancel) posts the one resume,
+  so a cancel that races the wake resumes it once. A cancel erases only its own entry and
+  resumes the read on its home scheduler with `task::cancelled`, the probe's error, without
+  running `fn`. A read already applied ignores the token; a cancelled one never parks. At a
+  follower this wait is for the leader's entries, so the token is what bounds it.
 - **The write path** (`submit.hh`, Q10 (b), D106): a `writer` prepares a request on the chore
   once this replica applied the `Driver::read` index (the ready point, past its term's first
   entry), from the applied index plus this leader's own commands of its term not applied yet,
@@ -253,6 +262,11 @@ one turn, as many barriers as a write to an open group (the turn log's `stats().
 `failed-open`:
 a reopen over a directory that lost strata's index fails closed (P_b > P_H) and leaves no row;
 the same process then reopens the group over its directory and reads every acknowledged entry.
+`follower-read-cancel`: a follower's read parked behind its apply, stalled on `no_space`, ends by
+its token with `task::cancelled` within 100 ms, `fn` never run and `reads_waiting()` zero.
+`read-race`: a lone voter on threads, its apply held at an entry under a parked read, cancels
+the read before the apply's release, after it, or at once from two threads, 1000 rounds: each
+read ends once, with its answer or `task::cancelled`, and leaves no waiter (run under TSan).
 
 `test/group/footprint_test.cc` (ctest `group_footprint`, A6): lone voters on real directories,
 counting descriptors, heap, threads, timers, coroutine frames and an idle minute's resumes per

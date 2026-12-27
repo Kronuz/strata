@@ -26,11 +26,22 @@
 // the loop's table; the same process then reopens the group over its directory and reads every
 // acknowledged entry.
 // bounded: a damaged turn log leaves the group bounded; its open loses it and fails closed.
-// `group_lifetime_test [held|points|reopen|reopen-turn|failed-open|bounded|bounded-witness]`.
+//
+// follower-read-cancel: three voters (world.hh), a follower's apply stalled on no_space behind
+// the leader's write. Its read_applied waits there and its token ends it with task::cancelled,
+// `fn` never run; then the apply wait alone (`wait_applied`, the test hook) parks in readers_
+// past the follower's applied index, and its token ends it the same way, readers_ empty.
+// read-race [rounds]: a lone voter on threads, its apply held inside an entry under a parked
+// apply wait; each round cancels the wait before the apply's release, after it, or at once from
+// two threads, and the wait resumes once, applied or task::cancelled, leaving no waiter behind.
+// `group_lifetime_test [held|points|reopen|reopen-turn|failed-open|bounded|bounded-witness|
+// follower-read-cancel|read-race [rounds]]`.
+#define STRATA_GROUP_TEST_HOOKS
 #include "blob_app.hh"
 #include "group_catalog_borrow.hh"
 #include "host_io.hh"
 #include "oracle.hh"
+#include "world.hh"
 
 #include "faultlab/faultfs.h"
 #include "strata/group/witness.hh"
@@ -739,6 +750,205 @@ void bounded(bool as_witness) {
 	p->shut();
 }
 
+// --- read cancels: the apply wait ends by the read's token --------------------------------
+
+bool is_cancelled(std::exception_ptr e) {
+	try {
+		if (e) { std::rethrow_exception(e); }
+	} catch (const task::cancelled&) {
+		return true;
+	} catch (...) {}
+	return false;
+}
+
+task::task<void> apply_wait(group_type& g, cs::Index at, task::cancel_token token) { co_await g.wait_applied(at, std::move(token)); }
+
+void follower_read_cancel() {
+	context = group_test::context = "follower-read-cancel";
+	group_test::world w(3, 163, true);
+	if (!check(w.settle(), "the cluster settles")) { return; }
+	auto& l = *w.leader();
+	group_test::node* f = nullptr;
+	for (auto& [id, x] : w.nodes) {
+		if (x.get() != &l && x->open()) {
+			f = x.get();
+			break;
+		}
+	}
+	std::optional<strata::byte_budget::permit> hog = f->storage.open();
+	check(hog->try_grow(f->storage.capacity() - f->storage.used() - 16), "the follower's budget is nearly spent");
+	auto s = group_test::start(l.p->loop_ref(), l.p->g->propose("P|a|" + std::string(64, 'x')));
+	l.run();
+	for (int i = 0; i < 40000 && !(s->done && f->stalled()); ++i) { w.step(); }
+	if (!check(s->done && !s->error && f->stalled(), "the leader answers its write and the follower stalls on no_space")) { return; }
+	// Cancels `c` and runs the follower's loop: the call ends at once, cancelled, readers_ empty.
+	const auto cancel = [&](task::cancel_source& c, const auto& r, const std::string& what) {
+		const auto t0 = std::chrono::steady_clock::now();
+		c.request();
+		f->run();
+		const auto took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		check(r->done && took < 100, what + " ends by its token within 100 ms, the apply still stalled: " + std::to_string(took) + " ms");
+		check(is_cancelled(r->error), what + " ends with task::cancelled: " + group_test::what(r->error));
+		check(f->p->g->reads_waiting() == 0, what + ": readers_ no longer holds it");
+		return took;
+	};
+
+	// read_applied behind the stalled apply.
+	task::cancel_source read_cancel;
+	bool ran = false;
+	auto r = group_test::start(f->p->loop_ref(), f->p->g->read_applied(
+													   [&ran](blob::index_type&) {
+														   ran = true;
+														   return std::uint64_t(0);
+													   },
+													   read_cancel.token()));
+	for (int i = 0; i < 200 && !r->done; ++i) { w.step(); }
+	if (!check(!r->done, "the follower's read waits behind its stalled apply: " + group_test::what(r->error))) { return; }
+	const auto parked_read = f->p->g->reads_waiting();  // 0: the Driver's read itself waits for this replica's apply
+	const auto read_took = cancel(read_cancel, r, "the read");
+	check(!ran, "the cancelled read never ran fn");
+
+	// The apply wait alone, past the follower's applied index: parked in readers_.
+	task::cancel_source wait_cancel;
+	auto a = group_test::start(f->p->loop_ref(), apply_wait(*f->p->g, f->applied() + 1, wait_cancel.token()));
+	f->run();
+	if (!check(!a->done && f->p->g->reads_waiting() == 1, "the apply wait parks in readers_")) { return; }
+	const auto wait_took = cancel(wait_cancel, a, "the apply wait");
+	check(f->applied() < l.applied(), "the follower's apply is still behind");
+
+	// Uncancelled, consensus ends a follower's read behind its apply (follower-read.md's deadline).
+	auto late = group_test::start(f->p->loop_ref(), f->p->g->read_applied([](blob::index_type&) { return std::uint64_t(0); }));
+	const auto t_late = w.now;
+	for (int i = 0; i < 40000 && !late->done; ++i) { w.step(); }
+	const auto late_ms = double(w.now - t_late) / double(group_test::ms);
+	bool not_leader = false;
+	try {
+		if (late->error) { std::rethrow_exception(late->error); }
+	} catch (const cs::rejected& x) {
+		not_leader = x.reason == cs::RejectReason::NotLeader;
+	} catch (...) {}
+	check(late->done && not_leader, "an uncancelled read behind the stalled apply is refused NotLeader: " + group_test::what(late->error));
+
+	// Uncancelled, the same wait ends once apply reaches its index.
+	task::cancel_source never;
+	auto b = group_test::start(f->p->loop_ref(), apply_wait(*f->p->g, f->applied() + 1, never.token()));
+	f->run();
+	check(!b->done && f->p->g->reads_waiting() == 1, "an uncancelled apply wait parks");
+	hog.reset();
+	f->p->g->resume();
+	check(w.settle(), "the cluster settles once space frees");
+	check(b->done && !b->error && f->p->g->reads_waiting() == 0, "the uncancelled apply wait ends once apply reaches it: " + group_test::what(b->error));
+	std::printf("follower-read-cancel: read ended in %.3f ms (%zu parked in readers_), the apply wait in %.3f ms; uncancelled, refused after %.0f virtual ms\n", read_took, parked_read, wait_took, late_ms);
+}
+
+void read_race(int rounds) {
+	context = "read-race";
+	fl::filesystem host_disk, dir;
+	strata::byte_budget budget{std::uint64_t(1) << 30};
+	blob::app app;
+	// Each "P|h|n" entry's apply blocks at its strata write until `released` reaches n.
+	std::atomic<std::uint64_t> entered{0}, released{0}, held_at{0};
+	app.before_write = [&](const sg::entry& e) {
+		if (e.command.rfind("P|h|", 0) != 0) { return; }
+		held_at.store(e.index);
+		const auto n = entered.fetch_add(1) + 1;
+		while (released.load() < n) { std::this_thread::yield(); }
+	};
+	driven loop_t, chore;
+	j::InlineCompletion inline_io;
+	auto host = std::make_unique<j::Host>(std::make_shared<group_test::host_io>(host_disk), j::Identity{'H', 'R', 'R'}, j::HostOptions{1, turn_options});
+	auto lp = std::make_unique<sg::loop>(loop_t.ref(), j::completion_ref::of(inline_io), *host, 0, 3);
+	task::cancel_source stop;
+	std::atomic<bool> turns_done{false}, driver_done{false};
+	task::spawn(loop_t.ref(), host->driver(0).run(j::completion_ref::of(inline_io), stop.token()), [&](std::exception_ptr) { turns_done.store(true); });
+	task::spawn(loop_t.ref(), lp->run(stop.token()), [&](std::exception_ptr) { driver_done.store(true); });
+	group_test::borrowed<group_type> g;
+	g.emplace(*lp, config(1, budget), std::make_unique<fl::io>(dir), budget, uuid(1), app, chore.ref());
+	loop_t.begin();
+	chore.begin();
+	const auto L = loop_t.ref();
+	auto o = start(L, g->open());
+	check(until([&] { return o->done.load(); }) && !o->error, "the group opens: " + what(o->error));
+
+	int applied = 0, cancelled = 0, bad = 0;
+	for (int i = 0; i < rounds && !o->error && bad == 0; ++i) {
+		const auto n = std::uint64_t(i) + 1;
+		const auto round = "round " + std::to_string(i) + ": ";
+		auto wr = start(L, g->propose("P|h|" + std::to_string(i)));
+		if (!check(until([&] { return entered.load() == n; }), round + "the apply reaches its held entry")) { ++bad; }
+		task::cancel_source c;
+		auto r = start(L, apply_wait(*g, held_at.load(), c.token()));
+		if (!check(until([&] { return g->reads_waiting() == 1 || r->done.load(); }) && g->reads_waiting() == 1, round + "the apply wait parks")) { ++bad; }
+		switch (i % 3) {
+		case 0:  // cancel, then the wake
+			c.request();
+			released.store(n);
+			break;
+		case 1:  // the wake, then cancel: applied moves before the wake takes the entry
+			released.store(n);
+			until([&] { return g->applied() >= held_at.load(); });
+			c.request();
+			break;
+		default: {  // both at once, from two threads
+			std::atomic<bool> go{false};
+			std::thread t([&] {
+				while (!go.load()) {}
+				c.request();
+			});
+			go.store(true);
+			released.store(n);
+			t.join();
+		}
+		}
+		if (!check(until([&] { return r->done.load() && wr->done.load(); }), round + "the wait and the write end")) {
+			released.store(~std::uint64_t(0));
+			++bad;
+			break;
+		}
+		const bool woke = !r->error && g->applied() >= held_at.load();
+		const bool cancel = r->error && r->error->type == typeid(task::cancelled);
+		if (!check(woke || cancel, round + "the wait ends applied or cancelled: " + what(r->error))) { ++bad; }
+		if (i % 3 == 0 && !check(cancel, round + "cancelled before the wake, the wait is cancelled")) { ++bad; }
+		if (!check(g->reads_waiting() == 0, round + "no waiter left")) { ++bad; }
+		if (!check(!wr->error, round + "the write answers: " + what(wr->error))) { ++bad; }
+		applied += woke;
+		cancelled += cancel;
+		if (i % 20 == 19) {  // the log holds 64 entries: a checkpoint lets it truncate
+			auto k = start(L, g->checkpoint());
+			if (!check(until([&] { return k->done.load(); }) && !k->error, round + "the checkpoint: " + what(k->error))) { ++bad; }
+		}
+	}
+	std::printf("read-race: %d rounds, %d woken by apply, %d cancelled\n", applied + cancelled, applied, cancelled);
+	check(applied + cancelled == rounds, "every round ends with one outcome");
+
+	// read_applied end to end on the same group: a cancelled token behind a held apply ends it.
+	task::cancel_source c;
+	std::atomic<int> ran{0};
+	auto wr = start(L, g->propose("P|h|last"));
+	check(until([&] { return entered.load() == std::uint64_t(rounds) + 1; }), "the last held entry");
+	auto r = start(L, g->read_applied(
+							  [&ran](blob::index_type&) {
+								  ran.fetch_add(1);
+								  return 0;
+							  },
+							  c.token()));
+	c.request();
+	check(until([&] { return r->done.load(); }) && r->error && r->error->type == typeid(task::cancelled) && ran.load() == 0, "a read cancelled behind the held apply ends with task::cancelled: " + what(r->error));
+	released.store(~std::uint64_t(0));
+	check(until([&] { return wr->done.load(); }) && !wr->error, "the last write answers");
+
+	auto cl = start(L, g->close());
+	check(until([&] { return cl->done.load(); }) && !cl->error, "the group closes: " + what(cl->error));
+	stop.request(task::cancel_reason::shutdown);
+	loop_t.wake();
+	check(until([&] { return turns_done && driver_done; }), "the loop stops");
+	loop_t.end();
+	chore.end();
+	g.reset();
+	lp.reset();
+	host.reset();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -750,6 +960,9 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "failed-open") { failed_open(); }
 	if (only.empty() || only == "bounded") { bounded(false); }
 	if (only.empty() || only == "bounded-witness") { bounded(true); }
+	if (only.empty() || only == "follower-read-cancel") { follower_read_cancel(); }
+	if (only.empty() || only == "read-race") { read_race(argc > 2 ? std::atoi(argv[2]) : 1000); }
+	failures += group_test::failures;
 	std::printf("lifetime: %s\n", failures ? "FAIL" : "ok");
 	return failures ? 1 : 0;
 }

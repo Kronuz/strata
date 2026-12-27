@@ -412,8 +412,8 @@ public:
 	task::task<std::invoke_result_t<F&, index_type&>> read_applied(F fn, task::cancel_token token = {}) {
 		using R = std::invoke_result_t<F&, index_type&>;
 		if (damaged_.load()) { throw replica_damaged("strata::group: the replica is damaged and reinstalls"); }
-		const auto ready = co_await loop_->driver().read(id_, std::move(token));
-		co_await applied_at(ready.index);
+		const auto ready = co_await loop_->driver().read(id_, token);
+		co_await applied_at(ready.index, std::move(token));
 		// A read that meets damaged bytes answers none of them: the replica reinstalls.
 		auto guarded = [&](auto&& run) {
 			try {
@@ -529,6 +529,8 @@ public:
 #ifdef STRATA_GROUP_TEST_HOOKS
 	// Tests only (group_close_mode joined): on the loop as a close passes its mode to Driver::close.
 	static inline std::function<void(cs::Close)> close_row_hook;
+	// Tests only: read_applied's apply wait alone, which parks until applied reaches `index`.
+	auto wait_applied(cs::Index index, task::cancel_token token) { return applied_at(index, std::move(token)); }
 #endif
 
 	// --- observers ------------------------------------------------------------------------
@@ -542,6 +544,11 @@ public:
 		return stalled_;
 	}
 	bool fenced() const noexcept { return fenced_.load(); }
+	// Linearizable reads parked until apply reaches their read index.
+	std::size_t reads_waiting() const {
+		std::lock_guard lock(mu_);
+		return readers_.size();
+	}
 	// Damaged bytes found (repair.hh): reads, writes and checkpoints refused, delivered ranges
 	// acknowledged unapplied, until a reinstall's activation replaces them.
 	bool damaged() const noexcept { return damaged_.load(); }
@@ -1200,38 +1207,87 @@ private:
 
 	// --- applied waiters (D4) -------------------------------------------------------------
 
+	// Parked in readers_ until applied reaches `index`. Its entry is the claim: whoever takes it
+	// out under mu_ (a wake, a refusal, the token's cancel) posts the one resume.
 	struct applied_waiter {
+		struct cancel {
+			applied_waiter* w;
+			void operator()() const noexcept { w->cancelled(); }
+		};
+		applied_waiter(group& g, cs::Index at, task::cancel_token t) : self(&g), index(at), token(std::move(t)) {}
+		applied_waiter(const applied_waiter&) = delete;
+		applied_waiter& operator=(const applied_waiter&) = delete;
+		~applied_waiter() {
+			callback.reset();
+			if (!handle) { return; }
+			std::lock_guard lock(self->mu_);
+			unlink();  // a frame destroyed while parked
+		}
+		bool await_ready() {
+			std::lock_guard lock(self->mu_);
+			return settled();
+		}
+		// The callback registers before the waiter parks: a request it misses is seen here.
+		bool await_suspend(std::coroutine_handle<> h) {
+			handle = h;
+			home = task::current();
+			callback.emplace(token, cancel{this});
+			std::lock_guard lock(self->mu_);
+			if (settled()) { return false; }
+			self->readers_.emplace(index, this);
+			linked = true;
+			return true;
+		}
+		void await_resume() {
+			callback.reset();  // waits for a cancel running on another thread
+			if (error) { std::rethrow_exception(error); }
+		}
+		// Under mu_: refused, applied, or cancelled (the Driver's error), in that order.
+		bool settled() {
+			if (self->refused_) {
+				error = self->refused_;
+				return true;
+			}
+			if (self->applied_.load() >= index) { return true; }
+			if (token.requested()) {
+				error = std::make_exception_ptr(task::cancelled{});
+				return true;
+			}
+			return false;
+		}
+		void cancelled() noexcept {
+			std::lock_guard lock(self->mu_);
+			if (!linked) { return; }
+			unlink();
+			error = std::make_exception_ptr(task::cancelled{});
+			home.post(handle);
+		}
+		// Under mu_: only its own entry.
+		void unlink() noexcept {
+			if (!linked) { return; }
+			auto at = self->readers_.lower_bound(index);
+			while (at->second != this) { ++at; }
+			self->readers_.erase(at);
+			linked = false;
+		}
 		group* self;
 		cs::Index index;
+		task::cancel_token token;
 		std::coroutine_handle<> handle;
 		task::scheduler_ref home;
 		std::exception_ptr error;
-		bool await_ready() {
-			std::lock_guard lock(self->mu_);
-			if (self->refused_) { error = self->refused_; }
-			return error || self->applied_.load() >= index;
-		}
-		void await_suspend(std::coroutine_handle<> h) {
-			handle = h;
-			home = task::current();
-			std::lock_guard lock(self->mu_);
-			if (self->refused_ || self->applied_.load() >= index) {
-				error = self->refused_;
-				home.post(handle);
-				return;
-			}
-			self->readers_.emplace(index, this);
-		}
-		void await_resume() const {
-			if (error) { std::rethrow_exception(error); }
-		}
+		bool linked = false;  // in readers_, under mu_
+		std::optional<task::cancel_callback<cancel>> callback;
 	};
-	applied_waiter applied_at(cs::Index index) { return applied_waiter{this, index, {}, {}, {}}; }
+	applied_waiter applied_at(cs::Index index, task::cancel_token token = {}) { return applied_waiter(*this, index, std::move(token)); }
 	// After applied moved to `through`: the reads waiting at or below it resume.
 	void wake_readers(cs::Index through) {
 		std::lock_guard lock(mu_);
 		auto end = readers_.upper_bound(through);
-		for (auto it = readers_.begin(); it != end; ++it) { it->second->home.post(it->second->handle); }
+		for (auto it = readers_.begin(); it != end; ++it) {
+			it->second->linked = false;
+			it->second->home.post(it->second->handle);
+		}
 		readers_.erase(readers_.begin(), end);
 	}
 
@@ -2142,6 +2198,7 @@ private:
 		}
 		waiters_.clear();
 		for (auto& [i, r] : readers_) {
+			r->linked = false;
 			r->error = refused_;
 			r->home.post(r->handle);
 		}
