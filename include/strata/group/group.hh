@@ -1218,10 +1218,12 @@ private:
 		applied_waiter(const applied_waiter&) = delete;
 		applied_waiter& operator=(const applied_waiter&) = delete;
 		~applied_waiter() {
-			callback.reset();
 			if (!handle) { return; }
-			std::lock_guard lock(self->mu_);
-			unlink();  // a frame destroyed while parked
+			{
+				std::lock_guard lock(self->mu_);
+				unlink();  // a frame destroyed while parked: before the callback can post it
+			}
+			callback.reset();
 		}
 		bool await_ready() {
 			std::lock_guard lock(self->mu_);
@@ -1240,6 +1242,7 @@ private:
 		}
 		void await_resume() {
 			callback.reset();  // waits for a cancel running on another thread
+			handle = {};   // resumed: the destructor needs no more of the group
 			if (error) { std::rethrow_exception(error); }
 		}
 		// Under mu_: refused, applied, or cancelled (the Driver's error), in that order.

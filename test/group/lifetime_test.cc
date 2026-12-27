@@ -34,8 +34,11 @@
 // read-race [rounds]: a lone voter on threads, its apply held inside an entry under a parked
 // apply wait; each round cancels the wait before the apply's release, after it, or at once from
 // two threads, and the wait resumes once, applied or task::cancelled, leaving no waiter behind.
+// read-registration, read-refusal: the claim at the two ends. A token already requested ends the
+// apply wait at once with task::cancelled, never parked; a fence that refuses a parked wait is its
+// claim, so a token requested before the resume runs leaves the wait's cs::fenced alone.
 // `group_lifetime_test [held|points|reopen|reopen-turn|failed-open|bounded|bounded-witness|
-// follower-read-cancel|read-race [rounds]]`.
+// follower-read-cancel|read-registration|read-refusal|read-race [rounds]]`.
 #define STRATA_GROUP_TEST_HOOKS
 #include "blob_app.hh"
 #include "group_catalog_borrow.hh"
@@ -841,6 +844,47 @@ void follower_read_cancel() {
 	std::printf("follower-read-cancel: read ended in %.3f ms (%zu parked in readers_), the apply wait in %.3f ms; uncancelled, refused after %.0f virtual ms\n", read_took, parked_read, wait_took, late_ms);
 }
 
+// read-registration: a token already requested ends the apply wait at once, cancelled, and it never
+// parks in readers_ (the claim is taken at registration).
+void read_registration() {
+	context = group_test::context = "read-registration";
+	group_test::world w(3, 164, true);
+	if (!check(w.settle(), "the cluster settles")) { return; }
+	auto& l = *w.leader();
+	task::cancel_source c;
+	c.request();
+	auto r = group_test::start(l.p->loop_ref(), apply_wait(*l.p->g, l.applied() + 1, c.token()));
+	l.run();
+	check(r->done, "an already-requested token ends the apply wait at once");
+	check(is_cancelled(r->error), "it ends with task::cancelled: " + group_test::what(r->error));
+	check(l.p->g->reads_waiting() == 0, "it never parked in readers_");
+}
+
+// read-refusal: a fence refuses a parked apply wait with cs::fenced; a token requested after the
+// refusal, before the resume runs, finds the wait already claimed and leaves its error alone.
+void read_refusal() {
+	context = group_test::context = "read-refusal";
+	group_test::world w(3, 165, true);
+	if (!check(w.settle(), "the cluster settles")) { return; }
+	auto& l = *w.leader();
+	task::cancel_source c;
+	auto r = group_test::start(l.p->loop_ref(), apply_wait(*l.p->g, l.applied() + 1, c.token()));
+	l.run();
+	if (!check(!r->done && l.p->g->reads_waiting() == 1, "the apply wait parks in readers_")) { return; }
+	l.p->g->fenced("the test fences");
+	check(l.p->g->reads_waiting() == 0, "the fence takes the waiter out of readers_");
+	c.request();
+	l.run();
+	bool fenced = false;
+	try {
+		if (r->error) { std::rethrow_exception(r->error); }
+	} catch (const cs::fenced&) {
+		fenced = true;
+	} catch (...) {}
+	check(r->done && fenced, "it ends once, with cs::fenced and not task::cancelled: " + group_test::what(r->error));
+	check(l.p->g->reads_waiting() == 0, "no waiter left");
+}
+
 void read_race(int rounds) {
 	context = "read-race";
 	fl::filesystem host_disk, dir;
@@ -961,6 +1005,8 @@ int main(int argc, char** argv) {
 	if (only.empty() || only == "bounded") { bounded(false); }
 	if (only.empty() || only == "bounded-witness") { bounded(true); }
 	if (only.empty() || only == "follower-read-cancel") { follower_read_cancel(); }
+	if (only.empty() || only == "read-registration") { read_registration(); }
+	if (only.empty() || only == "read-refusal") { read_refusal(); }
 	if (only.empty() || only == "read-race") { read_race(argc > 2 ? std::atoi(argv[2]) : 1000); }
 	failures += group_test::failures;
 	std::printf("lifetime: %s\n", failures ? "FAIL" : "ok");
