@@ -40,5 +40,16 @@ strata commit Xapiand pins at the release candidate; the jobs' `--inputs` (`test
 
 ## Result
 
-Pending the jobs: the two runs (3 and 5 voters, seeds 1-1000 at 10,000 steps), the argument and regression
-rows, and the rows at a mutant with the policy reverted, which must fail.
+The run passes: zero invariant failures over 1,000 seeds at 10,000 steps, at strata `15db11ba2c81` (Release, dev host).
+
+| voters | job | runs | steps | checkpoints | installs | writes | prefix reads | time |
+|---|---|---|---|---|---|---|---|---|
+| 3 | `261230-222223-afc374` | 1000 | 10,562,104 | 55,755 | 3,290 | 49,160 | 1,248,176 | 57 s |
+| 5 | `261230-222226-31d7ba` | 1000 | 10,808,672 | 51,255 | 3,185 | 36,036 | 1,249,301 | 58 s |
+
+Both exceed 10^7 steps. Each ends `: ok` with every coverage count above zero (crashes, power cuts, device cuts,
+partitions, isolated leaders, skews, checkpoints, 1,773 and 1,409 uploads cut by a leader change).
+
+Other jobs: argument tests `261230-222213-2957bc` (pass); the five regression rows `261230-222220-4025fb`
+(pass); the same rows at the mutant ref `mutant/cluster-gate-sim/a5` (the policy reverted, `493189420dcf`),
+`261230-222232-7f2beb`: all five FAIL, so each row fails without the policy.
