@@ -10,6 +10,7 @@ and every file restored. Exits 0 when the test passes (the mutant survives), the
 status when it fails, and 127 when the mutant does not apply or does not build, so a
 `campaign job submit --fails-without` job passes only on a killed mutant.
 """
+
 import pathlib
 import subprocess
 import sys
@@ -29,15 +30,21 @@ RENAMES = (
 MUTANTS = {
     # strata installs before the set's files replace the replica's own: a reader's view at the
     # bundle names bytes past the replica's volumes (the order this quest fixed).
-    "index-first": ("reads", [
-        (INSTALL, RENAMES, ""),
-        (INSTALL, "\tclear_damaged(dir);  // the replica", RENAMES + "\tdir.sync_directory();\n\tclear_damaged(dir);  // the replica"),
-    ]),
+    "index-first": (
+        "reads",
+        [
+            (INSTALL, RENAMES, ""),
+            (INSTALL, "\tclear_damaged(dir);  // the replica", RENAMES + "\tdir.sync_directory();\n\tclear_damaged(dir);  // the replica"),
+        ],
+    ),
     # The same order under a cut: the index on the device names bytes its volumes lack.
-    "index-first-crash": ("crash", [
-        (INSTALL, RENAMES, ""),
-        (INSTALL, "\tclear_damaged(dir);  // the replica", RENAMES + "\tdir.sync_directory();\n\tclear_damaged(dir);  // the replica"),
-    ]),
+    "index-first-crash": (
+        "crash",
+        [
+            (INSTALL, RENAMES, ""),
+            (INSTALL, "\tclear_damaged(dir);  // the replica", RENAMES + "\tdir.sync_directory();\n\tclear_damaged(dir);  // the replica"),
+        ],
+    ),
 }
 
 
