@@ -31,8 +31,8 @@ make their result hold at any commit where those bytes are unchanged.
 
 ## Result
 
-Jobs (campaign `xapiand`): 3 voters `261230-212620-181a35`, 5 voters `261230-212623-2427c9`, the argument
-tests `261230-212626-6e3e6a`.
+Jobs (campaign `xapiand`): 3 voters `261230-213656-3ea145`, 5 voters `261230-213701-689989`, the argument
+tests `261230-213651-159bab`.
 
 The run does not pass. A scan of the same command on the dev host (before the jobs) found invariant failures,
 each reproducing alone and deterministically with `build/group_sim_test faults VOTERS SEED SEED [EVENTS]`:
