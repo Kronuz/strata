@@ -17,7 +17,7 @@ entry above the bundle, as after a recovery. `include/strata/group/install.hh` h
            files, lengths, CRC32C          stage: is.* ia.* ◀── "P_b/s|a/offset/name" (≤ 64 KiB)
  serve ◀──────── fetch lane ────────────   marker ip (stage complete)
                                            consensus persists the bundle (its install)
-                                           activate: strata.install(is.*, G), ia.* → app.*, sweep
+                                           activate: ia.* → app.*, strata.install(is.*, G), sweep
                                            recovery from the bundle, then the log above P_b
 ```
 
@@ -74,20 +74,34 @@ and every staging name its pin does not name.
 consensus persists the install (the bundle becomes the replica's checkpoint) only after the
 stage completes; then `activate` makes the replica the pin's:
 
-1. strata installs generation G from the staged files (`index::install` through a view of the
-   `is.` names): the old content or the new across a crash. strata's install commits a deferred
-   index's empty first generation before any copy, so a crash never leaves segments with no
-   manifest log. A staged checkpoint strata refuses marks the replica damaged and sweeps the
-   stage, as a staged file that fails its CRC32C does below. The staged strata files go next,
-   the manifest log first, so a repeat does not install again.
-2. Each staged set file replaces the replica's own.
-3. The marker goes, then every staging name.
+1. Each staged file is read back against its CRC32C. One that fails marks the replica damaged and
+   sweeps the stage.
+2. Each staged set file (`ia.*`) replaces the replica's own. A pinned file extends the replica's
+   own byte for byte, so the old index reads the same bytes in it; the volumes hold the pin's
+   bytes before strata's view moves, and a reader never finds an entry past its volume.
+3. strata installs generation G from the staged files (`index::install` through a view of the
+   `is.` names): the old content or the new across a crash. strata's commit orders the renames
+   ahead of its manifest. It commits a deferred index's empty first generation before any copy,
+   so a crash never leaves segments with no manifest log. A staged checkpoint strata refuses
+   marks the replica damaged and sweeps the stage, as a staged file that fails its CRC32C does.
+   The staged strata files go next, the manifest log first, so a repeat does not install again.
+4. The damage marker is cleared, then the stage's marker goes, then every staging name.
+
+The order, the readers' view at each step and the install path's ordering points are in
+[install-activation.md](install-activation.md).
 
 Recovery runs `resume` first: a complete stage whose bundle is the one consensus restored was
 persisted, so activation finishes; a stage at or below the restored bundle is stale and swept;
 one above it waits for consensus's retry. The group's recovery then runs as always: P_b ≤ P_H,
 the set truncated to the bundle's lengths, its state. Every step repeats safely, so a crash
 anywhere leaves the old replica (before consensus persists) or the complete new one (after).
+
+A cut during the activation repeats it from step 2. After a cut among the renames, the stage holds
+the set files not yet moved (a moved one is skipped by the read-back) and the rest are renamed;
+the old index meanwhile reads volumes that hold more of the pin's bytes. A cut after strata's
+install finds strata at G (its staged manifest log gone) or the whole staged checkpoint, which
+installs again. No cut keeps strata's new manifest without the renames before it. At every cut the index on the device names
+only bytes its volumes hold.
 
 ## The binding
 
