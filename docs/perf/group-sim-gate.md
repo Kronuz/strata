@@ -23,29 +23,22 @@ Speed on the dev host (Release, one core, nothing else running): about 130,000 s
 count over 1,000 seeds takes about two minutes. The jobs below are one per voter count; no split by seed range
 was needed to stay under 30 minutes.
 
+## Host policy and regression rows
+
+The simulator's host checkpoints each data member once it has applied 32 entries past its latest bundle,
+one checkpoint per member at a time, and `finish` waits until every log is truncated before each settle, so no
+replica's retained log reaches consensus's `log_entries` limit (cause and proof: `docs/mechanisms/group-sim-seeds.md`).
+Without it five seeds fail the 10,000-step run, each a replica whose log filled: `ctest` rows
+`simulation_group_seed_3_374`, `_3_523`, `_5_73`, `_5_322` and `_5_617` run them alone (`faults VOTERS SEED SEED 10000`).
+A one-seed range replays a run and skips the row's coverage counts, which are a property of a range.
+
 ## Commit
 
-strata `quest/xapiand/cluster-gate-sim` at `4fef28729d06`. The final run is at the strata commit Xapiand pins at
-the release candidate; the jobs' `--inputs` (`test/group/sim_test.cc`, `sim/CMakeLists.txt`, `CMakeLists.txt`)
-make their result hold at any commit where those bytes are unchanged.
+strata `quest/xapiand/cluster-gate-sim`; the commit is the head the jobs below name. The final run is at the
+strata commit Xapiand pins at the release candidate; the jobs' `--inputs` (`test/group/sim_test.cc`,
+`sim/CMakeLists.txt`, `CMakeLists.txt`) make their result hold at any commit where those bytes are unchanged.
 
 ## Result
 
-Jobs (campaign `xapiand`): 3 voters `261230-213656-3ea145`, 5 voters `261230-213701-689989`, the argument
-tests `261230-213651-159bab`.
-
-The run does not pass. A scan of the same command on the dev host (before the jobs) found invariant failures,
-each reproducing alone and deterministically with `build/group_sim_test faults VOTERS SEED SEED [EVENTS]`:
-
-| voters | seed | at 2000 steps (today's budget) | at 10000 | failure |
-|---|---|---|---|---|
-| 3 | 374 | fails | fails | the cluster does not settle once the clients are answered; node 2 applied 116, node 1 118; node 2's digest differs from the replay |
-| 3 | 523 | passes | fails | the cluster does not settle (node 3 applied 126, the others 128) |
-| 5 | 73 | fails | fails | the cluster does not settle (node 5 applied 94, the others 99) |
-| 5 | 322 | passes | fails | the cluster does not settle |
-| 5 | 617 | fails | fails | the cluster does not settle |
-
-Seeds 1..8 at 2000 steps, the range CI runs, pass. Three of the five fail at today's budget, so they are
-defects the old range did not reach, not an effect of the larger budget. Seed 374's digest divergence is the
-serious one; the others stop at the settle step after the faults heal. These are a defect quest in strata,
-not fixed here. When they are fixed the same command is the gate's run.
+Pending the jobs: the two runs (3 and 5 voters, seeds 1-1000 at 10,000 steps), the argument and regression
+rows, and the rows at a mutant with the policy reverted, which must fail.
