@@ -5,8 +5,8 @@
 //
 // The leader pins (make_pin) and serves 64 KiB chunks by name (serve). The learner stages every
 // file under staging names beside the replica (stage), keeping what it already holds whole or as
-// a prefix, then marks the stage complete. Activation (activate) installs strata from the staged
-// files, moves the set's files into place and sweeps; recovery repeats it (resume) after a crash,
+// a prefix, then marks the stage complete. Activation (activate) moves the set's files into place,
+// installs strata from the staged files and sweeps; recovery repeats it (resume) after a crash,
 // so the replica is either the old one or the complete new one.
 #pragma once
 
@@ -649,10 +649,11 @@ inline void sweep(kronuz::journal::IO& dir) {
 }
 
 // Makes the replica in `dir` the complete stage's pin `p`, once consensus holds its bundle as the
-// replica's checkpoint: strata installs the pinned generation from the staged files (old or new
-// content across a crash), unless it already holds it; the set's staged files replace its own;
-// the stage is swept. Idempotent: recovery repeats it after a crash. The group's recovery from
-// the bundle follows (truncation to the bundle's lengths, its state).
+// replica's checkpoint: the set's staged files replace its own, then strata installs the pinned
+// generation from the staged files (old or new content across a crash), unless it already holds
+// it; the stage is swept. Volumes before the index, as apply: a reader's view names bytes the set
+// holds (install-activation.md). Idempotent: recovery repeats it after a crash. The group's
+// recovery from the bundle follows (truncation to the bundle's lengths, its state).
 template <class Layout>
 void activate(kronuz::journal::IO& dir, const install_pin& p, basic_index<Layout>& ix) {
 	namespace d = install_detail;
@@ -663,6 +664,13 @@ void activate(kronuz::journal::IO& dir, const install_pin& p, basic_index<Layout
 		mark_damaged(dir, *bad);
 		sweep(dir);
 		throw replica_damaged(*bad);
+	}
+	// Each pinned file extends the replica's own byte for byte, so the old index reads the same
+	// bytes there. strata's commit orders the directory's entries so far ahead of its manifest:
+	// no cut keeps its install without the renames (install-activation.md).
+	for (const auto& f : p.files) {
+		const auto from = std::string(d::files_prefix) + f.name;
+		if (d::open_if(dir, from)) { dir.replace(from, std::string(bundle_detail::prefix) + f.name); }
 	}
 	if (strata_staged) {
 		// strata's own checks failing on the staged checkpoint: the replica is damaged as above.
@@ -686,11 +694,6 @@ void activate(kronuz::journal::IO& dir, const install_pin& p, basic_index<Layout
 		for (const auto& f : p.strata) { d::remove_if(dir, std::string(d::strata_prefix) + f.name); }
 		dir.sync_directory();
 	}
-	for (const auto& f : p.files) {
-		const auto from = std::string(d::files_prefix) + f.name;
-		if (d::open_if(dir, from)) { dir.replace(from, std::string(bundle_detail::prefix) + f.name); }
-	}
-	dir.sync_directory();
 	clear_damaged(dir);  // the replica holds the pin's bytes now (repair.hh)
 	sweep(dir);
 }

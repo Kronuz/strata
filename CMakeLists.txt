@@ -194,6 +194,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(group_install_test test/group/install_test.cc)
   target_link_libraries(group_install_test PRIVATE strata::group)
   add_test(NAME group_install COMMAND group_install_test)
+  # An install's activation as readers see it, and cut at each of its steps (install-activation.md).
+  add_executable(group_install_activation_test test/group/install_activation_test.cc)
+  target_link_libraries(group_install_activation_test PRIVATE strata::group)
+  foreach(case reads crash plain)
+    add_test(NAME group_install_activation_${case} COMMAND group_install_activation_test ${case})
+  endforeach()
   # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
   add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
   target_link_libraries(group_install_bundle_test PRIVATE strata::group)

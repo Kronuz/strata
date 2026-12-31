@@ -24,8 +24,8 @@ probe 261230-210139-5b60e5 put both reads it caught inside an activation.
 
 ## Candidates
 
-1. **Volumes first** (chosen). The set's staged files replace the replica's own, an ordering
-   point puts the renames on the device, then strata installs. A reader sees the old view over
+1. **Volumes first** (chosen). The set's staged files replace the replica's own, then strata
+   installs. A reader sees the old view over
    volumes that already hold the pin's bytes, then the new view over the same volumes.
 2. **Unreadable for the whole activation**: `readable_at_` at its top from the activation's
    start until `adopt` ends. It loses on two counts. `readable()` is checked before a read, so a
@@ -63,21 +63,23 @@ persisted the install, so the restored bundle is the pin's):
 |---|---|---|---|
 | 1 | each staged file read back against its CRC32C (`staged_damage`); a failure marks the replica damaged and sweeps | the whole stage, the replica's own files | old view, old volumes |
 | 2 | each `ia.X` renamed over `app.X` | the stage with k of n set files moved; `staged_damage` skips a moved one (`required = false`), the rest are renamed | old view over volumes partly the pin's: each extends its old bytes |
-| 3 | an ordering point | the renames on the device, so no cut keeps strata's install without them | as 2 |
-| 4 | `ix.install(is.*, G)` (strata: the old content or the new across a crash) | the whole staged checkpoint, installed again; or strata at G | old view, then the new view at P_b over the pin's volumes |
-| 5 | an ordering point, the staged manifest log removed | strata holding G (its install ordered ahead) | new view, pin's volumes |
-| 6 | an ordering point, the staged segments removed | strata holding G; no staged manifest, so no second install | as 5 |
-| 7 | `clear_damaged` | as 6; cleared again | as 5 |
-| 8 | `sweep`: an ordering point, the marker removed, then every staging name | no marker: `resume` sweeps leftovers | as 5 |
+| 3 | `ix.install(is.*, G)` (strata: the old content or the new across a crash); its commit's ordering point puts the renames on the device ahead of its manifest | the whole staged checkpoint, installed again; or strata at G | old view, then the new view at P_b over the pin's volumes |
+| 4 | an ordering point, the staged manifest log removed | strata holding G (its install ordered ahead) | new view, pin's volumes |
+| 5 | an ordering point, the staged segments removed | strata holding G; no staged manifest, so no second install | as 4 |
+| 6 | `clear_damaged` | as 5; cleared again | as 4 |
+| 7 | `sweep`: an ordering point, the marker removed, then every staging name | no marker: `resume` sweeps leftovers | as 4 |
 
-A staged checkpoint strata refuses at step 4 leaves the set at the pin's bytes under the old
+A staged checkpoint strata refuses at step 3 leaves the set at the pin's bytes under the old
 index: the replica is marked damaged, its reads refused, and it reinstalls. An error that is not
 damage (ENOSPC) fails the activation, and the next open's `resume` repeats it from step 2.
 
-At every cut the index on the device names bytes its volumes hold: before step 4 the old index
-over extended volumes, from it on the new index over the pin's, ordered after them by step 3.
-In plain mode a directory sync orders nothing, so step 3 is `order_files_and_directory`, the
-same point that orders the checkpoint's set syncs ahead of strata's commit.
+At every cut the index on the device names bytes its volumes hold: before step 3 the old index
+over extended volumes, from it on the new index over the pin's. strata's commit is an ordering
+point (`IO::order_files_and_directory`: the files' bytes and the directory's entries so far,
+ahead of every later write), so no cut, plain mode's included, keeps the new manifest without
+the renames before it; the activation adds no barrier of its own. The old order needed one and
+lacked it: the renames came after strata's commit, so a reopen could find the new index over
+the old volumes until `resume` renamed them.
 
 ## Tests
 
