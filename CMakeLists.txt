@@ -200,6 +200,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(case reads crash plain)
     add_test(NAME group_install_activation_${case} COMMAND group_install_activation_test ${case})
   endforeach()
+  # An install's activation answers the waiters its image covers (install-activation.md).
+  add_executable(group_adopt_waiters_test test/group/adopt_waiters_test.cc)
+  target_link_libraries(group_adopt_waiters_test PRIVATE strata::group)
+  foreach(case quorum reader unregistered)
+    add_test(NAME group_adopt_waiters_${case} COMMAND group_adopt_waiters_test ${case})
+  endforeach()
   # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
   add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
   target_link_libraries(group_install_bundle_test PRIVATE strata::group)

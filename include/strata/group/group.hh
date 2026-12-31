@@ -46,6 +46,9 @@ inline std::function<void()> before_park;
 // Tests only: a checkpoint's off-chore wait for its seal's builds, on the caller's scheduler:
 // 0 as it suspends, 1 when a build's end woke it with the seal's not all ended, 2 once they ended.
 inline std::function<void(int)> seal_wait_hook;
+// Tests only (group_adopt_waiters unregistered): awaited by `propose` between its placement and
+// its waiter's registration.
+inline std::function<task::task<void>()> before_register;
 #endif
 
 // A committed entry as the application sees it. `membership` is the one in force at `index`
@@ -388,7 +391,8 @@ public:
 	}
 
 	// Proposes a command. `none` answers at ProposalPlaced; `quorum` when this replica applies
-	// the placement, with apply's verdict, or `superseded` when another term's entry is there.
+	// the placement, with apply's verdict, or `superseded` when another term's entry is there, or
+	// `compacted` when an install's image covers it unapplied (its outcome unknown here).
 	// `placed`, if any, hears the placement on the loop first.
 	task::task<answer> propose(std::string command, ack level = ack::quorum, task::cancel_token token = {}, std::function<void(cs::Placement)> placed = {}) {
 		if (closing_.load()) { throw cs::closed{}; }
@@ -401,6 +405,9 @@ public:
 		pending p{*this};
 		p.placement = co_await place(std::move(command), std::move(token));
 		if (placed) { placed(p.placement); }
+#ifdef STRATA_GROUP_TEST_HOOKS
+		if (before_register) { co_await before_register(); }
+#endif
 		co_await p;
 		co_return answer{p.placement, std::move(p.result)};
 	}
@@ -1334,6 +1341,11 @@ private:
 				unclaim();
 				return true;
 			}
+			if (placement.index <= self->covered_) {
+				error = std::make_exception_ptr(cs::compacted{});
+				unclaim();
+				return true;
+			}
 			return false;
 		}
 		void await_suspend(std::coroutine_handle<> h) {
@@ -1349,6 +1361,12 @@ private:
 			}
 			if (self->refused_) {
 				error = self->refused_;
+				unclaim();
+				home.post(handle);
+				return;
+			}
+			if (placement.index <= self->covered_) {
+				error = std::make_exception_ptr(cs::compacted{});
 				unclaim();
 				home.post(handle);
 				return;
@@ -1390,6 +1408,24 @@ private:
 		waiters_.erase(at, end);
 		// A proposal not yet registered is placed above the applied index it started at.
 		if (!outstanding_.empty() && index > *outstanding_.begin()) { recent_[index] = outcome{term, v}; }
+	}
+	// Applied moved to `through` past entries it never applied (adopt): the image holds each
+	// covered index's entry or another term's, so its quorum waiters, registered now or later,
+	// answer `compacted`, and the reads waiting at or below it resume.
+	void answer_covered(cs::Index through) {
+		{
+			std::lock_guard lock(mu_);
+			covered_ = std::max(covered_, through);
+			auto end = waiters_.upper_bound(through);
+			for (auto it = waiters_.begin(); it != end; ++it) {
+				auto* p = it->second;
+				p->linked = false;
+				p->error = std::make_exception_ptr(cs::compacted{});
+				p->home.post(p->handle);
+			}
+			waiters_.erase(waiters_.begin(), end);
+		}
+		wake_readers(through);
 	}
 
 	// --- checkpoint (D16) -----------------------------------------------------------------
@@ -1768,6 +1804,7 @@ private:
 				refused_by_damage_ = false;
 			}
 		}
+		answer_covered(b.position);
 	}
 	// The damage's reason: the newest found, else the marker's text (a reopen's).
 	void adopt_damaged(const bundle& b, std::optional<std::string> found = std::nullopt) {
@@ -1778,6 +1815,7 @@ private:
 		throws_ = 0;
 		applied_.store(b.position, std::memory_order_release);
 		published_.store(b.position);
+		answer_covered(b.position);
 		std::string reason = "strata::group: the replica is marked damaged";
 		if (found) {
 			reason = std::move(*found);
@@ -2387,6 +2425,7 @@ private:
 	std::multimap<cs::Index, applied_waiter*> readers_;
 	std::map<cs::Index, outcome> recent_;
 	std::multiset<cs::Index> outstanding_;  // the `since` of each proposal not yet registered
+	cs::Index covered_ = 0;  // the highest P_b adopt passed unapplied, under mu_: placements at or below answer compacted
 	std::unique_ptr<sources> sources_;
 	std::atomic<bool> installing_{false};                // a stage holds the chore
 	std::atomic<bool> damaged_{false};                   // repair.hh: marked damaged, until reinstalled

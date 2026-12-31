@@ -81,6 +81,31 @@ the renames before it; the activation adds no barrier of its own. The old order 
 lacked it: the renames came after strata's commit, so a reopen could find the new index over
 the old volumes until `resume` renamed them.
 
+## Waiters the image covers
+
+`adopt` moves applied from the replica's own index to P_b without applying the entries between,
+and apply answers a waiter only at an entry it applies: a quorum waiter by its placement's exact
+index (`answer_waiter`), a reader by any index at or above its own (`wake_readers`). Without more,
+a proposal this replica placed at an index the image covers waits forever: a deposed leader's
+write holds its turn with nothing to end it, since a step-down refuses consensus's own waiters,
+not the group's (cluster-gate's F5, seed 150: placed at 650, applied 649 -> 717 by an install).
+
+So `adopt` and `adopt_damaged` end with `answer_covered(P_b)`, under `mu_`:
+
+| Waiter at index i <= P_b | Answer |
+|---|---|
+| a quorum waiter in `waiters_` | `kronuz::consensus::compacted`, erased |
+| a reader in `readers_` | resumed, applied at P_b |
+| a proposal placed, not yet registered (`outstanding_`) | at its registration: its outcome in `recent_` if an apply recorded one, else `compacted` (i <= `covered_`) |
+
+`covered_` is the highest P_b passed this way; it only grows, and a placement above it is
+answered by apply as before. `compacted` is consensus's own answer for a placement below its
+retained log: the image holds index i's entry, which may be the proposal's own or another term's,
+and this replica cannot tell which. `superseded` would be false when the entry committed in its
+term, and a client's retry would apply a non-idempotent write twice; the host reports the write
+indeterminate. `adopt_damaged` answers the same way before the damage refuses the rest, so a
+registration after the reinstall clears the damage's refusal still finds `covered_`.
+
 ## Tests
 
 `test/group/install_activation_test.cc`:
@@ -93,3 +118,10 @@ the old volumes until `resume` renamed them.
   loss, plain mode's cache kept by the coin); before the repeat, the reopened index names only
   bytes the volumes hold and the directory holds the whole staged checkpoint or strata at G;
   after it, each set file equals the pin's and the catch-up's digest a replay's.
+
+`test/group/adopt_waiters_test.cc` (three voters, world.hh): the leader cut off holding a waiter
+at its own placement; the others lead, commit, and checkpoint past it; healed, it installs their
+image. At the activation's step, before any later entry applies: `quorum`, a registered quorum
+waiter answers `compacted`; `reader`, an apply wait at the placement's index resumes; and
+`unregistered`, a proposal held between placement and registration (the `before_register` test
+hook) answers `compacted` when it registers.
