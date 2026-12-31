@@ -10,7 +10,12 @@
 // nothing; a whole one writes its value. After each run the cluster settles, and every
 // acknowledged command is at its placement and every data member's digest equals a replay.
 //
-// `group_sim_test ROW [VOTERS]`:
+// `group_sim_test ROW [VOTERS [FIRST LAST [EVENTS]]]`: FIRST..LAST is the seed range of faults (default
+// 1..8), device (1..16, which stops at two non-prefix logs unless a range is given) and corruption
+// (1..3); EVENTS is the steps one run takes under faults (2000) and corruption's traffic (1500). The
+// release gate's row is `faults VOTERS 1 1000 10000`: 10^7 steps per voter count. `args` checks the
+// arguments' handling.
+//
 //   faults      crashes, power cuts (faultfs's torn and reordered sectors), power cuts at the data
 //               device's next mutations, two-sided partitions, an isolated leader, clock skew,
 //               checkpoints with installs, and uploads cut by a leader change
@@ -37,6 +42,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -45,6 +51,55 @@ using namespace group_test;
 namespace sc = kronuz::simulation::check;
 
 std::uint64_t key_id(const std::string& k) { return std::uint64_t(std::find(keys.begin(), keys.end(), k) - keys.begin()) + 1; }
+
+// --- arguments ------------------------------------------------------------------------------
+
+struct range {
+	std::uint64_t first, last;
+};
+struct options {
+	std::string row;
+	unsigned voters = 3;
+	std::optional<range> seeds;
+	std::optional<std::uint64_t> events;
+};
+options opts;
+
+std::optional<std::uint64_t> number(std::string_view s) {
+	std::uint64_t v = 0;
+	const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+	if (s.empty() || ec != std::errc() || end != s.data() + s.size()) { return std::nullopt; }
+	return v;
+}
+
+// ROW [VOTERS [FIRST LAST [EVENTS]]]; nullopt, with `error` set, for an argument the run cannot take.
+std::optional<options> parse(const std::vector<std::string_view>& args, std::string& error) {
+	static const std::set<std::string_view> rows = {"", "faults", "barriers", "membership", "growth", "device", "corruption", "args"};
+	options o;
+	if (!args.empty()) { o.row = std::string(args[0]); }
+	if (!rows.count(o.row)) { error = "unknown row " + o.row; return std::nullopt; }
+	if (args.size() > 5) { error = "too many arguments"; return std::nullopt; }
+	if (args.size() == 3) { error = "FIRST needs LAST"; return std::nullopt; }
+	std::vector<std::uint64_t> n;
+	for (std::size_t i = 1; i < args.size(); ++i) {
+		const auto v = number(args[i]);
+		if (!v) { error = "not a number: " + std::string(args[i]); return std::nullopt; }
+		n.push_back(*v);
+	}
+	if (!n.empty()) {
+		if (n[0] < 1 || n[0] > 1000) { error = "VOTERS out of 1..1000"; return std::nullopt; }
+		o.voters = unsigned(n[0]);
+	}
+	if (n.size() > 2) {
+		if (n[1] < 1 || n[2] < n[1]) { error = "the seed range is empty"; return std::nullopt; }
+		o.seeds = range{n[1], n[2]};
+	}
+	if (n.size() > 3) {
+		if (n[3] < 1) { error = "EVENTS is zero"; return std::nullopt; }
+		o.events = n[3];
+	}
+	return o;
+}
 
 // A value that is not a number this test wrote reads as ~0, which no put writes.
 std::uint64_t parse_value(std::string_view s) {
@@ -753,12 +808,13 @@ void covers(const totals& r, const std::vector<std::pair<const char*, std::uint6
 
 void faults(unsigned voters) {
 	totals row;
-	for (std::uint64_t seed = 1; seed <= 8; ++seed) {
+	const auto seeds = opts.seeds.value_or(range{1, 8});
+	for (std::uint64_t seed = seeds.first; seed <= seeds.last; ++seed) {
 		context = "faults, " + std::to_string(voters) + " voters, seed " + std::to_string(seed);
 		world w(voters, 1000 * voters + seed);
 		sim s(w, seed, "faults_" + std::to_string(voters));
 		if (!check(w.settle(), "the cluster settles")) { continue; }
-		s.run(2000, true);
+		s.run(opts.events.value_or(2000), true);
 		s.finish(seed);
 		add_totals(row, s.t);
 	}
@@ -1008,7 +1064,8 @@ void device(unsigned voters) {
 	totals row;
 	std::uint64_t found = 0, cuts = 0;
 	const fl::crash_policy durable_only{fl::epoch_pick::none, fl::name_pick::durable, fl::size_pick::durable, fl::sector_pick::old};
-	for (std::uint64_t seed = 1; seed <= 16 && found < 2; ++seed) {
+	const auto seeds = opts.seeds.value_or(range{1, 16});
+	for (std::uint64_t seed = seeds.first; seed <= seeds.last && (opts.seeds || found < 2); ++seed) {
 		context = "device, " + std::to_string(voters) + " voters, seed " + std::to_string(seed);
 		world w(voters, 5000 + seed);
 		sim s(w, seed, "device_" + std::to_string(voters));
@@ -1060,13 +1117,15 @@ void device(unsigned voters) {
 void corruption() {
 	totals row;
 	std::uint64_t repairs = 0;
+	const auto seeds = opts.seeds.value_or(range{1, 3});
+	const auto events = opts.events.value_or(1500);
 	for (const auto k : {kind::segment, kind::manifest, kind::file}) {
-		for (std::uint64_t seed = 1; seed <= 3; ++seed) {
+		for (std::uint64_t seed = seeds.first; seed <= seeds.last; ++seed) {
 			context = std::string("corruption, ") + name_of(k) + ", seed " + std::to_string(seed);
 			world w(3, 6000 + 10 * std::uint64_t(k) + seed);
 			sim s(w, seed, std::string("corruption_") + name_of(k));
 			if (!check(w.settle(), "the cluster settles")) { continue; }
-			s.run(1500, true);
+			s.run(events, true);
 			s.drain();
 			s.heal();
 			if (!check(s.run_until([&] { return !s.damaged(); }, 400000) && w.settle(), "the cluster settles before the damage")) { continue; }
@@ -1091,7 +1150,7 @@ void corruption() {
 			s.boot(*x);
 			if (!check(s.run_until([&] { return x->open(); }, 40000, true), "the damaged follower reopens")) { continue; }
 			check(x->p->g->damaged() && marked(*x), "it reopens damaged");
-			s.run(1500, true);
+			s.run(events, true);
 			s.finish(seed);
 			const auto after = x->installs + (x->up() ? x->p->g->installs() : 0);
 			check(after > before, "the damaged follower reinstalls");
@@ -1102,15 +1161,61 @@ void corruption() {
 	context = "corruption";
 	covers(row, {{"process crashes", row.crashes}, {"power cuts", row.power_cuts}, {"partitions", row.partitions}, {"checkpoints", row.checkpoints}, {"acknowledged writes", row.writes},
 		{"linearizable gets", row.gets}, {"prefix reads", row.prefix_reads}, {"repairs", repairs}});
-	std::printf("corruption: %llu damaged followers reinstalled (segment, manifest and set file, 3 seeds each)\n", (unsigned long long)repairs);
+	std::printf("corruption: %llu damaged followers reinstalled (segment, manifest and set file, seeds %llu-%llu)\n", (unsigned long long)repairs, (unsigned long long)seeds.first, (unsigned long long)seeds.last);
 	add_totals(sum, row);
+}
+
+// --- args -----------------------------------------------------------------------------------
+
+// The arguments' handling: the defaults, every field set, and each refusal.
+void args() {
+	context = "args";
+	const auto ok = [](std::vector<std::string_view> a) {
+		std::string error;
+		auto o = parse(a, error);
+		check(o.has_value(), "accepted: " + (a.empty() ? std::string() : std::string(a.back())) + ": " + error);
+		return o.value_or(options{});
+	};
+	const auto refused = [](std::vector<std::string_view> a, std::string_view why) {
+		std::string error;
+		check(!parse(a, error) && !error.empty(), "refused: " + std::string(why));
+	};
+	const auto none = ok({});
+	check(none.row.empty() && none.voters == 3 && !none.seeds && !none.events, "no arguments keep the defaults");
+	const auto row = ok({"faults", "5"});
+	check(row.row == "faults" && row.voters == 5 && !row.seeds && !row.events, "a row and voters keep the default ranges");
+	const auto all = ok({"faults", "5", "11", "20", "10000"});
+	check(all.voters == 5 && all.seeds && all.seeds->first == 11 && all.seeds->last == 20 && all.events == 10000, "the seed range and the step budget are read");
+	const auto one = ok({"device", "3", "7", "7"});
+	check(one.seeds && one.seeds->first == 7 && one.seeds->last == 7 && !one.events, "one seed, no budget");
+	refused({"fault"}, "an unknown row");
+	refused({"faults", "x"}, "voters not a number");
+	refused({"faults", "0"}, "no voters");
+	refused({"faults", "3", "5"}, "a first seed without a last");
+	refused({"faults", "3", "5", "4"}, "an empty seed range");
+	refused({"faults", "3", "0", "4"}, "seed 0");
+	refused({"faults", "3", "1", "2", "0"}, "a zero budget");
+	refused({"faults", "3", "1", "2", "9x"}, "a budget not a number");
+	refused({"faults", "3", "1", "2", "9", "1"}, "an extra argument");
+	std::printf("group_sim args: %s\n", failures ? "FAIL" : "ok");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-	const std::string row = argc > 1 ? argv[1] : "";
-	const unsigned voters = argc > 2 ? unsigned(std::stoul(argv[2])) : 3;
+	std::string error;
+	const auto parsed = parse(std::vector<std::string_view>(argv + 1, argv + argc), error);
+	if (!parsed) {
+		std::fprintf(stderr, "group_sim_test: %s\nusage: group_sim_test ROW [VOTERS [FIRST LAST [EVENTS]]]\n", error.c_str());
+		return 2;
+	}
+	opts = *parsed;
+	const std::string& row = opts.row;
+	const unsigned voters = opts.voters;
+	if (row == "args") {
+		args();
+		return failures ? 1 : 0;
+	}
 	if (row == "corruption") {
 		::setenv("STRATA_EAGER_SEGMENTS", "1", 1);  // a damaged segment is met at the reopen
 		corruption();

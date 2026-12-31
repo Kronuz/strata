@@ -55,6 +55,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SIMULATION_TESTS)
       add_test(NAME simulation_group_${row} COMMAND group_sim_test ${name} ${voters})
       set_tests_properties(simulation_group_${row} PROPERTIES TIMEOUT 600)
     endforeach()
+    # The seed range and step budget: the arguments' handling, a range of two seeds run, an empty range refused.
+    add_test(NAME simulation_group_args COMMAND group_sim_test args)
+    add_test(NAME simulation_group_range COMMAND group_sim_test faults 3 5 6)
+    set_tests_properties(simulation_group_range PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "group_sim faults \\(3 voters\\): 2 runs, .*: ok")
+    add_test(NAME simulation_group_range_empty COMMAND group_sim_test faults 3 9 8)
+    set_tests_properties(simulation_group_range_empty PROPERTIES WILL_FAIL TRUE)
     # A3's simulator half: corruption of every file class, answered by repair.
     add_test(NAME simulation_group_corruption COMMAND group_sim_test corruption)
     set_tests_properties(simulation_group_corruption PROPERTIES TIMEOUT 600)
