@@ -39,16 +39,19 @@ strata commit Xapiand pins at the release candidate.
 
 ## Result
 
-The run passes: zero invariant failures over 1,000 seeds at 10,000 steps, at strata `15db11ba2c81` (Release, dev host).
+The run passes: zero invariant failures over 1,000 seeds at 10,000 steps, at strata `4edce98613ae` (Release, dev host).
 
 | voters | job | runs | steps | checkpoints | installs | writes | prefix reads | time |
 |---|---|---|---|---|---|---|---|---|
-| 3 | `261230-222223-afc374` | 1000 | 10,562,104 | 55,755 | 3,290 | 49,160 | 1,248,176 | 57 s |
-| 5 | `261230-222226-31d7ba` | 1000 | 10,808,672 | 51,255 | 3,185 | 36,036 | 1,249,301 | 58 s |
+| 3 | `261230-225621-073b4b` | 1000 | 10,562,104 | 55,755 | 3,290 | 49,160 | 1,248,176 | 106 s |
+| 5 | `261230-225624-8eb005` | 1000 | 10,808,672 | 51,255 | 3,186 | 36,019 | 1,249,296 | 137 s |
 
-Both exceed 10^7 steps. Each ends `: ok` with every coverage count above zero (crashes, power cuts, device cuts,
-partitions, isolated leaders, skews, checkpoints, 1,773 and 1,409 uploads cut by a leader change).
+Both exceed 10^7 steps. Each ends `: ok` with every coverage count above zero. The 3-voter totals equal the
+first run's (`261230-222223-afc374`, at `15db11ba2c81`) to the digit; the 5-voter totals differ in a few
+counts (crashes 6954 against 6959, installs 3186 against 3185, writes 36019 against 36036) with the same
+steps and checkpoints, so a 5-voter run is not bit-reproducible across runs of the same binary (a
+timing-dependent input; both runs passed).
 
-Other jobs: argument tests `261230-222213-2957bc` (pass); the five regression rows `261230-222220-4025fb`
-(pass); the same rows at the mutant ref `mutant/cluster-gate-sim/a5` (the policy reverted, `493189420dcf`),
-`261230-222232-7f2beb`: all five FAIL, so each row fails without the policy.
+Other jobs, at the same commit: argument tests `261230-225616-44b2a3` (pass); the five regression rows
+`261230-225618-ae589a` (pass); the same rows at the mutant ref `mutant/cluster-gate-sim/a5` (the policy
+reverted, `493189420dcf`), `261230-222232-7f2beb`: all five FAIL, so each row fails without the policy.
