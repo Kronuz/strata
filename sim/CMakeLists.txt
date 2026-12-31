@@ -59,6 +59,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR SIMULATION_TESTS)
     add_test(NAME simulation_group_args COMMAND group_sim_test args)
     add_test(NAME simulation_group_range COMMAND group_sim_test faults 3 5 6)
     set_tests_properties(simulation_group_range PROPERTIES TIMEOUT 600 PASS_REGULAR_EXPRESSION "group_sim faults \\(3 voters\\): 2 runs, .*: ok")
+    # The host's truncation policy (docs/mechanisms/group-sim-seeds.md): the five seeds a replica's log filled at 10,000 steps.
+    foreach(seed 3_374 3_523 5_73 5_322 5_617)
+      string(REGEX MATCH "^[0-9]+" voters ${seed})
+      string(REGEX MATCH "[0-9]+$" first ${seed})
+      add_test(NAME simulation_group_seed_${seed} COMMAND group_sim_test faults ${voters} ${first} ${first} 10000)
+      set_tests_properties(simulation_group_seed_${seed} PROPERTIES TIMEOUT 600)
+    endforeach()
     add_test(NAME simulation_group_range_empty COMMAND group_sim_test faults 3 9 8)
     set_tests_properties(simulation_group_range_empty PROPERTIES WILL_FAIL TRUE)
     # A3's simulator half: corruption of every file class, answered by repair.

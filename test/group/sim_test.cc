@@ -222,6 +222,8 @@ struct sim {
 	std::shared_ptr<started<cs::CheckpointPublished>> ckpt;
 	cs::NodeId ckpt_at = 0;
 	std::uint64_t ckpt_boot = 0;
+	// The hosts' truncation: each data member's own checkpoint in flight, by node.
+	std::map<cs::NodeId, std::shared_ptr<started<cs::CheckpointPublished>>> truncating;
 
 	sim(world& in, std::uint64_t seed, std::string name, unsigned n_clients = 4) : w(in), gen(seed * 0x9e3779b97f4a7c15ull + 7), row(std::move(name)) {
 		for (unsigned i = 0; i < n_clients; ++i) { clients.push_back(client{client::doing::idle, next_client++}); }
@@ -292,6 +294,7 @@ struct sim {
 			up.s.reset();
 		}
 		if (ckpt && ckpt_at == id) { ckpt.reset(); }
+		truncating.erase(id);
 	}
 
 	// --- clients --------------------------------------------------------------------------
@@ -624,6 +627,27 @@ struct sim {
 		++t.checkpoints;
 	}
 
+	// The host's checkpoint policy (truncation): each data member's host checkpoints it once it
+	// applied half of config()'s log_entries (world.hh) past its latest bundle, one at a time per
+	// member, so no replica's retained log fills (consensus refuses appends past the limit).
+	static constexpr cs::Index truncate_after = 32;
+	bool due(node& x) const { return x.open() && !x.witness && !x.fenced() && !x.p->g->damaged() && x.p->g->applied() >= x.p->g->recovered().position + truncate_after; }
+	void truncate() {
+		for (auto& [id, x] : w.nodes) {
+			auto& k = truncating[id];
+			if (k && k->done) { k.reset(); }
+			if (k || !due(*x)) { continue; }
+			k = start(x->p->loop_ref(), x->p->g->checkpoint());
+			x->run();
+			++t.checkpoints;
+		}
+	}
+	// Every data member's log within the policy's bound and no truncation in flight.
+	bool truncated() {
+		return std::none_of(w.nodes.begin(), w.nodes.end(), [&](auto& n) { return due(*n.second); }) &&
+			std::all_of(truncating.begin(), truncating.end(), [](auto& k) { return !k.second || k.second->done; });
+	}
+
 	// --- driving --------------------------------------------------------------------------
 
 	void step(bool faults, bool issue) {
@@ -638,6 +662,7 @@ struct sim {
 			if (pick(8) == 0) { read_prefix(); }
 			if (faults) { checkpoints(); }
 		}
+		truncate();
 		cut_links();
 		const auto before = w.now;
 		w.step();
@@ -720,8 +745,12 @@ struct sim {
 	// the history linearizable and every prefix read a consistent prefix.
 	void finish(std::uint64_t seed) {
 		heal();
-		if (!check(run_until([&] { return !damaged(); }, 400000), "every damaged replica reinstalls") || !check(w.settle(), "the cluster settles")) { return; }
+		if (!check(run_until([&] { return !damaged(); }, 400000), "every damaged replica reinstalls") || !check(run_until([&] { return truncated(); }, 40000), "every replica's log is truncated") ||
+			!check(w.settle(), "the cluster settles")) {
+			return;
+		}
 		drain();
+		check(run_until([&] { return truncated(); }, 40000), "every replica's log is truncated once the clients are answered");
 		check(w.settle(), "the cluster settles once the clients are answered");
 		const node* first = nullptr;
 		for (auto& [id, x] : w.nodes) {
@@ -798,8 +827,9 @@ void add_totals(totals& a, const totals& b) {
 	a.uploads_cut += b.uploads_cut;
 	a.ops += b.ops;
 }
-// The row's coverage: each named count must be at least one.
+// The row's coverage: each named count must be at least one over a range; one seed replays a run and covers nothing.
 void covers(const totals& r, const std::vector<std::pair<const char*, std::uint64_t>>& counts) {
+	if (opts.seeds && opts.seeds->first == opts.seeds->last) { return; }
 	for (const auto& [name, n] : counts) { check(n > 0, std::string("the row covers ") + name); }
 	(void)r;
 }
