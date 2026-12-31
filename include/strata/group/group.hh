@@ -1341,11 +1341,6 @@ private:
 				unclaim();
 				return true;
 			}
-			if (placement.index <= self->covered_) {
-				error = std::make_exception_ptr(cs::compacted{});
-				unclaim();
-				return true;
-			}
 			return false;
 		}
 		void await_suspend(std::coroutine_handle<> h) {
@@ -1361,12 +1356,6 @@ private:
 			}
 			if (self->refused_) {
 				error = self->refused_;
-				unclaim();
-				home.post(handle);
-				return;
-			}
-			if (placement.index <= self->covered_) {
-				error = std::make_exception_ptr(cs::compacted{});
 				unclaim();
 				home.post(handle);
 				return;
