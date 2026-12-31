@@ -1793,7 +1793,6 @@ private:
 				refused_by_damage_ = false;
 			}
 		}
-		answer_covered(b.position);
 	}
 	// The damage's reason: the newest found, else the marker's text (a reopen's).
 	void adopt_damaged(const bundle& b, std::optional<std::string> found = std::nullopt) {
@@ -1804,7 +1803,6 @@ private:
 		throws_ = 0;
 		applied_.store(b.position, std::memory_order_release);
 		published_.store(b.position);
-		answer_covered(b.position);
 		std::string reason = "strata::group: the replica is marked damaged";
 		if (found) {
 			reason = std::move(*found);
