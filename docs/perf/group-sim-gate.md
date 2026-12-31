@@ -35,8 +35,7 @@ A one-seed range replays a run and skips the row's coverage counts, which are a 
 ## Commit
 
 strata `quest/xapiand/cluster-gate-sim`; the commit is the head the jobs below name. The final run is at the
-strata commit Xapiand pins at the release candidate; the jobs' `--inputs` (`test/group/sim_test.cc`,
-`sim/CMakeLists.txt`, `CMakeLists.txt`) make their result hold at any commit where those bytes are unchanged.
+strata commit Xapiand pins at the release candidate.
 
 ## Result
 
