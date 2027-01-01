@@ -206,6 +206,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(case quorum reader unregistered)
     add_test(NAME group_adopt_waiters_${case} COMMAND group_adopt_waiters_test ${case})
   endforeach()
+  # A placed proposal's quorum wait, and read_applied's, end at their token (group-propose-wait.md).
+  add_executable(group_propose_token_test test/group/propose_token_test.cc)
+  target_link_libraries(group_propose_token_test PRIVATE strata::group)
+  foreach(case deadline early late read)
+    add_test(NAME group_propose_token_${case} COMMAND group_propose_token_test ${case})
+  endforeach()
   # An install lands the learner's index on its bundle (docs/design/journal-binding.md D5, C2).
   add_executable(group_install_bundle_test test/group/install_bundle_test.cc)
   target_link_libraries(group_install_bundle_test PRIVATE strata::group)
