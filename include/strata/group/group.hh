@@ -49,6 +49,9 @@ inline std::function<void(int)> seal_wait_hook;
 // Tests only (group_adopt_waiters unregistered): awaited by `propose` between its placement and
 // its waiter's registration.
 inline std::function<task::task<void>()> before_register;
+// Tests only (group_propose_token suspend): called by a quorum waiter's await_suspend, past
+// await_ready's token check and before its cancel callback registers.
+inline std::function<void()> before_cancel_callback;
 #endif
 
 // A committed entry as the application sees it. `membership` is the one in force at `index`
@@ -1373,6 +1376,9 @@ private:
 		void await_suspend(std::coroutine_handle<> h) {
 			handle = h;
 			home = task::current();
+#ifdef STRATA_GROUP_TEST_HOOKS
+			if (before_cancel_callback) { before_cancel_callback(); }
+#endif
 			callback.emplace(token, cancel{this});
 			std::lock_guard lock(self->mu_);
 			// Between await_ready and here the chore may have applied it, or the group refused.

@@ -66,14 +66,23 @@ nothing, so an unknown outcome is moot for it: the caller may read again.
 
 ## Tests
 
-`test/group/propose_token_test.cc` (`group_propose_token_{deadline,early,late,read}`), three
-voters with the leader's followers cut off:
+`test/group/propose_token_test.cc` (`group_propose_token_{deadline,early,suspend,late,read,race}`).
+The first five run three voters with the leader's followers cut off:
 
 - `deadline`: a registered quorum waiter answers `task::cancelled` at its `task::deadline`, within
   one world step, and leaves `waiters_`.
 - `early`: the token fires between placement and registration (`before_register`): the
   registration answers `task::cancelled`, never linked.
+- `suspend`: the token fires inside `await_suspend`, past `await_ready`'s check and before the
+  cancel callback registers (`before_cancel_callback`): the callback finds nothing linked, and
+  `await_suspend`'s own check answers `task::cancelled`, never linked.
 - `late`: the token fires, the followers return, and the entry commits in its own term; the
   apply answers no one, every replica applies it, and a later write answers its verdict.
 - `read`: `read_applied`'s apply wait answers `task::cancelled` at its deadline, and its quorum
   probe `task::cancelled` or `NotLeader` by then.
+- `race [rounds]`: a lone voter with its loop and chore on real threads, each round's apply held
+  inside its entry. The cancel runs on another thread before the apply, after it, at the same
+  time (either may win), or the moment the entry is placed, racing the registration. The write
+  answers once, `task::cancelled` whenever the cancel came first, no waiter is left, and the
+  entry applies. Under TSan it checks that every waiter is claimed once under `mu_` across
+  threads (A3's TSan set runs it).
