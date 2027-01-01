@@ -393,7 +393,10 @@ public:
 	// Proposes a command. `none` answers at ProposalPlaced; `quorum` when this replica applies
 	// the placement, with apply's verdict, or `superseded` when another term's entry is there, or
 	// `compacted` when an install's image covers it unapplied (its outcome unknown here).
-	// `placed`, if any, hears the placement on the loop first.
+	// `token` bounds the whole call: once it fires, a placed wait answers task::cancelled, as
+	// consensus's committed() does: the outcome is unknown, the entry may still commit, and its
+	// apply answers no one (docs/mechanisms/group-propose-wait.md). `placed`, if any, hears the
+	// placement on the loop first.
 	task::task<answer> propose(std::string command, ack level = ack::quorum, task::cancel_token token = {}, std::function<void(cs::Placement)> placed = {}) {
 		if (closing_.load()) { throw cs::closed{}; }
 		if (damaged_.load()) { throw replica_damaged("strata::group: the replica is damaged and reinstalls"); }
@@ -402,7 +405,7 @@ public:
 			if (placed) { placed(at); }
 			co_return answer{at, std::nullopt};
 		}
-		pending p{*this};
+		pending p{*this, token};
 		p.placement = co_await place(std::move(command), std::move(token));
 		if (placed) { placed(p.placement); }
 #ifdef STRATA_GROUP_TEST_HOOKS
@@ -414,7 +417,8 @@ public:
 
 	// A linearizable read (D4): the Driver's quorum probe gives a read index at or past every
 	// write committed before the call; `fn` runs on the chore once this replica applied it,
-	// between two entries, and its result is the answer.
+	// between two entries, and its result is the answer. `token` bounds the probe and the apply
+	// wait alike: once it fires, task::cancelled (group-propose-wait.md, read_applied).
 	template <class F>
 	task::task<std::invoke_result_t<F&, index_type&>> read_applied(F fn, task::cancel_token token = {}) {
 		using R = std::invoke_result_t<F&, index_type&>;
@@ -555,6 +559,11 @@ public:
 	std::size_t reads_waiting() const {
 		std::lock_guard lock(mu_);
 		return readers_.size();
+	}
+	// Quorum proposals parked until apply, an install, a refusal or their token answers them.
+	std::size_t proposals_waiting() const {
+		std::lock_guard lock(mu_);
+		return waiters_.size();
 	}
 	// Damaged bytes found (repair.hh): reads, writes and checkpoints refused, delivered ranges
 	// acknowledged unapplied, until a reinstall's activation replaces them.
@@ -1307,20 +1316,27 @@ private:
 		cs::Term term = 0;
 		verdict v;
 	};
+	// A quorum waiter: its entry in waiters_ is the claim, and whoever takes it out under mu_
+	// (apply, an install's cover, a refusal, the token's cancel) answers it and posts the one resume.
 	struct pending {
-		explicit pending(group& g) : self(&g) {
+		struct cancel {
+			pending* p;
+			void operator()() const noexcept { p->cancelled(); }
+		};
+		pending(group& g, task::cancel_token t) : self(&g), token(std::move(t)) {
 			std::lock_guard lock(self->mu_);
 			since = self->applied_.load();
 			self->outstanding_.insert(since);
 		}
+		pending(const pending&) = delete;
+		pending& operator=(const pending&) = delete;
 		~pending() {
-			std::lock_guard lock(self->mu_);
-			if (linked) {
-				auto at = self->waiters_.lower_bound(placement.index);
-				while (at->second != this) { ++at; }
-				self->waiters_.erase(at);
+			{
+				std::lock_guard lock(self->mu_);
+				unlink();  // a frame destroyed while parked: before the callback can post it
+				unclaim();
 			}
-			unclaim();
+			callback.reset();
 		}
 		// Registered or answered: apply need not keep outcomes for it any more.
 		void unclaim() {
@@ -1346,12 +1362,19 @@ private:
 				unclaim();
 				return true;
 			}
+			if (token.requested()) {
+				error = std::make_exception_ptr(task::cancelled{});
+				unclaim();
+				return true;
+			}
 			return false;
 		}
+		// The callback registers before the waiter links: a request it misses is seen here.
 		void await_suspend(std::coroutine_handle<> h) {
-			std::lock_guard lock(self->mu_);
 			handle = h;
 			home = task::current();
+			callback.emplace(token, cancel{this});
+			std::lock_guard lock(self->mu_);
 			// Between await_ready and here the chore may have applied it, or the group refused.
 			if (auto it = self->recent_.find(placement.index); it != self->recent_.end()) {
 				take(it->second);
@@ -1371,12 +1394,35 @@ private:
 				home.post(handle);
 				return;
 			}
+			if (token.requested()) {
+				error = std::make_exception_ptr(task::cancelled{});
+				unclaim();
+				home.post(handle);
+				return;
+			}
 			self->waiters_.emplace(placement.index, this);
 			linked = true;
 			unclaim();
 		}
 		void await_resume() {
+			callback.reset();  // waits for a cancel running on another thread
 			if (error) { std::rethrow_exception(error); }
+		}
+		// The token fired: unanswered, it leaves waiters_ and answers the unknown outcome.
+		void cancelled() noexcept {
+			std::lock_guard lock(self->mu_);
+			if (!linked) { return; }
+			unlink();
+			error = std::make_exception_ptr(task::cancelled{});
+			home.post(handle);
+		}
+		// Under mu_: only its own entry.
+		void unlink() noexcept {
+			if (!linked) { return; }
+			auto at = self->waiters_.lower_bound(placement.index);
+			while (at->second != this) { ++at; }
+			self->waiters_.erase(at);
+			linked = false;
 		}
 		void take(const outcome& o) {
 			if (o.term != placement.term) {
@@ -1386,13 +1432,15 @@ private:
 			}
 		}
 		group* self;
+		task::cancel_token token;
 		cs::Placement placement;
 		std::optional<verdict> result;
 		std::exception_ptr error;
 		std::coroutine_handle<> handle;
 		task::scheduler_ref home;
 		cs::Index since = 0;  // applied when it started: its placement is above
-		bool linked = false, counted = true;
+		bool linked = false, counted = true;  // linked: in waiters_, under mu_
+		std::optional<task::cancel_callback<cancel>> callback;
 	};
 	// Every waiter at `index` answers: a later term may place again at an index whose earlier
 	// placement this replica has not yet applied, and only the entry's own term takes `v`.
